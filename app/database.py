@@ -250,6 +250,14 @@ def init_db():
             security_warnings TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS agent_conversations (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         """)
 
         # Migration: Add external_id to email_messages if upgrading existing db

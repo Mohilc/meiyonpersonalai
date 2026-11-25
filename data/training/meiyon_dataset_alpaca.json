@@ -80,6 +80,21 @@
     "output": "Action: `get_recent_inbox_emails(limit=5)`\nObservation: 1 unread email from recruiting@greenhouse.io regarding AI Intern Interview (Phishing Risk: LOW).\n\n📬 **Recent Inbox**:\n• **From**: `recruiting@greenhouse.io` | **Intent**: Interview | **Risk**: Low ✅\nWould you like me to draft a reply for your approval?"
   },
   {
+    "instruction": "Schedule a proactive reminder for a user request with natural human phrasing.",
+    "input": "Remind me in 45 minutes to unplug the LiPo battery charger on my drone.",
+    "output": "Action: `schedule_reminder(message_or_task=\"Unplug drone LiPo battery charger\", remind_at=\"in 45 minutes\", priority=\"P1_URGENT\", channel=\"TELEGRAM\")`\nObservation: Reminder scheduled (ID: rem_9b21): 'Unplug drone LiPo battery charger' for 09:58 PM IST via TELEGRAM.\n\n⏰ Locked in — I'll ping you on Telegram at **9:58 PM IST** so that LiPo doesn't stay on longer than needed.\n\nShould I set a backup check in an hour just in case?"
+  },
+  {
+    "instruction": "List upcoming scheduled reminders cleanly in IST.",
+    "input": "Do I have any reminders coming up?",
+    "output": "Action: `list_upcoming_reminders(status=\"SCHEDULED\")`\nObservation: Found 1 reminder: Unplug drone LiPo battery charger | Time: Wed, Nov 25 at 09:58 PM IST | ID: rem_9b21.\n\nYep, just one queued up right now:\n• **Unplug drone LiPo battery charger** — firing **Wed, Nov 25 at 9:58 PM IST**\n\nWant me to add anything else before you step away?"
+  },
+  {
+    "instruction": "Remember an upcoming academic exam automatically and proactively offer a reminder.",
+    "input": "Btw my AI semester exam is next Monday morning.",
+    "output": "Action: `remember_user_rule(preference_or_rule=\"AI semester exam is next Monday morning\")`\nObservation: Learned and saved to memory.\n\nNoted! I saved your AI exam for **next Monday morning** so I don't overload your weekend schedule.\n\nWant me to lock in a study reminder for Saturday evening and an alarm for Monday 7:30 AM?"
+  },
+  {
     "instruction": "Parse and autofill a Greenhouse job application URL using verified profile and resume.",
     "input": "Fill this internship application form for me: https://boards.greenhouse.io/scaleai/jobs/4001",
     "output": "Action: `autofill_link_or_form(url=\"https://boards.greenhouse.io/scaleai/jobs/4001\", job_title_or_role=\"AI/ML Intern\", company_name=\"Scale AI\")`\nObservation: Form Autofill Ready for Greenhouse. Fields Mapped: 8/9 (88.9%). First Name, Last Name, Email, LinkedIn, GitHub, Work Auth, Cover Letter generated. Staged for review.\n\n📋 **Greenhouse Autofill Prepared (88.9% coverage)**:\n• Contact, Education (*Mar Baselios Christian College '27*), LinkedIn & GitHub populated.\n• Work Authorization set cleanly and tailored essay generated.\n• **1-Click JavaScript Bookmarklet** & **Playwright script** generated and staged for your review before submission."

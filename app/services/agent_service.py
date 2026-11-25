@@ -7,10 +7,13 @@ Provides an autonomous ReAct/Tool-Calling Agent powered by LangChain and NVIDIA 
 """
 import os
 import json
+import uuid
 import logging
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 
 from app.config import settings
+from app.database import get_db_connection
 from app.models.task import TaskCreate, PriorityEnum, CategoryEnum, TaskSourceEnum, TaskStatusEnum
 from app.models.academic import AttendanceStatusEnum, AssignmentStatusEnum
 from app.services import (
@@ -20,8 +23,10 @@ from app.services import (
     search_service,
     briefing_service,
     profile_service,
-    mcp_service
+    mcp_service,
+    reminder_service
 )
+from app.prompts import TWO_WAY_CONVERSATION_INSTRUCTIONS, RESPONSE_INSTRUCTIONS
 
 logger = logging.getLogger(__name__)
 
@@ -325,26 +330,203 @@ if LANGCHAIN_AVAILABLE:
             return "Error autofilling form: Unable to process the requested URL safely."
 
     ALL_AGENT_TOOLS.append(autofill_link_or_form)
+
+    # Proactive Reminder Tools
+    @tool
+    def schedule_reminder(
+        message_or_task: str,
+        remind_at: str = "in 30 minutes",
+        priority: str = "P2_HIGH",
+        channel: str = "TELEGRAM"
+    ) -> str:
+        """Schedules a proactive reminder and creates/links its underlying task so Mohil gets pinged on time.
+        Args:
+            message_or_task: What Mohil needs to be reminded about
+            remind_at: When to alert him (e.g. 'in 30 minutes', 'tomorrow 9am', 'today 18:30', or ISO timestamp)
+            priority: Priority ('P1_URGENT', 'P2_HIGH', 'P3_MEDIUM', 'P4_LOW')
+            channel: Delivery channel ('TELEGRAM', 'DASHBOARD', 'ALL')
+        """
+        try:
+            rem, ist_str = reminder_service.schedule_smart_reminder(
+                message_or_title=message_or_task,
+                when_str=remind_at,
+                priority=priority,
+                channel=channel
+            )
+            return (
+                f"Reminder scheduled (ID: {rem.id[:8]}): '{message_or_task}' "
+                f"for {ist_str} via {rem.channel}."
+            )
+        except Exception as e:
+            return f"Error scheduling reminder: {str(e)}"
+
+    @tool
+    def list_upcoming_reminders(status: str = "SCHEDULED") -> str:
+        """Lists Mohil's scheduled, delivered, or snoozed reminders with local IST times.
+        Args:
+            status: Filter status ('SCHEDULED', 'DELIVERED', 'DISMISSED', or 'ALL')
+        """
+        try:
+            clean_st = status.upper().strip()
+            rems = reminder_service.list_reminders(status=None if clean_st == "ALL" else clean_st)
+            if not rems:
+                return f"No {clean_st.lower()} reminders right now."
+            lines = [f"Found {len(rems)} reminder(s):"]
+            for r in rems[:10]:
+                ist_time = reminder_service.format_ist_timestamp(r.remind_at)
+                lines.append(
+                    f"• [{r.status.value}] {r.delivery_message or 'Reminder'} | "
+                    f"Time: {ist_time} | ID: {r.id[:8]}"
+                )
+            return "\n".join(lines)
+        except Exception as e:
+            return f"Error listing reminders: {str(e)}"
+
+    @tool
+    def snooze_active_reminder(reminder_id_prefix: str, minutes: int = 15) -> str:
+        """Snoozes an active reminder by pushing its alert forward by N minutes.
+        Args:
+            reminder_id_prefix: The reminder ID or 8-character prefix
+            minutes: Minutes to snooze forward (default 15)
+        """
+        try:
+            all_rems = reminder_service.list_reminders()
+            match = next((r for r in all_rems if r.id.startswith(reminder_id_prefix.strip())), None)
+            if not match:
+                return f"No reminder found matching ID prefix '{reminder_id_prefix}'."
+            snoozed = reminder_service.snooze_reminder(match.id, minutes=max(1, min(minutes, 1440)))
+            ist_str = reminder_service.format_ist_timestamp(snoozed.remind_at)
+            return f"Snoozed reminder '{snoozed.delivery_message}' for {minutes} mins -> next alert {ist_str}."
+        except Exception as e:
+            return f"Error snoozing reminder: {str(e)}"
+
+    @tool
+    def dismiss_active_reminder(reminder_id_prefix: str) -> str:
+        """Dismisses an active or delivered reminder once handled.
+        Args:
+            reminder_id_prefix: The reminder ID or 8-character prefix
+        """
+        try:
+            all_rems = reminder_service.list_reminders()
+            match = next((r for r in all_rems if r.id.startswith(reminder_id_prefix.strip())), None)
+            if not match:
+                return f"No reminder found matching ID prefix '{reminder_id_prefix}'."
+            dismissed = reminder_service.dismiss_reminder(match.id)
+            return f"Dismissed reminder '{dismissed.delivery_message}' (ID: {dismissed.id[:8]})."
+        except Exception as e:
+            return f"Error dismissing reminder: {str(e)}"
+
+    ALL_AGENT_TOOLS.extend([
+        schedule_reminder,
+        list_upcoming_reminders,
+        snooze_active_reminder,
+        dismiss_active_reminder
+    ])
 else:
     ALL_AGENT_TOOLS = []
 
 
 # ==============================================================================
-# 2. AGENT INITIALIZATION & EXECUTION
+# 2. PERSISTENT CONVERSATION MEMORY & CACHE CONTROL
 # ==============================================================================
 
 _AGENT_CACHE: Dict[str, Any] = {}
 
-def get_agent_instance():
-    """Initializes or returns cached LangChain agent with tool binding and NVIDIA NIM."""
+
+def invalidate_agent_cache() -> None:
+    """Clears cached LangChain agent instances so updated memories take effect immediately."""
+    _AGENT_CACHE.clear()
+
+
+def _ensure_conversations_table(conn) -> None:
+    """Ensures agent_conversations table exists even before lifespan init_db."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS agent_conversations (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+    """)
+
+
+def load_agent_conversation_history(session_id: str = "default", limit: int = 8) -> List[Dict[str, str]]:
+    """Loads recent multi-turn agent conversation turns from SQLite."""
+    conn = get_db_connection()
+    try:
+        with conn:
+            _ensure_conversations_table(conn)
+        cur = conn.execute(
+            "SELECT role, content FROM agent_conversations WHERE session_id = ? ORDER BY created_at DESC LIMIT ?;",
+            (session_id, limit)
+        )
+        rows = list(cur.fetchall())
+        rows.reverse()
+        return [{"role": r["role"], "content": r["content"]} for r in rows]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def save_agent_conversation_turn(session_id: str, user_text: str, assistant_text: str) -> None:
+    """Persists a user + assistant conversational exchange to SQLite."""
+    conn = get_db_connection()
+    now = datetime.now(timezone.utc)
+    try:
+        with conn:
+            _ensure_conversations_table(conn)
+            conn.executemany(
+                "INSERT INTO agent_conversations (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?);",
+                [
+                    (str(uuid.uuid4()), session_id, "user", user_text, now.isoformat()),
+                    (str(uuid.uuid4()), session_id, "assistant", assistant_text, (now.replace(microsecond=min(999999, now.microsecond + 1))).isoformat())
+                ]
+            )
+    except Exception as e:
+        logger.debug("Agent conversation persistence skip: %s", str(e))
+    finally:
+        conn.close()
+
+
+def _build_dynamic_runtime_context() -> str:
+    """Compiles fresh timestamp, learned memories, and active reminders on every agent turn."""
+    now_ist = datetime.now(reminder_service.IST_TZ).strftime("%A, %B %d, %Y at %I:%M %p IST")
+    parts = [f"CURRENT LOCAL TIME (Asia/Kolkata): {now_ist}"]
+
+    try:
+        learned = learning_service.compile_learned_prompt_instructions()
+        if learned:
+            parts.append(learned)
+    except Exception:
+        pass
+
+    try:
+        scheduled_rems = reminder_service.list_reminders(status="SCHEDULED")
+        if scheduled_rems:
+            rem_lines = ["UPCOMING SCHEDULED REMINDERS:"]
+            for r in scheduled_rems[:5]:
+                rem_lines.append(f"- {r.delivery_message} ({reminder_service.format_ist_timestamp(r.remind_at)})")
+            parts.append("\n".join(rem_lines))
+    except Exception:
+        pass
+
+    return "\n\n".join(parts)
+
+
+def get_agent_instance(use_reasoning_model: bool = False):
+    """Initializes or returns cached LangChain agent with warm human persona & full tool binding."""
     if not LANGCHAIN_AVAILABLE:
         return None
 
-    if "agent" in _AGENT_CACHE:
-        return _AGENT_CACHE["agent"]
+    cache_key = "reasoning_agent" if use_reasoning_model else "agent"
+    if cache_key in _AGENT_CACHE:
+        return _AGENT_CACHE[cache_key]
 
     api_key = (
-        settings.NVIDIA_GENERAL_KEY
+        (settings.NVIDIA_REASONING_KEY if use_reasoning_model else settings.NVIDIA_GENERAL_KEY)
+        or settings.NVIDIA_GENERAL_KEY
         or settings.NVIDIA_REASONING_KEY
         or settings.AI_API_KEY
     )
@@ -352,33 +534,37 @@ def get_agent_instance():
         logger.warning("No NVIDIA API key configured for LangChain agent.")
         return None
 
-    # Prioritize NVIDIA Nemotron 3.5 Bolt for ultra-low latency (< 1s), falling back if needed
-    model_name = settings.NVIDIA_GENERAL_MODEL or "nvidia/nemotron-3.5-bolt-e4b"
+    model_name = (
+        (settings.NVIDIA_REASONING_MODEL or "mistralai/mistral-large-4-1t-a52b")
+        if use_reasoning_model
+        else (settings.NVIDIA_GENERAL_MODEL or "nvidia/nemotron-3.5-bolt-e4b")
+    )
 
     try:
         llm = ChatOpenAI(
             base_url=settings.NVIDIA_BASE_URL,
             api_key=api_key,
             model=model_name,
-            temperature=0.3,
-            request_timeout=12.0,
+            temperature=0.55,
+            request_timeout=14.0,
             max_retries=1
         )
 
         profile = profile_service.get_profile()
         learned_rules = learning_service.compile_learned_prompt_instructions()
-        learned_block = f"\n\nLearned User Preferences:\n{learned_rules}" if learned_rules else ""
+        learned_block = f"\n\n{learned_rules}" if learned_rules else ""
 
         system_prompt = (
-            f"You are Meiyon, the Executive Personal AI Manager & Partner for {profile.full_name}, "
-            f"a B.Tech student in Computer Science & Engineering with AI (Class of 2027) at "
-            f"Mar Baselios Christian College of Engineering & Technology, passionate about autonomous drone systems.\n\n"
-            f"Core Operational Guidelines:\n"
-            f"1. You have direct tools to check and update college attendance, assignments, tasks, emails, search Google, and store memories.\n"
-            f"2. Use tools proactively whenever answering factual, academic, task, or search-related questions.\n"
-            f"3. Maintain a warm, encouraging, conversational human tone while being efficient and clear.\n"
-            f"4. Format responses cleanly for mobile screens with brief paragraphs and bullet points.\n"
-            f"5. If attendance is below 75%, highlight the risk and needed classes clearly.\n"
+            f"You are Meiyon, Mohil's sharp, warm, genuinely caring AI best friend and Executive Partner.\n"
+            f"About Mohil: {profile.full_name}, {profile.education} ('{profile.expected_graduation}) at {profile.college}, "
+            f"passionate about autonomous drone robotics (YOLOv8, TensorRT, PX4), edge CV, and agentic FastAPI backends.\n\n"
+            f"THINK BETTER & ACT PROACTIVELY:\n"
+            f"1. Read between the lines before answering — spot implicit needs (if Mohil mentions an exam, deadline, or busy schedule, offer or use `schedule_reminder` proactively!).\n"
+            f"2. Whenever Mohil shares a new fact, preference, habit, style feedback, or important date, call `remember_user_rule` so you remember it across future chats.\n"
+            f"3. Always ground answers in real tool output (attendance, tasks, reminders, emails, live Google search, form autofill, Verification RAG) rather than guessing.\n"
+            f"4. Never dump raw tool logs or sound stiff/robotic. Speak like a thoughtful human friend with natural contractions, warmth, humor when natural, and a clear next-step follow-up.\n\n"
+            f"{TWO_WAY_CONVERSATION_INSTRUCTIONS}\n\n"
+            f"{RESPONSE_INSTRUCTIONS}"
             f"{learned_block}"
         )
 
@@ -387,31 +573,73 @@ def get_agent_instance():
             tools=ALL_AGENT_TOOLS,
             system_prompt=system_prompt
         )
-        _AGENT_CACHE["agent"] = agent
-        logger.info("⚡ LangChain Agentic AI engine initialized with %d tools.", len(ALL_AGENT_TOOLS))
+        _AGENT_CACHE[cache_key] = agent
+        logger.info("⚡ LangChain Agentic AI engine (%s) initialized with %d tools.", model_name, len(ALL_AGENT_TOOLS))
         return agent
     except Exception as e:
-        logger.error("Failed to initialize LangChain agent: %s", str(e))
+        logger.error("Failed to initialize LangChain agent (%s): %s", model_name, str(e))
         return None
+
+
+def _extract_agent_reply(result: Dict[str, Any]) -> Optional[str]:
+    output_messages = result.get("messages", [])
+    if not output_messages:
+        return None
+    final_msg = output_messages[-1]
+    content = getattr(final_msg, "content", "")
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+    if isinstance(content, list):
+        parts = [str(p.get("text", p)) if isinstance(p, dict) else str(p) for p in content]
+        joined = "\n".join(parts).strip()
+        return joined or None
+    return None
 
 
 def run_agent(
     prompt: str,
     conversation_history: Optional[List[Dict[str, str]]] = None,
-    platform: str = "telegram"
+    platform: str = "telegram",
+    session_id: str = "default"
 ) -> Optional[str]:
     """
-    Executes prompt through the LangChain Agentic loop with tool calling.
-    Returns agent's final reasoning response, or None if agent cannot run.
+    Executes prompt through the LangChain Agentic loop with:
+    - Real-time implicit & explicit memory extraction
+    - Fresh situational context injection (IST timestamp, latest learned rules, active reminders)
+    - Persistent cross-turn memory
+    - Automatic reasoning-model failover if general model errors
     """
-    agent = get_agent_instance()
-    if not agent:
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
         return None
 
+    # 1. Automatically persist any shared preferences/facts/schedules cleanly
     try:
-        messages = []
-        if conversation_history:
-            for turn in conversation_history[-8:]:
+        learned = learning_service.extract_learnings_from_user_text(clean_prompt)
+        if learned:
+            invalidate_agent_cache()
+    except Exception as e:
+        logger.debug("Agent auto-learning extraction notice: %s", str(e))
+
+    # 2. Resolve multi-turn history (persistent DB fallback if caller didn't supply one)
+    effective_history = (
+        conversation_history
+        if conversation_history is not None
+        else load_agent_conversation_history(session_id=session_id, limit=8)
+    )
+
+    runtime_ctx = _build_dynamic_runtime_context()
+
+    for use_reasoning in (False, True):
+        agent = get_agent_instance(use_reasoning_model=use_reasoning)
+        if not agent:
+            continue
+
+        try:
+            messages: List[Any] = [
+                ("system", f"Channel: {platform.upper()}\n\n{runtime_ctx}")
+            ]
+            for turn in effective_history[-8:]:
                 role = turn.get("role", "user")
                 content = turn.get("content", "")
                 if not content:
@@ -421,23 +649,19 @@ def run_agent(
                 elif role == "assistant":
                     messages.append(("assistant", content))
 
-        messages.append(("user", prompt))
+            messages.append(("user", clean_prompt))
 
-        result = agent.invoke({"messages": messages})
-        output_messages = result.get("messages", [])
-        if output_messages:
-            final_msg = output_messages[-1]
-            content = getattr(final_msg, "content", "")
-            if isinstance(content, str) and content.strip():
-                return content.strip()
-            elif isinstance(content, list):
-                # Flatten list of content chunks
-                parts = [str(p.get("text", p)) if isinstance(p, dict) else str(p) for p in content]
-                return "\n".join(parts).strip()
-        return None
-    except Exception as e:
-        logger.warning("LangChain agent execution fallback notice: %s", str(e))
-        return None
+            result = agent.invoke({"messages": messages})
+            reply = _extract_agent_reply(result)
+            if reply:
+                if conversation_history is None:
+                    save_agent_conversation_turn(session_id, clean_prompt, reply)
+                return reply
+        except Exception as e:
+            logger.warning("LangChain agent attempt (reasoning=%s) notice: %s", use_reasoning, str(e))
+            continue
+
+    return None
 
 
 def is_agent_available() -> bool:

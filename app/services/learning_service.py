@@ -22,10 +22,18 @@ logger = logging.getLogger(__name__)
 
 # Patterns for explicit learning triggers (flexible anchors)
 EXPLICIT_REMEMBER_PATTERNS = [
-    r"(?:remember|note down|keep in mind|learn|don't forget)\s*(?:that|this)?[:\s]+(.+)",
+    r"(?:remember|note down|keep in mind|learn|don't forget|never forget)\s*(?:that|this)?[:\s]+(.+)",
     r"from now on[,\s]+(?:always\s+)?(.+)",
     r"please (?:remember|note down)[:\s]+(.+)"
 ]
+
+def _notify_agent_memory_changed() -> None:
+    """Invalidates cached LangChain agent prompt so new memories take effect immediately."""
+    try:
+        from app.services import agent_service
+        agent_service.invalidate_agent_cache()
+    except Exception:
+        pass
 
 # Patterns for tone and style preferences
 TONE_STYLE_PATTERNS = [
@@ -80,6 +88,7 @@ def add_or_update_memory(
                 """, (real_id, clean_cat, clean_key, clean_content, source, confidence_score, now_iso, now_iso))
 
         logger.info("Learned memory saved [%s]: %s -> %s", clean_cat, clean_key, clean_content[:60])
+        _notify_agent_memory_changed()
         return get_memory_by_id(real_id)
     finally:
         conn.close()
@@ -143,35 +152,31 @@ def deactivate_memory(memory_id_or_key: str) -> bool:
     target = memory_id_or_key.strip()
     target_lower = target.lower()
     now_iso = datetime.now(timezone.utc).isoformat()
+    changed = False
     try:
         with conn:
-            # First try exact id or exact key
-            cur = conn.execute("""
-            UPDATE learned_memories
-            SET is_active = 0, updated_at = ?
-            WHERE is_active = 1 AND (id = ? OR key = ?);
-            """, (now_iso, target, target_lower))
-            if cur.rowcount > 0:
-                return True
+            for query, params in (
+                (
+                    "UPDATE learned_memories SET is_active = 0, updated_at = ? WHERE is_active = 1 AND (id = ? OR key = ?);",
+                    (now_iso, target, target_lower)
+                ),
+                (
+                    "UPDATE learned_memories SET is_active = 0, updated_at = ? WHERE is_active = 1 AND id LIKE ?;",
+                    (now_iso, f"{target}%")
+                ),
+                (
+                    "UPDATE learned_memories SET is_active = 0, updated_at = ? WHERE is_active = 1 AND (LOWER(key) LIKE ? OR LOWER(content) LIKE ?);",
+                    (now_iso, f"%{target_lower}%", f"%{target_lower}%")
+                ),
+            ):
+                cur = conn.execute(query, params)
+                if cur.rowcount > 0:
+                    changed = True
+                    break
 
-            # Next try ID prefix (e.g. 8-char short ID shown in /memory)
-            cur = conn.execute("""
-            UPDATE learned_memories
-            SET is_active = 0, updated_at = ?
-            WHERE is_active = 1 AND id LIKE ?;
-            """, (now_iso, f"{target}%"))
-            if cur.rowcount > 0:
-                return True
-
-            # Next try content or key fuzzy match
-            cur = conn.execute("""
-            UPDATE learned_memories
-            SET is_active = 0, updated_at = ?
-            WHERE is_active = 1 AND (
-                LOWER(key) LIKE ? OR LOWER(content) LIKE ?
-            );
-            """, (now_iso, f"%{target_lower}%", f"%{target_lower}%"))
-            return cur.rowcount > 0
+        if changed:
+            _notify_agent_memory_changed()
+        return changed
     finally:
         conn.close()
 
@@ -249,13 +254,15 @@ def extract_learnings_from_user_text(text: str) -> Optional[Dict[str, Any]]:
                 "acknowledgment": f"💡 *Correction Learned!*\nThank you for correcting me! I've saved: _\"{correction_text}\"_ and will adapt right away."
             }
 
-    # 4. Check for implicit factual knowledge & project context
+    # 4. Check for implicit factual knowledge, exams, habits, and project context
     AUTO_FACT_PATTERNS = [
         (r"(?:i am working on|i'm working on|my project is|my current project is)\s+([^.!?\n]+)", "project", "Working on: {match}"),
+        (r"(?:my|our)\s+((?:[a-zA-Z0-9\-]+\s+){0,3}(?:exam|test|quiz|viva|interview|presentation|lab|deadline|submission)\s+(?:is|are)\s+[^.!?\n]+)", "schedule", "Important schedule/deadline: {match}"),
         (r"(?:my goal is|i want to become|i am targeting|i want to work as|aiming for)\s+([^.!?\n]+)", "goal", "Career goal: {match}"),
         (r"(?:i code in|i program in|my favorite language is)\s+([^.!?\n]+)", "tech", "Primary technical tools: {match}"),
         (r"(?:my college is|i study at|i'm studying at)\s+([^.!?\n]+)", "education", "Studying at: {match}"),
-        (r"(?:i prefer to|i like when|i really like)\s+([^.!?\n]+)", "preference", "User preference: {match}")
+        (r"(?:i usually|i normally|every morning i|every night i)\s+([^.!?\n]+)", "habit", "Daily routine/habit: {match}"),
+        (r"(?:i prefer to|i like when|i really like|my favorite)\s+([^.!?\n]+)", "preference", "User preference: {match}")
     ]
     for pat, key, tmpl in AUTO_FACT_PATTERNS:
         match = re.search(pat, clean_text, re.IGNORECASE)

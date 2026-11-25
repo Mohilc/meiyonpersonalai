@@ -598,7 +598,7 @@ agenticai/
 │   │   └── task.py                   # Task & reminder models
 │   ├── services/                     # Business Logic & Integrations
 │   │   ├── academic_service.py       # Attendance tracking, absences & ReportLab PDF
-│   │   ├── agent_service.py          # LangChain autonomous agent & 14-tool suite
+│   │   ├── agent_service.py          # LangChain autonomous agent & 18-tool suite (with reminders & persistent memory)
 │   │   ├── audit_service.py          # Security audit trail & gate evaluation
 │   │   ├── autofill/                 # Autonomous Form & Link Autofill Engine
 │   │   │   ├── __init__.py           # Package coordinator & exports
@@ -670,9 +670,9 @@ agenticai/
 │       └── train_unsloth.py          # Standalone Unsloth training script
 ├── sql/                              # Database Schemas & Migrations
 │   └── create_verification_vectors.sql # Standalone Supabase pgvector table DDL
-├── tests/                            # Automated Pytest Suite (112/112 Tests Passing)
+├── tests/                            # Automated Pytest Suite (114/114 Tests Passing)
 │   ├── test_academic.py              # Attendance, absence, assignment & PDF tests (5 tests)
-│   ├── test_agent.py                 # LangChain agentic reasoning & tool tests (7 tests)
+│   ├── test_agent.py                 # LangChain reasoning, reminders & memory tests (9 tests)
 │   ├── test_api.py                   # REST endpoint, security & backdoor tests (6 tests)
 │   ├── test_approvals.py             # Security gate & audit tests (1 test)
 │   ├── test_autofill.py              # Autofill, SSRF, injection & history tests (15 tests)
@@ -703,7 +703,7 @@ agenticai/
 
 | Method | Endpoint | Description | Security Guardrail |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/communication/agent/chat` | Multi-step autonomous reasoning across 14 tools | Agentic Tool Calling |
+| `POST` | `/api/communication/agent/chat` | Multi-step autonomous reasoning across 18 tools | Persistent Memory & Context |
 | `POST` | `/api/autofill/fill` | End-to-end form autofill, answer synthesis & bookmarklet | Staged for Review |
 | `POST` | `/api/autofill/parse` | Inspects form URL / HTML and extracts interactive fields | Read-only |
 | `POST` | `/api/autofill/execute` | Executes SSRF-guarded Playwright fill with screenshot verification | Browser Automation |
@@ -765,9 +765,9 @@ uv run python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - **Web Dashboard**: [http://localhost:8000](http://localhost:8000)
 - **Interactive Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-### C. Running the Complete Automated Test Suite (112/112 Tests Passing)
+### C. Running the Complete Automated Test Suite (114/114 Tests Passing)
 
-The test suite thoroughly validates academic tracking, self-learning adaptation, Supabase cloud persistence, prompt injection defense, SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, EmailAI Verification RAG, Unsloth model training, and Autonomous Link & Form Autofill:
+The test suite thoroughly validates academic tracking, self-learning adaptation, Supabase cloud persistence, prompt injection defense, SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
 
 ```powershell
 $env:PYTHONIOENCODING="utf-8"
@@ -776,9 +776,9 @@ uv run pytest -v
 
 ```
 ============================= test session starts =============================
-collected 112 items
+collected 114 items
 tests/test_academic.py ... test_verification_rag.py  [100%]
-================================= 112 passed ==================================
+================================= 114 passed ==================================
 ```
 
 ---

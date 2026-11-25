@@ -29,17 +29,20 @@ def generate_contextual_fallback(prompt: str, candidate_name: str = "Mohil") -> 
     
     if any(w in clean_p for w in ("hi", "hello", "hey", "good morning", "good evening", "how are you", "what's up")):
         return (
-            f"Hey {display_name}! Great to hear from you. I'm right here by your side as your executive partner and buddy.\n\n"
-            f"How are things coming along with your classes at Mar Baselios Christian College and your drone engineering projects today? "
-            f"What's on your mind—want to check your attendance, review emails, or brainstorm?"
+            f"Hey {display_name}! Doing well — hope your classes at Mar Baselios and your drone builds are moving along smoothly today.\n\n"
+            f"What's on the radar right now? Need me to check attendance, set a reminder, or triage your inbox?"
         )
-        
+
     if any(w in clean_p for w in ("tired", "exhausted", "stressed", "overwhelmed", "busy")):
         return (
-            f"I hear you, {display_name}. Balancing an intensive AI & Computer Science curriculum with cutting-edge drone robotics takes serious energy. "
-            f"Remember that steady progress always compounds.\n\n"
-            f"Why don't we take a quick breather and break down your immediate commitments into smaller chunks? "
-            f"What is the single most demanding item on your desk right now?"
+            f"Honestly {display_name}, balancing CSE coursework with drone robotics takes real energy, so it makes total sense if you're running low right now.\n\n"
+            f"Don't sweat trying to tackle everything at once — tell me the one thing bugging you most on your desk and let's knock it out or set a reminder for later."
+        )
+
+    if any(w in clean_p for w in ("remind", "reminder", "alarm", "schedule alert")):
+        return (
+            f"Sure thing, {display_name} — drop what you want to be reminded about and when (like `/remind in 30m check drone battery` or *\"remind me tomorrow at 9am to review DBMS notes\"*), "
+            f"and I'll lock it into your scheduler and ping you right on time."
         )
         
     if any(w in clean_p for w in ("drone", "uav", "telemetry", "yolo", "vision", "robotics")):
@@ -90,9 +93,8 @@ def generate_contextual_fallback(prompt: str, candidate_name: str = "Mohil") -> 
         )
         
     return (
-        f"I hear you, {display_name}! That makes total sense.\n\n"
-        f"As your personal AI partner, I'm right here to think through this with you. "
-        f"Tell me a bit more about what you're aiming for, or let me know if you want me to handle any tasks for you! 😊"
+        f"Got it, {display_name}. That tracks completely.\n\n"
+        f"Tell me a bit more about what outcome you're aiming for — or if you'd like me to save this, set a reminder, or pull live data, just say the word."
     )
 
 

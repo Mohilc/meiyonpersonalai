@@ -128,6 +128,8 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             "• `/tasks` - View scheduled task commitments\n"
             "• `/task add <Title> [| Due Date]` - Add new task commitment (Zapier synced)\n"
             "• `/done <id>` - Mark a task as completed\n"
+            "• `/remind <when> | <message>` - Set proactive reminder (e.g. `/remind in 30m | Check drone battery`)\n"
+            "• `/reminders` - List upcoming & active reminders\n"
             "• `/autofill <url>` - Auto-fill job applications, Google Forms & generate bookmarklet\n"
             "• `/important <Title>: <Content>` - Mark & save critical data/fact\n\n"
             "🧠 *Self-Learning & Adaptive Persona:*\n"
@@ -201,6 +203,43 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
         return (
             f"🧹 *Chat Memory Cleared!*\n"
             f"Starting a fresh conversational slate. What would you like to explore next, {profile.full_name}?"
+        )
+
+    if cmd in ("/reminders", "reminders", "my reminders", "upcoming reminders"):
+        from app.services import reminder_service
+        rems = reminder_service.list_reminders(status="SCHEDULED")
+        if not rems:
+            return "⏰ All caught up — zero scheduled reminders right now! Set one anytime with `/remind in 30m | Check battery` or just tell me naturally."
+        lines = [f"⏰ *Upcoming Reminders ({len(rems)}):*\n"]
+        for r in rems[:8]:
+            ist_str = reminder_service.format_ist_timestamp(r.remind_at)
+            lines.append(f"• *{r.delivery_message}* — `{ist_str}` (ID: `{r.id[:8]}`)")
+        return "\n".join(lines)
+
+    if cmd.startswith("/remind "):
+        from app.services import reminder_service
+        body = clean_text[len("/remind "):].strip()
+        if "|" in body:
+            when_part, msg_part = [p.strip() for p in body.split("|", 1)]
+        else:
+            # Handle forms like "/remind in 30m check battery" or "/remind tomorrow 9am submit assignment"
+            m = re.match(
+                r"^((?:in\s+)?\d+(?:\.\d+)?\s*(?:s|sec|secs|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)|(?:today|tomorrow|tmrw)(?:\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?|\d{1,2}(?::\d{2})?\s*(?:am|pm))\s+(?:to\s+)?(.+)$",
+                body,
+                re.IGNORECASE
+            )
+            if m:
+                when_part, msg_part = m.group(1).strip(), m.group(2).strip()
+            else:
+                when_part, msg_part = "in 30 minutes", body
+        rem, ist_str = reminder_service.schedule_smart_reminder(
+            message_or_title=msg_part,
+            when_str=when_part,
+            channel=platform.upper()
+        )
+        return (
+            f"⏰ Got it! I'll ping you on *{ist_str}* about *{msg_part}*.\n"
+            f"_(Ref: `{rem.id[:8]}`)_"
         )
 
     if cmd.startswith("/autofill ") or cmd.startswith("autofill "):

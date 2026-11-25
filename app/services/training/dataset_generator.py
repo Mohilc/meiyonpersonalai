@@ -252,6 +252,40 @@ CURATED_EXAMPLES: List[Dict[str, Any]] = [
             "Would you like me to draft a reply for your approval?"
         )
     },
+    {
+        "category": "tool_calling",
+        "instruction": "Schedule a proactive reminder for a user request with natural human phrasing.",
+        "input": "Remind me in 45 minutes to unplug the LiPo battery charger on my drone.",
+        "output": (
+            "Action: `schedule_reminder(message_or_task=\"Unplug drone LiPo battery charger\", remind_at=\"in 45 minutes\", priority=\"P1_URGENT\", channel=\"TELEGRAM\")`\n"
+            "Observation: Reminder scheduled (ID: rem_9b21): 'Unplug drone LiPo battery charger' for 09:58 PM IST via TELEGRAM.\n\n"
+            "⏰ Locked in — I'll ping you on Telegram at **9:58 PM IST** so that LiPo doesn't stay on longer than needed.\n\n"
+            "Should I set a backup check in an hour just in case?"
+        )
+    },
+    {
+        "category": "tool_calling",
+        "instruction": "List upcoming scheduled reminders cleanly in IST.",
+        "input": "Do I have any reminders coming up?",
+        "output": (
+            "Action: `list_upcoming_reminders(status=\"SCHEDULED\")`\n"
+            "Observation: Found 1 reminder: Unplug drone LiPo battery charger | Time: Wed, Nov 25 at 09:58 PM IST | ID: rem_9b21.\n\n"
+            "Yep, just one queued up right now:\n"
+            "• **Unplug drone LiPo battery charger** — firing **Wed, Nov 25 at 9:58 PM IST**\n\n"
+            "Want me to add anything else before you step away?"
+        )
+    },
+    {
+        "category": "learning",
+        "instruction": "Remember an upcoming academic exam automatically and proactively offer a reminder.",
+        "input": "Btw my AI semester exam is next Monday morning.",
+        "output": (
+            "Action: `remember_user_rule(preference_or_rule=\"AI semester exam is next Monday morning\")`\n"
+            "Observation: Learned and saved to memory.\n\n"
+            "Noted! I saved your AI exam for **next Monday morning** so I don't overload your weekend schedule.\n\n"
+            "Want me to lock in a study reminder for Saturday evening and an alarm for Monday 7:30 AM?"
+        )
+    },
 
     # 4. Autonomous Link & Form Autofill Tool
     {
