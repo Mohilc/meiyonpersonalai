@@ -64,11 +64,11 @@ Because fine-tuning requires an NVIDIA CUDA GPU, you can train Meiyon completely
 If you have a local NVIDIA GPU (RTX 3060/4060 or higher):
 
 ```bash
-# 1. Export fresh datasets from your active Meiyon database
+# 1. Export clean curated datasets (or add --include-live-db to include sanitized local DB records)
 uv run python scripts/export_training_data.py
 
-# 2. Run the Unsloth training script
-uv run python scripts/training/train_unsloth.py
+# 2. Run the hardened Unsloth v2 training script (with train_on_responses_only + eval benchmark)
+uv run python scripts/training/train_unsloth.py --model llama-3.2-3b --max-steps 60
 ```
 
 ---
@@ -91,7 +91,7 @@ ollama run meiyon "Check my college attendance and alert me on detention risk."
 
 ### Connect Ollama to Meiyon:
 
-In your `.env` file, enable the local model:
+In your `.env` file, enable the local model (non-localhost endpoints require HTTPS):
 
 ```env
 # Route queries to your local sub-50ms Ollama model first
@@ -110,6 +110,6 @@ Meiyon includes dedicated REST endpoints for monitoring and triggering dataset u
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/training/status` | Current dataset sample counts, categories, and base model specs |
-| `POST` | `/api/training/export` | Generates and saves fresh Alpaca, ShareGPT, and Llama-3 datasets |
-| `GET` | `/api/training/dataset?format=alpaca` | Streams raw training data in JSON for Colab / cloud training |
+| `GET` | `/api/training/status` | Clean dataset sample counts, quality score, and base model specs |
+| `POST` | `/api/training/export` | Generates Alpaca, ShareGPT, Llama-3 & 90/10 Train/Val splits (requires `x-sync-secret` header) |
+| `GET` | `/api/training/dataset?format=alpaca` | Streams curated dataset in JSON (`include_live_db=true` requires `x-sync-secret` header) |

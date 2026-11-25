@@ -28,7 +28,12 @@ _LOCAL_VECTOR_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
 def _get_table_name() -> str:
-    return getattr(settings, "VERIFICATION_TABLE_NAME", "") or os.environ.get("VERIFICATION_TABLE_NAME", DEFAULT_TABLE_NAME)
+    raw = getattr(settings, "VERIFICATION_TABLE_NAME", "") or os.environ.get("VERIFICATION_TABLE_NAME", DEFAULT_TABLE_NAME)
+    import re
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", raw):
+        logger.warning("Invalid VERIFICATION_TABLE_NAME '%s'; falling back to default '%s'.", raw, DEFAULT_TABLE_NAME)
+        return DEFAULT_TABLE_NAME
+    return raw
 
 
 def _get_supabase_db_url() -> str:

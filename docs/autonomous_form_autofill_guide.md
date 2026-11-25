@@ -50,15 +50,13 @@ flowchart TD
      - Real-time YOLO aerial object detection with TensorRT FP16 quantization (45+ FPS on edge hardware)
      - Meiyon autonomous executive AI manager (FastAPI, SQLite WAL, multi-agent orchestration)
 
-4. **🛡️ 1-Click Browser Bookmarklet**:
-   - Generates an executable single-line bookmarklet:
-     ```javascript
-     javascript:(function(){ ... })();
-     ```
-   - Dispatches native `input` and `change` browser events so modern frontend frameworks (**React**, **Vue**, **Angular**) register every field update in `< 1ms`.
+4. **🛡️ SSRF-Safe & XSS-Hardened Browser Execution**:
+   - Enforces external HTTP/HTTPS SSRF validation (blocking `127.0.0.1`, private RFC1918 LANs, cloud metadata `169.254.169.254`, `file://`, and NAT64-wrapped internal IPs).
+   - Sanitizes untrusted webpage labels against prompt injections.
+   - Serializes bookmarklets via safe JSON encoding (`<`/`>`/`&` escaped) with React/Vue native property setters supporting inputs, selects, checkboxes, and radio buttons in `< 1ms`.
 
-5. **📱 Mobile Bot Commands**:
-   - Send `/autofill <url>` in Telegram or WhatsApp to instantly receive the field breakdown and pre-filled answers.
+5. **📱 Mobile Bot & Dashboard Controls**:
+   - Send `/autofill <url>` in Telegram/WhatsApp or paste a link in the **Resume & Applications** Web Dashboard tab.
 
 ---
 
@@ -66,7 +64,8 @@ flowchart TD
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `POST` | `/api/autofill/parse` | Inspects a form URL or raw HTML and returns detected fields |
-| `POST` | `/api/autofill/fill` | End-to-end: parses form, matches profile, generates tailored answers, and produces bookmarklet |
-| `POST` | `/api/autofill/execute` | Executes headless Playwright browser to populate live page and capture screenshot |
+| `POST` | `/api/autofill/parse` | Inspects a validated form URL or raw HTML and returns sanitized fields |
+| `POST` | `/api/autofill/fill` | End-to-end: parses form, matches profile/custom notes, generates safe bookmarklet & Playwright script |
+| `POST` | `/api/autofill/execute` | Executes SSRF-guarded headless Playwright browser to populate live page and capture screenshot |
+| `GET` | `/api/autofill/history` | Lists recent autofill runs, coverage %, and flagged security warnings |
 | `GET` | `/api/autofill/supported-platforms` | Returns list of recognized ATS portals and supported field categories |

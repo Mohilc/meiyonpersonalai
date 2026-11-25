@@ -112,10 +112,14 @@ def execute_approved_mcp_action(approval_id: str):
 from fastapi import File, UploadFile
 from app.services import llm_service
 
+MAX_OCR_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB safety cap
+
 @router.post("/ocr/extract")
 async def extract_text_ocr(file: UploadFile = File(...)):
     """Extracts text from uploaded image using NVIDIA Nemotron OCR v2."""
-    contents = await file.read()
+    contents = await file.read(MAX_OCR_IMAGE_BYTES + 1)
+    if len(contents) > MAX_OCR_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded image exceeds 10 MB size limit.")
     fmt = file.filename.split(".")[-1] if file.filename and "." in file.filename else "png"
     result = llm_service.extract_text_with_ocr(image_bytes=contents, image_format=fmt)
     return result
@@ -127,7 +131,9 @@ async def analyze_document_ocr(
     prompt: Optional[str] = Query(None)
 ):
     """Performs OCR and executive AI synthesis on uploaded document or screenshot."""
-    contents = await file.read()
+    contents = await file.read(MAX_OCR_IMAGE_BYTES + 1)
+    if len(contents) > MAX_OCR_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded image exceeds 10 MB size limit.")
     fmt = file.filename.split(".")[-1] if file.filename and "." in file.filename else "png"
     result = llm_service.analyze_document_with_ocr(image_bytes=contents, prompt=prompt, image_format=fmt)
     return result

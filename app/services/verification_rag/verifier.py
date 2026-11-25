@@ -17,6 +17,7 @@ Returns strict JSON schema:
 import re
 import time
 import json
+import hashlib
 import logging
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone
@@ -25,9 +26,10 @@ from app.services.verification_rag import vector_index
 
 logger = logging.getLogger(__name__)
 
-# Fast in-memory TTL query cache (5 minute expiry) to guarantee sub-millisecond repeated checks
+# Fast in-memory TTL query cache (5 minute expiry, bounded max size to prevent memory exhaustion)
 _VERIFICATION_CACHE: Dict[str, Dict[str, Any]] = {}
 CACHE_TTL_SECONDS = 300
+MAX_CACHE_ENTRIES = 1000
 
 
 def _extract_domain(email_or_domain: str) -> str:
@@ -61,7 +63,8 @@ def verify_sender_context(
     clean_msg = (message_text or "").strip()
     platform = source_platform if source_platform in ("Email", "LinkedIn") else "Email"
 
-    cache_key = f"{clean_sender}:{clean_domain}:{platform}:{hash(clean_msg[:120])}"
+    msg_digest = hashlib.sha256(clean_msg[:500].encode("utf-8", errors="ignore")).hexdigest()[:16]
+    cache_key = f"{clean_sender}:{clean_domain}:{platform}:{msg_digest}"
 
     # 1. Check TTL cache
     cached = _VERIFICATION_CACHE.get(cache_key)
@@ -141,8 +144,6 @@ def verify_sender_context(
                 if any(w in msg_lower for w in recruiting_cues) or risk_flags:
                     risk_flags.append(f"Free webmail domain '{clean_domain}' used for recruiter communication.")
                     confidence_score = min(confidence_score, 0.35)
-                    risk_flags.append(f"Free webmail domain '{clean_domain}' used for recruiter communication.")
-                    confidence_score = min(confidence_score, 0.35)
 
         # Baseline adjustments if no risks found and domain looks legitimate
         if not risk_flags and clean_domain:
@@ -166,7 +167,11 @@ def verify_sender_context(
         "elapsed_ms": elapsed_ms
     }
 
-    # Cache result
+    # Cache result with bounded capacity (FIFO eviction when full)
+    if len(_VERIFICATION_CACHE) >= MAX_CACHE_ENTRIES:
+        oldest_key = next(iter(_VERIFICATION_CACHE))
+        _VERIFICATION_CACHE.pop(oldest_key, None)
+
     _VERIFICATION_CACHE[cache_key] = {
         "data": final_result,
         "_cached_at": time.time()

@@ -238,6 +238,18 @@ def init_db():
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS autofill_history (
+            id TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            total_fields INTEGER NOT NULL,
+            filled_count INTEGER NOT NULL,
+            fill_percentage REAL NOT NULL,
+            security_warnings TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL
+        );
         """)
 
         # Migration: Add external_id to email_messages if upgrading existing db

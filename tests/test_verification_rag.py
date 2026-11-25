@@ -137,8 +137,11 @@ def test_api_verification_routes(client):
     assert verify_data["confidence_score"] >= 0.70
     assert "matched_entities" in verify_data
 
-    # 3. Sync Drive endpoint (with valid secret)
+    # 3. Sync Drive endpoint rejects query-string secret & invalid secret, accepts valid header
     from app.config import settings
+    res_no_header = client.post(f"/api/verification/sync-drive?secret={settings.VERIFICATION_SYNC_SECRET}")
+    assert res_no_header.status_code == 401
+
     res_sync = client.post(
         "/api/verification/sync-drive",
         headers={"x-sync-secret": settings.VERIFICATION_SYNC_SECRET}

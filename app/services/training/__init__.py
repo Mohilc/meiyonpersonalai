@@ -9,6 +9,8 @@ from app.services.training.dataset_generator import (
     generate_full_dataset,
     export_dataset_files,
     get_dataset_statistics,
+    evaluate_dataset_quality,
+    split_train_val,
     convert_to_alpaca,
     convert_to_sharegpt,
     convert_to_llama3_text
@@ -22,6 +24,8 @@ __all__ = [
     "generate_full_dataset",
     "export_dataset_files",
     "get_dataset_statistics",
+    "evaluate_dataset_quality",
+    "split_train_val",
     "convert_to_alpaca",
     "convert_to_sharegpt",
     "convert_to_llama3_text"

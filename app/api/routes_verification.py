@@ -6,9 +6,10 @@ Endpoints:
 - GET  /api/verification/status     : Health, stats, and vector count.
 """
 import os
+import hmac
 import logging
 from typing import Optional, Dict, Any, List
-from fastapi import APIRouter, HTTPException, Header, Query, status
+from fastapi import APIRouter, HTTPException, Header, status
 from pydantic import BaseModel, Field
 
 from app.config import settings
@@ -39,32 +40,33 @@ class VerificationResponse(BaseModel):
     elapsed_ms: float = 0.0
 
 
-def _check_sync_authorization(x_sync_secret: Optional[str] = Header(None), secret: Optional[str] = Query(None)):
-    """Verifies that the caller has provided the correct sync secret if configured."""
+def _check_sync_authorization(x_sync_secret: Optional[str] = Header(None)):
+    """Verifies that the caller has provided the correct sync secret via header."""
     expected_secret = getattr(settings, "VERIFICATION_SYNC_SECRET", "") or os.environ.get("VERIFICATION_SYNC_SECRET", "").strip()
+    if expected_secret == "meiyon-verification-sync-secret-key":
+        logger.warning("VERIFICATION_SYNC_SECRET is using the default fallback value; override it in production .env.")
     if expected_secret:
-        provided = x_sync_secret or secret
-        if provided != expected_secret:
+        provided = x_sync_secret or ""
+        if not hmac.compare_digest(provided.encode("utf-8"), expected_secret.encode("utf-8")):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Unauthorized: Invalid or missing verification sync secret."
+                detail="Unauthorized: Invalid or missing verification sync secret header."
             )
 
 
 @router.post("/sync-drive", summary="Trigger Google Drive Document Sync & pgvector Upsert")
 def sync_drive(
     req: Optional[SyncDriveRequest] = None,
-    x_sync_secret: Optional[str] = Header(None),
-    secret: Optional[str] = Query(None)
+    x_sync_secret: Optional[str] = Header(None)
 ):
     """
     On-demand indexing trigger.
     Reads verified allowlists, recruiter directories, and scam patterns from Google Drive
     and incrementally upserts them into the Supabase pgvector store.
     
-    Protected via VERIFICATION_SYNC_SECRET.
+    Protected via VERIFICATION_SYNC_SECRET (x-sync-secret header).
     """
-    _check_sync_authorization(x_sync_secret, secret)
+    _check_sync_authorization(x_sync_secret)
     folder_id = req.folder_id if req else None
 
     logger.info("Initiating manual verification sync from Google Drive...")
@@ -77,7 +79,7 @@ def sync_drive(
         }
     except Exception as e:
         logger.error("Error during verification sync: %s", str(e))
-        raise HTTPException(status_code=500, detail=f"Sync failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Verification sync failed due to an internal error.")
 
 
 @router.post("/verify", response_model=VerificationResponse, summary="Fast Live Message Verification")

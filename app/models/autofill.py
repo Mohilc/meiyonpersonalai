@@ -42,11 +42,12 @@ class FilledFormField(BaseModel):
 
 class AutofillRequest(BaseModel):
     """Payload to request automated form parsing and answer generation."""
-    url: str
-    raw_html: Optional[str] = None
-    job_title: Optional[str] = None
-    company_name: Optional[str] = None
-    custom_notes: Optional[str] = None
+    url: str = Field(..., max_length=2048)
+    raw_html: Optional[str] = Field(None, max_length=2_000_000)
+    job_title: Optional[str] = Field(None, max_length=200)
+    company_name: Optional[str] = Field(None, max_length=200)
+    custom_notes: Optional[str] = Field(None, max_length=2000)
+    use_ai_synthesis: bool = False
 
 
 class FormAutofillResult(BaseModel):
@@ -62,11 +63,25 @@ class FormAutofillResult(BaseModel):
     javascript_bookmarklet: str
     playwright_script: str
     staged_for_review: bool = True
+    security_warnings: List[str] = Field(default_factory=list)
     summary: str
 
 
 class AutofillExecuteRequest(BaseModel):
     """Request to execute headless browser form filling via Playwright."""
-    url: str
+    url: str = Field(..., max_length=2048)
     field_values: Dict[str, str] = Field(default_factory=dict)
     take_screenshot: bool = True
+
+
+class AutofillHistoryItem(BaseModel):
+    """Persisted record of an autofill preparation run."""
+    id: str
+    url: str
+    title: str
+    platform: str
+    total_fields: int
+    filled_count: int
+    fill_percentage: float
+    security_warnings: List[str] = Field(default_factory=list)
+    created_at: str

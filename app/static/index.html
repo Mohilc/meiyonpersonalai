@@ -263,6 +263,41 @@
             </div>
           </div>
 
+          <div class="panel" style="margin-bottom: 1.5rem;">
+            <div class="panel-header">
+              <h2 class="panel-title">⚡ Autonomous Link &amp; Form Autofill</h2>
+              <div class="tag tag-inferred" id="autofill-platform-badge">Ready (Greenhouse, Lever, Google Forms)</div>
+            </div>
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; margin-bottom: 0.75rem;">
+              <input type="url" id="autofill-url-input" class="form-input" placeholder="https://boards.greenhouse.io/company/jobs/123">
+              <input type="text" id="autofill-company-input" class="form-input" placeholder="Company Name (optional)">
+              <input type="text" id="autofill-role-input" class="form-input" placeholder="Role / Job Title (optional)">
+            </div>
+            <div style="display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.75rem;">
+              <input type="text" id="autofill-notes-input" class="form-input" style="flex: 1; min-width: 240px;" placeholder="Custom essay notes (optional, e.g. Highlight ROS2 Jetson telemetry)">
+              <label style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.85rem; color: var(--text-muted); cursor: pointer;">
+                <input type="checkbox" id="autofill-ai-toggle">
+                <span>AI Essay Synthesis</span>
+              </label>
+              <button class="btn btn-primary" id="btn-run-autofill">⚡ Parse &amp; Auto-Fill</button>
+            </div>
+            <div id="autofill-warnings-box" style="display: none; padding: 0.6rem 0.9rem; border-radius: 8px; background: rgba(239, 68, 68, 0.14); color: #fca5a5; font-size: 0.82rem; margin-bottom: 0.75rem;"></div>
+            <div id="autofill-result-panel" style="display: none;">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.75rem;">
+                <div id="autofill-result-summary" style="font-size: 0.85rem; color: var(--text-muted);"></div>
+                <div style="display: flex; gap: 0.5rem;">
+                  <button class="btn btn-primary btn-sm" id="btn-copy-bookmarklet">📋 Copy 1-Click Bookmarklet</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-copy-playwright">🐍 Copy Playwright Script</button>
+                </div>
+              </div>
+              <div class="task-list" id="autofill-fields-container" style="max-height: 320px; overflow-y: auto;"></div>
+            </div>
+            <div style="margin-top: 1rem;">
+              <div style="font-size: 0.8rem; font-weight: 600; color: var(--text-muted); margin-bottom: 0.4rem;">Recent Autofill History</div>
+              <div id="autofill-history-container" style="font-size: 0.82rem; color: var(--text-sub);">Loading history...</div>
+            </div>
+          </div>
+
           <div class="panel">
             <div class="panel-header">
               <h2 class="panel-title">Applications Tracker & Stages</h2>

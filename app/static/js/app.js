@@ -89,6 +89,20 @@ const elements = {
   masterResumeSummaryCard: document.getElementById('master-resume-summary-card'),
   masterAtsScore: document.getElementById('master-ats-score'),
   applicationsContainer: document.getElementById('applications-container'),
+  autofillUrlInput: document.getElementById('autofill-url-input'),
+  autofillCompanyInput: document.getElementById('autofill-company-input'),
+  autofillRoleInput: document.getElementById('autofill-role-input'),
+  autofillNotesInput: document.getElementById('autofill-notes-input'),
+  autofillAiToggle: document.getElementById('autofill-ai-toggle'),
+  btnRunAutofill: document.getElementById('btn-run-autofill'),
+  autofillPlatformBadge: document.getElementById('autofill-platform-badge'),
+  autofillWarningsBox: document.getElementById('autofill-warnings-box'),
+  autofillResultPanel: document.getElementById('autofill-result-panel'),
+  autofillResultSummary: document.getElementById('autofill-result-summary'),
+  autofillFieldsContainer: document.getElementById('autofill-fields-container'),
+  btnCopyBookmarklet: document.getElementById('btn-copy-bookmarklet'),
+  btnCopyPlaywright: document.getElementById('btn-copy-playwright'),
+  autofillHistoryContainer: document.getElementById('autofill-history-container'),
   
   // Tailored Modal
   tailoredModal: document.getElementById('tailored-modal'),
@@ -267,7 +281,7 @@ function setupTabs() {
 
     if (tab === 'tasks') loadTasks();
     if (tab === 'jobs') loadJobs();
-    if (tab === 'career') { loadMasterResume(); loadApplications(); }
+    if (tab === 'career') { loadMasterResume(); loadApplications(); loadAutofillHistory(); }
     if (tab === 'comms') loadCommunications();
     if (tab === 'reminders') loadReminders();
     if (tab === 'approvals') loadApprovals();
@@ -787,6 +801,99 @@ function renderApplicationsList(apps) {
 
     elements.applicationsContainer.appendChild(div);
   });
+}
+
+// Autonomous Link & Form Autofill
+let _latestAutofillResult = null;
+
+async function runLinkAutofill() {
+  if (!elements.autofillUrlInput) return;
+  const url = elements.autofillUrlInput.value.trim();
+  if (!url) {
+    alert("Please enter a valid HTTPS application or Google Form URL.");
+    return;
+  }
+
+  try {
+    elements.btnRunAutofill.disabled = true;
+    elements.btnRunAutofill.textContent = "Inspecting...";
+    if (elements.autofillWarningsBox) elements.autofillWarningsBox.style.display = 'none';
+
+    const payload = {
+      url,
+      company_name: elements.autofillCompanyInput ? elements.autofillCompanyInput.value.trim() || null : null,
+      job_title: elements.autofillRoleInput ? elements.autofillRoleInput.value.trim() || null : null,
+      custom_notes: elements.autofillNotesInput ? elements.autofillNotesInput.value.trim() || null : null,
+      use_ai_synthesis: elements.autofillAiToggle ? elements.autofillAiToggle.checked : false
+    };
+
+    const res = await api.post('/api/autofill/fill', payload);
+    _latestAutofillResult = res;
+
+    if (elements.autofillPlatformBadge) {
+      elements.autofillPlatformBadge.textContent = `${res.detected_platform} (${res.fill_percentage}% mapped)`;
+    }
+    if (elements.autofillWarningsBox && res.security_warnings && res.security_warnings.length > 0) {
+      elements.autofillWarningsBox.textContent = "🛡️ Security Notices: " + res.security_warnings.join(" | ");
+      elements.autofillWarningsBox.style.display = 'block';
+    }
+    if (elements.autofillResultSummary) {
+      elements.autofillResultSummary.textContent = `${res.title} — ${res.filled_count}/${res.total_fields} fields populated (staged for review).`;
+    }
+    if (elements.autofillFieldsContainer) {
+      elements.autofillFieldsContainer.textContent = '';
+      res.filled_fields.forEach(item => {
+        const row = document.createElement('div');
+        row.className = 'task-item';
+
+        const left = document.createElement('div');
+        left.className = 'task-left';
+        left.style.width = '100%';
+
+        const lbl = document.createElement('div');
+        lbl.className = 'task-title';
+        lbl.textContent = `${item.field.label} [${item.source}]`;
+
+        const valBox = document.createElement('div');
+        valBox.style.fontSize = '0.8rem';
+        valBox.style.color = 'var(--text-muted)';
+        valBox.style.marginTop = '0.2rem';
+        valBox.textContent = item.suggested_value;
+
+        left.appendChild(lbl);
+        left.appendChild(valBox);
+        row.appendChild(left);
+        elements.autofillFieldsContainer.appendChild(row);
+      });
+    }
+    if (elements.autofillResultPanel) elements.autofillResultPanel.style.display = 'block';
+    await loadAutofillHistory();
+  } catch (err) {
+    alert("Autofill failed: " + err.message);
+  } finally {
+    elements.btnRunAutofill.disabled = false;
+    elements.btnRunAutofill.textContent = "⚡ Parse & Auto-Fill";
+  }
+}
+
+async function loadAutofillHistory() {
+  if (!elements.autofillHistoryContainer) return;
+  try {
+    const items = await api.get('/api/autofill/history?limit=5');
+    elements.autofillHistoryContainer.textContent = '';
+    if (!items || items.length === 0) {
+      elements.autofillHistoryContainer.textContent = 'No autofill runs logged yet.';
+      return;
+    }
+    items.forEach(it => {
+      const row = document.createElement('div');
+      row.style.marginBottom = '0.25rem';
+      row.textContent = `• [${it.platform}] ${it.title} — ${it.filled_count}/${it.total_fields} (${it.fill_percentage}%)`;
+      elements.autofillHistoryContainer.appendChild(row);
+    });
+  } catch (err) {
+    console.error("Failed loading autofill history:", err);
+  }
 }
 
 // Reminders
@@ -1443,6 +1550,25 @@ function setupEventListeners() {
   // Tailored modal listeners
   if (elements.btnCloseTailoredModal) elements.btnCloseTailoredModal.addEventListener('click', () => elements.tailoredModal.classList.remove('active'));
   if (elements.btnCloseTailoredBtn) elements.btnCloseTailoredBtn.addEventListener('click', () => elements.tailoredModal.classList.remove('active'));
+
+  // Autofill listeners
+  if (elements.btnRunAutofill) elements.btnRunAutofill.addEventListener('click', runLinkAutofill);
+  if (elements.btnCopyBookmarklet) {
+    elements.btnCopyBookmarklet.addEventListener('click', async () => {
+      if (_latestAutofillResult && _latestAutofillResult.javascript_bookmarklet) {
+        await navigator.clipboard.writeText(_latestAutofillResult.javascript_bookmarklet);
+        alert("✅ Bookmarklet copied! Paste it into your browser bookmark URL bar.");
+      }
+    });
+  }
+  if (elements.btnCopyPlaywright) {
+    elements.btnCopyPlaywright.addEventListener('click', async () => {
+      if (_latestAutofillResult && _latestAutofillResult.playwright_script) {
+        await navigator.clipboard.writeText(_latestAutofillResult.playwright_script);
+        alert("🐍 Playwright script copied to clipboard!");
+      }
+    });
+  }
 
   // Communications & MCP listeners
   if (elements.btnSyncGmail) elements.btnSyncGmail.addEventListener('click', syncGmailMCP);

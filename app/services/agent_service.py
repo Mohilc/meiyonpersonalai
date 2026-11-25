@@ -303,7 +303,7 @@ if LANGCHAIN_AVAILABLE:
             company_name: Optional company or organization name
         """
         try:
-            from app.services.autofill import autofill_form
+            from app.services.autofill import autofill_form, UnsafeURLError
             res = autofill_form(url=url, job_title=job_title_or_role, company_name=company_name)
             lines = [
                 f"📋 Form Autofill Ready for {res.detected_platform} ({res.title})",
@@ -314,10 +314,15 @@ if LANGCHAIN_AVAILABLE:
             for ff in res.filled_fields[:5]:
                 val_snip = ff.suggested_value[:40] + "..." if len(ff.suggested_value) > 40 else ff.suggested_value
                 lines.append(f"  - {ff.field.label}: {val_snip} [{ff.source}]")
+            if res.security_warnings:
+                lines.append(f"⚠️ Security Notice: {len(res.security_warnings)} suspicious pattern(s) sanitized.")
             lines.append("\n⚡ 1-Click Browser Bookmarklet Generated (staged for review).")
             return "\n".join(lines)
+        except UnsafeURLError as e:
+            return f"🛡️ SSRF Security Block: {str(e)}"
         except Exception as e:
-            return f"Error autofilling form: {str(e)}"
+            logger.error("Agent autofill error: %s", str(e))
+            return "Error autofilling form: Unable to process the requested URL safely."
 
     ALL_AGENT_TOOLS.append(autofill_link_or_form)
 else:

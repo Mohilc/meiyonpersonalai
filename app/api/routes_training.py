@@ -1,10 +1,11 @@
 """FastAPI routes for Unsloth AI Model Training, dataset management, and fine-tuning exports."""
 import os
-import json
-from pathlib import Path
+import hmac
+import logging
+from urllib.parse import urlparse
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Query, Response
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi import APIRouter, HTTPException, Header, Query, status
+from fastapi.responses import JSONResponse
 
 from app.services.training import (
     get_dataset_statistics,
@@ -18,13 +19,36 @@ from app.services.training import (
 )
 from app.config import settings
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/training", tags=["model-training"])
+
+
+def _verify_training_secret(x_sync_secret: Optional[str]) -> None:
+    """Enforces header authentication using constant-time digest comparison."""
+    expected = getattr(settings, "VERIFICATION_SYNC_SECRET", "") or os.environ.get("VERIFICATION_SYNC_SECRET", "").strip()
+    if expected:
+        provided = x_sync_secret or ""
+        if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Missing or invalid x-sync-secret header."
+            )
+
+
+def _safe_endpoint_label(raw_url: str) -> str:
+    """Masks non-localhost endpoint hosts so private deployment URLs aren't leaked publicly."""
+    parsed = urlparse(raw_url or "")
+    host = (parsed.hostname or "").lower()
+    if host in ("localhost", "127.0.0.1"):
+        return raw_url
+    return f"{parsed.scheme}://[PRIVATE_ENDPOINT]" if parsed.scheme else "[UNCONFIGURED]"
 
 
 @router.get("/status")
 def get_training_status():
-    """Returns dataset metrics, supported base models, and fine-tuning recommendations."""
-    stats = get_dataset_statistics()
+    """Returns clean curated dataset metrics, supported base models, and fine-tuning status."""
+    stats = get_dataset_statistics(include_live_db=False)
     fine_tuned_active = getattr(settings, "FINE_TUNED_MODEL_ENABLED", False)
     fine_tuned_url = getattr(settings, "FINE_TUNED_MODEL_URL", "http://localhost:11434/v1")
     fine_tuned_name = getattr(settings, "FINE_TUNED_MODEL_NAME", "meiyon:latest")
@@ -36,7 +60,7 @@ def get_training_status():
         "default_base_model": DEFAULT_BASE_MODEL,
         "fine_tuned_runtime": {
             "enabled": fine_tuned_active,
-            "endpoint_url": fine_tuned_url,
+            "endpoint_url": _safe_endpoint_label(fine_tuned_url),
             "model_name": fine_tuned_name
         },
         "colab_notebook_path": "notebooks/meiyon_unsloth_finetuning.ipynb",
@@ -48,31 +72,45 @@ def get_training_status():
 
 
 @router.post("/export")
-def trigger_dataset_export():
-    """Generates fresh Alpaca, ShareGPT, and Llama-3 instruction datasets from live database."""
+def trigger_dataset_export(
+    include_live_db: bool = Query(True, description="Include sanitized SQLite profile, memories, and tasks"),
+    x_sync_secret: Optional[str] = Header(None)
+):
+    """
+    Generates fresh Alpaca, ShareGPT, Llama-3, and Train/Val instruction datasets.
+    Protected via x-sync-secret header to safeguard local database exports.
+    """
+    _verify_training_secret(x_sync_secret)
     try:
-        results = export_dataset_files()
-        stats = get_dataset_statistics()
+        results = export_dataset_files(include_live_db=include_live_db)
+        stats = get_dataset_statistics(include_live_db=include_live_db)
         return {
             "success": True,
-            "message": f"Successfully exported {stats['total_samples']} training samples.",
+            "message": f"Successfully exported {stats['total_samples']} clean training samples.",
             "exported_files": results,
             "statistics": stats
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to export training dataset: {str(e)}")
+        logger.error("Dataset export error: %s", str(e))
+        raise HTTPException(status_code=500, detail="Failed to export training dataset.")
 
 
 @router.get("/dataset")
-def download_dataset(format: str = Query("alpaca", enum=["alpaca", "sharegpt", "llama3"])):
-    """Downloads or previews the generated training dataset in requested format."""
-    samples = generate_full_dataset()
+def download_dataset(
+    format: str = Query("alpaca", enum=["alpaca", "sharegpt", "llama3"]),
+    include_live_db: bool = Query(False, description="Include SQLite memories/tasks (requires x-sync-secret header)"),
+    x_sync_secret: Optional[str] = Header(None)
+):
+    """
+    Downloads the training dataset. By default returns ONLY sanitized curated scenarios;
+    setting include_live_db=true requires x-sync-secret authentication.
+    """
+    if include_live_db:
+        _verify_training_secret(x_sync_secret)
+
+    samples = generate_full_dataset(include_live_db=include_live_db, sanitize_pii=True)
     if format == "alpaca":
-        data = convert_to_alpaca(samples)
-        return JSONResponse(content=data)
+        return JSONResponse(content=convert_to_alpaca(samples))
     elif format == "sharegpt":
-        data = convert_to_sharegpt(samples)
-        return JSONResponse(content=data)
-    else:
-        data = convert_to_llama3_text(samples)
-        return JSONResponse(content=data)
+        return JSONResponse(content=convert_to_sharegpt(samples))
+    return JSONResponse(content=convert_to_llama3_text(samples))

@@ -96,7 +96,7 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
         tok_set = bool(settings.TELEGRAM_BOT_TOKEN)
         masked_tok = settings.TELEGRAM_BOT_TOKEN[:6] + "..." + settings.TELEGRAM_BOT_TOKEN[-4:] if tok_set else "NOT SET"
         from app.services import agent_service
-        agent_status = "🟢 Active (12 tools)" if agent_service.is_agent_available() else "🔴 Inactive"
+        agent_status = f"🟢 Active ({len(agent_service.ALL_AGENT_TOOLS)} tools)" if agent_service.is_agent_available() else "🔴 Inactive"
         return (
             f"🤖 *Meiyon System Diagnostics:*\n"
             f"• *Telegram Enabled:* `{settings.TELEGRAM_ENABLED}`\n"
@@ -128,6 +128,7 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             "• `/tasks` - View scheduled task commitments\n"
             "• `/task add <Title> [| Due Date]` - Add new task commitment (Zapier synced)\n"
             "• `/done <id>` - Mark a task as completed\n"
+            "• `/autofill <url>` - Auto-fill job applications, Google Forms & generate bookmarklet\n"
             "• `/important <Title>: <Content>` - Mark & save critical data/fact\n\n"
             "🧠 *Self-Learning & Adaptive Persona:*\n"
             "• `/memory` - View everything I've learned about your habits & style\n"
@@ -205,23 +206,28 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
     if cmd.startswith("/autofill ") or cmd.startswith("autofill "):
         target_url = clean_text.split(maxsplit=1)[1].strip()
         try:
-            from app.services.autofill import autofill_form
+            from app.services.autofill import autofill_form, UnsafeURLError
             res = autofill_form(url=target_url)
             field_lines = []
             for ff in res.filled_fields[:5]:
                 field_lines.append(f"• *{ff.field.label}:* `{ff.suggested_value[:35]}`")
             fields_str = "\n".join(field_lines)
+            warn_banner = f"\n⚠️ *Security Notices:* {len(res.security_warnings)} prompt-injection pattern(s) neutralized.\n" if res.security_warnings else ""
             return (
                 f"📋 *MEIYON AUTOFILL ENGINE*\n\n"
                 f"• *Platform:* {res.detected_platform} ({res.title})\n"
                 f"• *Target Link:* {res.url}\n"
                 f"• *Coverage:* {res.filled_count}/{res.total_fields} fields mapped ({res.fill_percentage}%)\n\n"
-                f"✅ *Sample Pre-Filled Values:*\n{fields_str}\n\n"
-                f"💡 *1-Click Bookmarklet:* Use `/api/autofill/fill` to retrieve the complete JavaScript bookmarklet or Playwright automation script.\n"
+                f"✅ *Sample Pre-Filled Values:*\n{fields_str}\n"
+                f"{warn_banner}\n"
+                f"💡 *1-Click Bookmarklet:* Open the *Resume & Applications* dashboard tab or call `/api/autofill/fill` to copy your instant autofill bookmarklet.\n"
                 f"🛡️ *Status:* Staged for human review."
             )
+        except UnsafeURLError as e:
+            return f"🛡️ *Security Block:* {str(e)}"
         except Exception as e:
-            return f"❌ Error autofilling form: {str(e)}"
+            logger.error("Bot /autofill error: %s", str(e))
+            return "❌ Unable to process this form URL safely. Ensure it is a valid HTTPS link."
 
     is_briefing_query = cmd in ("/briefing", "briefing", "today", "schedule", "daily briefing") or any(p in cmd for p in (
         "daily briefing", "briefing", "give me my briefing", "what are my priorities", "what should i do today",

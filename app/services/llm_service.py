@@ -146,7 +146,17 @@ def generate_completion(
     # 0. Fine-Tuned Model priority check (e.g., local Ollama / vLLM / Unsloth fine-tuned model)
     if getattr(settings, "FINE_TUNED_MODEL_ENABLED", False):
         try:
-            ft_url = f"{settings.FINE_TUNED_MODEL_URL.rstrip('/')}/chat/completions"
+            from urllib.parse import urlparse
+            ft_base = settings.FINE_TUNED_MODEL_URL.rstrip("/")
+            ft_parsed = urlparse(ft_base)
+            ft_scheme = (ft_parsed.scheme or "").lower()
+            ft_host = (ft_parsed.hostname or "").lower()
+            if ft_scheme not in ("http", "https"):
+                raise ValueError(f"Unsupported fine-tuned endpoint scheme '{ft_scheme}'.")
+            if ft_scheme == "http" and ft_host not in ("localhost", "127.0.0.1", "::1"):
+                raise ValueError("Insecure plain HTTP blocked for remote fine-tuned model URL; use HTTPS.")
+
+            ft_url = f"{ft_base}/chat/completions"
             ft_messages: List[Dict[str, str]] = []
             if system_prompt:
                 ft_messages.append({"role": "system", "content": system_prompt})

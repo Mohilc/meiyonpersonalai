@@ -1,5 +1,4 @@
 """Training configuration and hyperparameter specifications for Unsloth AI fine-tuning."""
-import os
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List, Dict, Any
@@ -20,6 +19,7 @@ SUPPORTED_BASE_MODELS = {
 
 DEFAULT_BASE_MODEL = "unsloth/Llama-3.2-3B-Instruct"
 
+
 @dataclass
 class UnslothTrainingConfig:
     """Hyperparameters and configuration for fine-tuning Meiyon with Unsloth."""
@@ -32,7 +32,7 @@ class UnslothTrainingConfig:
     # LoRA Adapter parameters
     lora_r: int = 16
     lora_alpha: int = 16
-    lora_dropout: float = 0.0  # Unsloth supports optimized 0 dropout
+    lora_dropout: float = 0.0  # Unsloth optimized fast-path for 0 dropout
     bias: str = "none"
     use_gradient_checkpointing: str = "unsloth"  # 60% less VRAM
     random_state: int = 3407
@@ -41,16 +41,22 @@ class UnslothTrainingConfig:
         "gate_proj", "up_proj", "down_proj"
     ])
 
-    # SFT Trainer parameters
+    # SFT Trainer parameters (tuned for small high-signal executive datasets without overfitting)
     per_device_train_batch_size: int = 2
     gradient_accumulation_steps: int = 4
-    warmup_steps: int = 10
-    max_steps: int = 80  # ~15-20 minutes on free T4 GPU
+    warmup_ratio: float = 0.08
+    warmup_steps: int = 5
+    max_steps: int = 60
     learning_rate: float = 2e-4
     logging_steps: int = 5
+    eval_steps: int = 15
+    eval_split_ratio: float = 0.1
     optim: str = "adamw_8bit"
     weight_decay: float = 0.01
-    lr_scheduler_type: str = "linear"
+    lr_scheduler_type: str = "cosine"
+    neftune_noise_alpha: float = 5.0  # Boosts instruction generalization
+    train_on_responses_only: bool = True  # Mask system/user turns so loss trains on outputs only
+    save_total_limit: int = 2
     seed: int = 3407
     output_dir: str = "outputs"
 
@@ -68,6 +74,10 @@ class UnslothTrainingConfig:
             "lora_alpha": self.lora_alpha,
             "target_modules": self.target_modules,
             "learning_rate": self.learning_rate,
+            "lr_scheduler_type": self.lr_scheduler_type,
+            "neftune_noise_alpha": self.neftune_noise_alpha,
+            "train_on_responses_only": self.train_on_responses_only,
+            "eval_split_ratio": self.eval_split_ratio,
             "max_steps": self.max_steps,
             "batch_size": self.per_device_train_batch_size,
             "gradient_accumulation_steps": self.gradient_accumulation_steps,

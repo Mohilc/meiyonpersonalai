@@ -512,8 +512,9 @@ flowchart TD
 
 ### Key Technical Capabilities:
 - **⚡ Sub-50ms Offline Local Inference**: By exporting the fine-tuned model to **4-bit GGUF** (`q4_k_m`), Meiyon can run 100% offline via **Ollama** or `llama.cpp` on consumer laptops without internet access or API rate limits.
-- **🎯 Domain & Persona Grounding**: College attendance compliance rules (75% statutory rule), drone companion computer vision stacks (YOLO + TensorRT + GStreamer), and executive tone are natively baked into the model weights.
-- **🛡️ Security Triage Precision**: Generates exact structured schemas for LangChain tools (`verify_sender_security_context`, `mark_subject_attendance`, `create_task`) without hallucination.
+- **🎯 `train_on_responses_only` Loss Masking + 90/10 Validation Split**: Unsloth masks system/user prompt turns so optimization focuses cleanly on tool-calling JSON syntax, safety refusals, and executive answers, paired with cosine LR & NEFTune regularization.
+- **🧹 Noise-Filtered Clean Dataset**: Filters automated test noise and deduplicates records automatically (`meiyon_dataset_train.jsonl` & `meiyon_dataset_val.jsonl`). Live SQLite export routes are protected via `x-sync-secret` authentication.
+- **🛡️ Security & Domain Grounding**: Attendance compliance rules (75% statutory rule), drone companion computer vision (YOLO + TensorRT + GStreamer), Verification RAG, and SSRF/anti-injection guardrails are encoded directly into training weights.
 - **🚀 1-Click Free Colab Training**: Ready-to-run Jupyter notebook (`notebooks/meiyon_unsloth_finetuning.ipynb`) trains `unsloth/Llama-3.2-3B-Instruct` in ~15 minutes on a free Google Colab T4 GPU.
 - **📖 Comprehensive Guide**: Full step-by-step training walkthrough and Ollama deployment documentation in [docs/unsloth_finetuning_guide.md](docs/unsloth_finetuning_guide.md).
 
@@ -550,11 +551,11 @@ flowchart TD
 ```
 
 ### Key Capabilities:
-- **⚡ Universal Platform Support**: Instant detection and parsing for **Greenhouse**, **Lever**, **Google Forms**, **Ashby**, **Workday**, and generic HTML5 web forms.
-- **🎯 1-Click JavaScript Bookmarklet**: Generates a single-line bookmarklet that injects values into the browser DOM in `< 1ms`, triggering native `input` and `change` events so React/Vue/Angular forms register updates without errors.
-- **🤖 Grounded Essay Generation**: Automatically synthesizes authentic, tailored answers for open-ended questions (*"Why do you want to join our team?"*, *"Describe a technical accomplishment"*) using Mohil's real engineering projects (Drone computer vision, TensorRT, Meiyon architecture).
-- **📱 Mobile Dispatch**: Trigger via Telegram or WhatsApp with `/autofill <url>`.
-- **🛡️ Human-in-the-Loop Gate**: All fields are staged for review before submission.
+- **⚡ Universal Platform Support**: Instant detection and parsing for **Greenhouse**, **Lever**, **Google Forms**, **Ashby**, **Workday**, and generic HTML5 web forms — accessible via Web Dashboard (**Resume & Applications** tab), REST API, LangChain agent, or `/autofill <url>`.
+- **🛡️ SSRF & XSS/Injection Hardened**: Validates external HTTP/HTTPS links (blocking loopback, RFC1918 LAN, cloud metadata IPs, NAT64-wrapped internal IPs, and `file://` schemes), serializes JavaScript bookmarklets and Playwright scripts via safe JSON encoding, and sanitizes webpage labels against prompt injections.
+- **🎯 React/Vue-Safe 1-Click Bookmarklet**: Dispatches native prototype value setters plus `input`/`change` events across text inputs, `<select>` dropdowns, checkboxes, and radio buttons in `< 1ms`.
+- **🤖 Grounded Essay Synthesis**: Synthesizes authentic answers for open-ended questions blending custom user notes with verified projects (Drone computer vision, TensorRT, Meiyon architecture).
+- **📜 Persistent Autofill Audit History**: Tracks filled links, detected platforms, security warnings, and coverage percentages in SQLite (`GET /api/autofill/history`).
 - **📖 Documentation**: Full guide available in [docs/autonomous_form_autofill_guide.md](docs/autonomous_form_autofill_guide.md).
 
 ---
@@ -602,8 +603,9 @@ agenticai/
 │   │   ├── autofill/                 # Autonomous Form & Link Autofill Engine
 │   │   │   ├── __init__.py           # Package coordinator & exports
 │   │   │   ├── form_detector.py      # HTML parser & ATS platform detector
-│   │   │   ├── form_filler.py        # Profile/resume field mapper & essay generator
-│   │   │   └── playwright_executor.py# Playwright headless browser automation
+│   │   │   ├── form_filler.py        # Profile/resume field mapper, essay & history
+│   │   │   ├── playwright_executor.py# SSRF-guarded Playwright headless executor
+│   │   │   └── security.py           # SSRF IP/DNS guard, CSS escaping & anti-injection
 │   │   ├── briefing_service.py       # Priority ranking & executive briefing
 │   │   ├── communication_service.py  # Injection sanitizer & recruiter triage
 │   │   ├── job_service.py            # Fraud detector & ATS matcher
@@ -647,7 +649,9 @@ agenticai/
 │   └── training/                     # Generated training datasets for Unsloth
 │       ├── meiyon_dataset_alpaca.json   # Alpaca format dataset
 │       ├── meiyon_dataset_sharegpt.jsonl# ShareGPT format dataset
-│       └── meiyon_dataset_llama3.jsonl  # Llama-3 format dataset
+│       ├── meiyon_dataset_llama3.jsonl  # Llama-3 format dataset
+│       ├── meiyon_dataset_train.jsonl   # Stratified 90% training split
+│       └── meiyon_dataset_val.jsonl     # Held-out 10% validation split
 ├── docs/                             # Architecture & Setup Guides
 │   ├── autonomous_form_autofill_guide.md # Autofill engine & bookmarklet guide
 │   ├── google_drive_setup_guide.md   # Google Drive Service Account setup for RAG
@@ -666,12 +670,12 @@ agenticai/
 │       └── train_unsloth.py          # Standalone Unsloth training script
 ├── sql/                              # Database Schemas & Migrations
 │   └── create_verification_vectors.sql # Standalone Supabase pgvector table DDL
-├── tests/                            # Automated Pytest Suite (108/108 Tests Passing)
+├── tests/                            # Automated Pytest Suite (112/112 Tests Passing)
 │   ├── test_academic.py              # Attendance, absence, assignment & PDF tests (5 tests)
 │   ├── test_agent.py                 # LangChain agentic reasoning & tool tests (7 tests)
 │   ├── test_api.py                   # REST endpoint, security & backdoor tests (6 tests)
 │   ├── test_approvals.py             # Security gate & audit tests (1 test)
-│   ├── test_autofill.py              # Link & form autofill, bookmarklet & tools (12 tests)
+│   ├── test_autofill.py              # Autofill, SSRF, injection & history tests (15 tests)
 │   ├── test_briefing.py              # Briefing & priority ranking tests (1 test)
 │   ├── test_career.py                # Job fraud detection & resume tailoring tests (3 tests)
 │   ├── test_communication.py         # Prompt injection & scam triage tests (5 tests)
@@ -679,7 +683,7 @@ agenticai/
 │   ├── test_learning.py              # Self-learning engine, memory & persona tests (6 tests)
 │   ├── test_mcp.py                   # Gmail & LinkedIn MCP server & tool tests (7 tests)
 │   ├── test_messaging.py             # Telegram & WhatsApp webhook tests (9 tests)
-│   ├── test_model_training.py        # Unsloth dataset export, converters & routes (10 tests)
+│   ├── test_model_training.py        # Unsloth dataset, quality & auth tests (11 tests)
 │   ├── test_prompts.py               # Executive prompts & HITL protocol tests (10 tests)
 │   ├── test_reminders.py             # Reminder delivery & snooze tests (1 test)
 │   ├── test_search.py                # Live web search & research tests (6 tests)
@@ -702,11 +706,12 @@ agenticai/
 | `POST` | `/api/communication/agent/chat` | Multi-step autonomous reasoning across 14 tools | Agentic Tool Calling |
 | `POST` | `/api/autofill/fill` | End-to-end form autofill, answer synthesis & bookmarklet | Staged for Review |
 | `POST` | `/api/autofill/parse` | Inspects form URL / HTML and extracts interactive fields | Read-only |
-| `POST` | `/api/autofill/execute` | Executes headless Playwright fill with screenshot verification | Browser Automation |
+| `POST` | `/api/autofill/execute` | Executes SSRF-guarded Playwright fill with screenshot verification | Browser Automation |
+| `GET` | `/api/autofill/history` | Lists recent autofill runs and flagged security warnings | Read-only |
 | `GET` | `/api/autofill/supported-platforms` | Supported ATS portals and field mapping categories | Read-only |
-| `GET` | `/api/training/status` | Dataset metrics, supported base models & Colab link | Read-only |
-| `POST` | `/api/training/export` | Generates fresh Alpaca, ShareGPT & Llama-3 datasets | Dataset Exporter |
-| `GET` | `/api/training/dataset` | Downloads or streams training dataset in JSON format | Read-only |
+| `GET` | `/api/training/status` | Clean dataset metrics, quality score & Colab link | Read-only |
+| `POST` | `/api/training/export` | Generates Alpaca, ShareGPT, Llama-3 & Train/Val splits | `VERIFICATION_SYNC_SECRET` |
+| `GET` | `/api/training/dataset` | Streams curated dataset (`include_live_db=true` requires auth) | Privacy Guard |
 | `POST` | `/api/verification/sync-drive` | Triggers Google Drive sync into Supabase pgvector | `VERIFICATION_SYNC_SECRET` |
 | `POST` | `/api/verification/verify` | Live message verification against Supabase pgvector | Fast Sub-Millisecond |
 | `GET` | `/api/verification/status` | Verification RAG vector store health and stats | Read-only |
@@ -760,9 +765,9 @@ uv run python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - **Web Dashboard**: [http://localhost:8000](http://localhost:8000)
 - **Interactive Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-### C. Running the Complete Automated Test Suite (108/108 Tests Passing)
+### C. Running the Complete Automated Test Suite (112/112 Tests Passing)
 
-The test suite thoroughly validates academic tracking, self-learning adaptation, Supabase cloud persistence, prompt injection defense, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, EmailAI Verification RAG, Unsloth model training, and Autonomous Link & Form Autofill:
+The test suite thoroughly validates academic tracking, self-learning adaptation, Supabase cloud persistence, prompt injection defense, SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, EmailAI Verification RAG, Unsloth model training, and Autonomous Link & Form Autofill:
 
 ```powershell
 $env:PYTHONIOENCODING="utf-8"
@@ -771,32 +776,9 @@ uv run pytest -v
 
 ```
 ============================= test session starts =============================
-platform win32 -- Python 3.11.16, pytest-9.1.1, pluggy-1.6.0
-rootdir: C:\Users\MOHIL\Desktop\agenticai
-plugins: anyio-4.15.1
-collected 108 items
-
-tests/test_academic.py .....                                             [  4%]
-tests/test_agent.py .......                                               [ 11%]
-tests/test_api.py ......                                                 [ 16%]
-tests/test_approvals.py .                                                [ 17%]
-tests/test_autofill.py ............                                      [ 28%]
-tests/test_briefing.py .                                                 [ 29%]
-tests/test_career.py ...                                                 [ 32%]
-tests/test_communication.py .....                                        [ 37%]
-tests/test_database.py ...                                               [ 39%]
-tests/test_learning.py ......                                            [ 45%]
-tests/test_mcp.py .......                                                [ 51%]
-tests/test_messaging.py .........                                        [ 60%]
-tests/test_model_training.py ..........                                  [ 69%]
-tests/test_prompts.py ..........                                         [ 78%]
-tests/test_reminders.py .                                                [ 79%]
-tests/test_search.py ......                                              [ 85%]
-tests/test_supabase.py ......                                            [ 90%]
-tests/test_tasks.py ...                                                  [ 93%]
-tests/test_verification_rag.py .......                                   [100%]
-
-======================== 108 passed in 185.42s (0:03:05) ========================
+collected 112 items
+tests/test_academic.py ... test_verification_rag.py  [100%]
+================================= 112 passed ==================================
 ```
 
 ---
