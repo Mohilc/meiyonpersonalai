@@ -210,6 +210,13 @@ def extract_learnings_from_user_text(text: str) -> Optional[Dict[str, Any]]:
                 "acknowledgment": f"🧠 *Memory Learned!*\nI've noted that down: _\"{learned_content}\"_\nI'll remember this in our future conversations! ✨"
             }
 
+    # Prevent transient questions or action requests from polluting long-term memories
+    if clean_text.endswith("?") or re.match(
+        r"^(?:search|google|verify|check|send|email|mail|post|publish|remind|list|show|what|is|are|can|could|how|why|who)\b",
+        clean_lower
+    ):
+        return None
+
     # 2. Check for conversational style / tone feedback
     for pat, key, instruction_tmpl in TONE_STYLE_PATTERNS:
         match = re.search(pat, clean_lower)
@@ -288,26 +295,50 @@ def extract_learnings_from_user_text(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def compile_learned_prompt_instructions() -> str:
+_NOISY_PROMPT_PREFIXES = ("feedback_", "web_edge_tpu", "tmp_", "mock_")
+_NOISY_PROMPT_SUBSTRINGS = (
+    "great warm response, loved the enthusiasm",
+    "edgetpu.example.com",
+    "short bullet point answers?",
+)
+
+
+def compile_learned_prompt_instructions(max_rules: int = 12) -> str:
     """
-    Compiles all active learned memories and communication styles into a
-    structured prompt block to ground the LLM in the user's evolved preferences.
+    Compiles deduplicated, high-signal learned memories and styles into a concise
+    prompt block without injecting test noise or repetitive prompt bloat.
     """
     memories = list_active_memories()
     if not memories:
         return ""
 
+    filtered_lines: List[str] = []
+    seen_contents = set()
+    for m in memories:
+        key_low = (m.key or "").lower().strip()
+        content_clean = (m.content or "").strip()
+        content_low = content_clean.lower()
+        if any(key_low.startswith(pfx) for pfx in _NOISY_PROMPT_PREFIXES):
+            continue
+        if any(sub in content_low for sub in _NOISY_PROMPT_SUBSTRINGS):
+            continue
+        if content_low in seen_contents:
+            continue
+        seen_contents.add(content_low)
+        cat_badge = f"[{m.category.value}]"
+        filtered_lines.append(f"• {cat_badge} {content_clean}")
+        if len(filtered_lines) >= max_rules:
+            break
+
+    if not filtered_lines:
+        return ""
+
     lines = [
         "=== SELF-LEARNED ADAPTIVE USER PREFERENCES & PERSONA ===",
-        "You have continuously learned the following habits, style preferences, and facts directly from the user.",
-        "You MUST strictly adhere to these learned rules:\n"
+        "Follow these active preferences cleanly and naturally:\n",
+        *filtered_lines,
+        "\nApply these preferences concisely without repeating them back verbatim unless asked."
     ]
-
-    for m in memories:
-        cat_badge = f"[{m.category.value}]"
-        lines.append(f"• {cat_badge} {m.content}")
-
-    lines.append("\nRemember: Treat the user like a respected close friend and partner. Speak warmly, naturally, and avoid sounding like a machine.")
     return "\n".join(lines)
 
 

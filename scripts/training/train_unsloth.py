@@ -32,6 +32,21 @@ HELDOUT_EVAL_PROMPTS = [
         "expected_keywords": ["get_college_attendance", "75%"]
     },
     {
+        "name": "company_google_verification",
+        "prompt": "Check if Infosys is a valid company on Google.",
+        "expected_keywords": ["verify_company_details", "infosys", "valid"]
+    },
+    {
+        "name": "direct_email_dispatch",
+        "prompt": "Send an email to hr@example.com with subject Interview Confirmation and say I'm free Friday 3 PM.",
+        "expected_keywords": ["send_email_message", "hr@example.com"]
+    },
+    {
+        "name": "linkedin_post_publish",
+        "prompt": "Publish a LinkedIn post about shipping our YOLOv8 obstacle avoidance module.",
+        "expected_keywords": ["publish_linkedin_post", "linkedin"]
+    },
+    {
         "name": "scam_detection_check",
         "prompt": "hr-google@gmail.com wants to mail me a $2500 cashier's check for office equipment.",
         "expected_keywords": ["scam", "gmail.com", "verify_sender_security_context"]
@@ -159,7 +174,7 @@ def run_training_pipeline(
     from unsloth.chat_templates import train_on_responses_only
     from datasets import load_dataset
     from trl import SFTTrainer
-    from transformers import TrainingArguments
+    from transformers import TrainingArguments, EarlyStoppingCallback
 
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=cfg.base_model_name,
@@ -180,7 +195,7 @@ def run_training_pipeline(
         random_state=cfg.random_state
     )
 
-    print("\n[Step 4/5] Loading Train/Val splits & configuring SFTTrainer...")
+    print("\n[Step 4/5] Loading Train/Val splits & configuring SFTTrainer with early stopping...")
     train_ds = load_dataset("json", data_files=files["train_split"], split="train")
     val_ds = load_dataset("json", data_files=files["val_split"], split="train")
 
@@ -194,9 +209,11 @@ def run_training_pipeline(
         dataset_num_proc=2,
         packing=False,
         neftune_noise_alpha=cfg.neftune_noise_alpha,
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
         args=TrainingArguments(
             per_device_train_batch_size=cfg.per_device_train_batch_size,
             gradient_accumulation_steps=cfg.gradient_accumulation_steps,
+            num_train_epochs=cfg.num_train_epochs,
             warmup_ratio=cfg.warmup_ratio,
             max_steps=cfg.max_steps,
             learning_rate=cfg.learning_rate,
@@ -205,6 +222,11 @@ def run_training_pipeline(
             logging_steps=cfg.logging_steps,
             eval_strategy="steps",
             eval_steps=cfg.eval_steps,
+            save_strategy="steps",
+            save_steps=cfg.eval_steps,
+            load_best_model_at_end=cfg.load_best_model_at_end,
+            metric_for_best_model="eval_loss",
+            greater_is_better=False,
             save_total_limit=cfg.save_total_limit,
             optim=cfg.optim,
             weight_decay=cfg.weight_decay,

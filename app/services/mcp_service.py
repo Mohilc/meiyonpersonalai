@@ -302,10 +302,10 @@ def execute_approved_mcp_action(approval_id: str) -> Dict[str, Any]:
     action_type = payload.get("action_type") or ("EMAIL_REPLY" if "recipient" in payload else "LINKEDIN_ACTION")
     
     result = {}
-    if action_type == "EMAIL_REPLY":
+    if action_type in ("EMAIL_REPLY", "GMAIL_SEND", "EMAIL_SEND"):
         to = payload.get("recipient")
         subject = payload.get("subject", "Re: Follow up")
-        body = payload.get("reply_body", "")
+        body = payload.get("reply_body") or payload.get("body") or ""
         send_res = gmail_server.send_email(to=to, subject=subject, body=body, approved=True)
         result = json.loads(send_res)
     elif action_type == "LINKEDIN_POST":
@@ -331,15 +331,17 @@ def execute_approved_mcp_action(approval_id: str) -> Dict[str, Any]:
     else:
         raise ValueError(f"Unsupported action payload type: '{action_type}'")
 
+    dispatch_status = result.get("status", "EXECUTED")
     audit_service.log_audit(
         action_type="MCP_ACTION_EXECUTED",
         target_entity="mcp_execution",
-        details={"approval_id": approval_id, "result": result},
-        status="SUCCESS"
+        details={"approval_id": approval_id, "dispatch_status": dispatch_status, "result": result},
+        status="FAILED" if dispatch_status in ("ERROR", "AUTH_REQUIRED", "VALIDATION_ERROR") else "SUCCESS"
     )
     
     return {
         "status": "EXECUTED",
+        "dispatch_status": dispatch_status,
         "approval_id": approval_id,
         "mcp_result": result
     }

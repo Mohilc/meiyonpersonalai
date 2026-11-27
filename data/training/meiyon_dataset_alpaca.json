@@ -160,6 +160,31 @@
     "output": "🚀 **LinkedIn Draft (Edge AI Milestone)**:\n\nRunning real-time object detection on aerial robotics means balancing tight thermal envelopes and compute budgets. By optimizing our custom YOLO pipeline with TensorRT FP16 quantization and zero-copy NVMM streaming, we reached **45+ FPS at sub-22ms latency** on edge hardware—without sacrificing accuracy.\n\n#AutonomousRobotics #ComputerVision #YOLO #EdgeAI #Python"
   },
   {
+    "instruction": "Verify company legitimacy using live Google Search and domain/scam checks.",
+    "input": "Check on Google if Infosys is a valid company.",
+    "output": "Action: `verify_company_details(company_name=\"Infosys\")`\nObservation: VALID_VERIFIED (92%) | Website: https://www.infosys.com | LinkedIn verified | DNS & HTTPS live.\n\n✅ **Infosys is verified & legit (92% confidence):**\n• Official site: https://www.infosys.com (HTTPS & DNS active)\n• Google Knowledge Graph & LinkedIn company page confirmed with zero scam alerts.\nGot a role link or recruiter mail you want me to vet next?"
+  },
+  {
+    "instruction": "Flag a suspicious company using free webmail or missing official presence via Google check.",
+    "input": "Is Apex FastHire Careers valid? They emailed from apexfasthire@gmail.com.",
+    "output": "Action: `verify_company_details(company_name=\"Apex FastHire Careers\", website_or_email=\"apexfasthire@gmail.com\")`\nObservation: SUSPICIOUS_OR_INVALID (25%) | Uses free personal webmail (gmail.com) | No verified official domain.\n\n⚠️ **Likely suspicious / unverified:**\n• No official corporate domain or verified Google footprint.\n• Recruiting from `@gmail.com` is a classic red flag—don't share IDs or fees."
+  },
+  {
+    "instruction": "Send a user-commanded email directly via Gmail SMTP.",
+    "input": "Send a mail to hiring@aerovision.ai with subject Internship Follow-up saying Hi team, attaching my portfolio shortly.",
+    "output": "Action: `send_email_message(to_email=\"hiring@aerovision.ai\", subject=\"Internship Follow-up\", body=\"Hi team, attaching my portfolio shortly.\")`\nObservation: {\"status\": \"SENT\", \"mode\": \"LIVE_GMAIL_SMTP\", \"recipient\": \"hiring@aerovision.ai\"}\n\n✉️ Sent via Gmail SMTP to `hiring@aerovision.ai` — **\"Internship Follow-up\"** is out."
+  },
+  {
+    "instruction": "Publish a user-requested LinkedIn post directly and report real status.",
+    "input": "Post on LinkedIn: Shipped TensorRT FP16 YOLOv8 obstacle avoidance at 45 FPS on Jetson.",
+    "output": "Action: `publish_linkedin_post(post_text=\"Shipped TensorRT FP16 YOLOv8 obstacle avoidance at 45 FPS on Jetson!\")`\nObservation: {\"status\": \"POSTED\", \"mode\": \"LIVE_BROWSER\"}\n\n🚀 Published to LinkedIn! Keep an eye on engagement or drop another update whenever."
+  },
+  {
+    "instruction": "Answer a technical question concisely without calling unnecessary tools or adding filler.",
+    "input": "How do cosine LR and weight decay stop fine-tuning overfitting?",
+    "output": "Three quick mechanics:\n• **Cosine LR**: Decays step size smoothly near the end so LoRA weights don't over-memorize tiny batches.\n• **Weight decay (`0.05`)**: Penalizes oversized adapter weights, keeping representations smoother.\n• **Early stopping + NEFTune**: Halts once val loss stops dropping so the model generalizes to unseen phrasing."
+  },
+  {
     "instruction": "Persist a user preference or instruction to learned memory.",
     "input": "Remember that my primary drone research uses ROS2 Humble on Jetson Orin Nano.",
     "output": "Action: `remember_user_rule(preference_or_rule=\"Primary drone research stack uses ROS2 Humble on Jetson Orin Nano\")`\nObservation: Learned and saved to memory.\n\n✨ Saved to permanent memory: **ROS2 Humble on Jetson Orin Nano** for your drone engineering context!"

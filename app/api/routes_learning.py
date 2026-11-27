@@ -41,13 +41,15 @@ def delete_learned_memory(memory_id: str):
 @router.post("/feedback")
 def submit_tone_feedback(payload: LearningFeedbackCreate):
     """Submits feedback on conversational style and adapts tone immediately."""
+    import hashlib
     feedback_text = payload.user_feedback
     if payload.desired_tone:
         feedback_text += f" | Preferred tone: {payload.desired_tone}"
 
+    digest = hashlib.sha256(payload.user_feedback.strip().lower().encode("utf-8")).hexdigest()[:8]
     mem = learning_service.add_or_update_memory(
         category="FEEDBACK",
-        key=f"feedback_{abs(hash(payload.user_feedback)) % 100000}",
+        key=f"feedback_{digest}",
         content=feedback_text,
         source="FEEDBACK_ADJUSTMENT"
     )

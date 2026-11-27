@@ -41,21 +41,23 @@ class UnslothTrainingConfig:
         "gate_proj", "up_proj", "down_proj"
     ])
 
-    # SFT Trainer parameters (tuned for small high-signal executive datasets without overfitting)
+    # SFT Trainer parameters (anti-overfitting regularization & validation early stopping)
     per_device_train_batch_size: int = 2
     gradient_accumulation_steps: int = 4
-    warmup_ratio: float = 0.08
-    warmup_steps: int = 5
-    max_steps: int = 60
-    learning_rate: float = 2e-4
+    num_train_epochs: int = 3
+    warmup_ratio: float = 0.12
+    warmup_steps: int = 4
+    max_steps: int = 25
+    learning_rate: float = 1e-4
     logging_steps: int = 5
-    eval_steps: int = 15
-    eval_split_ratio: float = 0.1
+    eval_steps: int = 5
+    eval_split_ratio: float = 0.15
     optim: str = "adamw_8bit"
-    weight_decay: float = 0.01
+    weight_decay: float = 0.05
     lr_scheduler_type: str = "cosine"
-    neftune_noise_alpha: float = 5.0  # Boosts instruction generalization
+    neftune_noise_alpha: float = 7.0  # Strong regularization against verbatim memorization
     train_on_responses_only: bool = True  # Mask system/user turns so loss trains on outputs only
+    load_best_model_at_end: bool = True
     save_total_limit: int = 2
     seed: int = 3407
     output_dir: str = "outputs"
@@ -75,8 +77,11 @@ class UnslothTrainingConfig:
             "target_modules": self.target_modules,
             "learning_rate": self.learning_rate,
             "lr_scheduler_type": self.lr_scheduler_type,
+            "weight_decay": self.weight_decay,
+            "num_train_epochs": self.num_train_epochs,
             "neftune_noise_alpha": self.neftune_noise_alpha,
             "train_on_responses_only": self.train_on_responses_only,
+            "load_best_model_at_end": self.load_best_model_at_end,
             "eval_split_ratio": self.eval_split_ratio,
             "max_steps": self.max_steps,
             "batch_size": self.per_device_train_batch_size,

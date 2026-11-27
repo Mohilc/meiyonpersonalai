@@ -25,7 +25,7 @@ import email
 from email.header import decode_header
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from email.utils import parsedate_to_datetime
+from email.utils import parsedate_to_datetime, parseaddr
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
@@ -69,13 +69,29 @@ ZAPIER_GMAIL_MCP_URL = os.getenv(
     "https://mcp.zapier.com/api/mcp/s/02750b42-81d6-8595-a28c-9aaadc202a9f/mcp"
 )
 ZAPIER_GMAIL_MCP_ID = os.getenv("ZAPIER_GMAIL_MCP_ID", "02750b42-81d6-8595-a28c-9aaadc202a9f")
+_ZAPIER_GMAIL_UNAVAILABLE = False
 
 
-def _zapier_gmail_call(tool_name: str, arguments: dict = None, timeout: int = 15) -> Optional[Dict]:
+def _get_live_gmail_credentials() -> tuple[str, str]:
+    """Resolves Gmail address and App Password dynamically from settings/env."""
+    try:
+        from app.config import settings as _app_settings
+        addr = (GMAIL_ADDRESS or _app_settings.GMAIL_ADDRESS or os.getenv("GMAIL_ADDRESS", "")).strip()
+        pwd = (GMAIL_APP_PASSWORD or _app_settings.GMAIL_APP_PASSWORD or os.getenv("GMAIL_APP_PASSWORD", "")).strip()
+    except Exception:
+        addr = (GMAIL_ADDRESS or os.getenv("GMAIL_ADDRESS", "")).strip()
+        pwd = (GMAIL_APP_PASSWORD or os.getenv("GMAIL_APP_PASSWORD", "")).strip()
+    return addr, pwd
+
+
+def _zapier_gmail_call(tool_name: str, arguments: dict = None, timeout: int = 10) -> Optional[Dict]:
     """
     Calls a tool on the Zapier-hosted Gmail/Mail MCP server via JSON-RPC 2.0 over HTTP.
-    Returns the parsed result dict on success, or None if the call fails.
+    Short-circuits immediately if the server returns 401/403 (e.g., expired server ID).
     """
+    global _ZAPIER_GMAIL_UNAVAILABLE
+    if _ZAPIER_GMAIL_UNAVAILABLE:
+        return None
     payload = {
         "jsonrpc": "2.0",
         "id": str(uuid.uuid4()),
@@ -95,6 +111,10 @@ def _zapier_gmail_call(tool_name: str, arguments: dict = None, timeout: int = 15
             },
             timeout=timeout
         )
+        if resp.status_code in (401, 403, 404):
+            _ZAPIER_GMAIL_UNAVAILABLE = True
+            logger.debug("Zapier Gmail MCP unavailable (HTTP %d); using direct IMAP/SMTP.", resp.status_code)
+            return None
         if resp.status_code == 200:
             data = resp.json()
             if "result" in data:
@@ -115,6 +135,9 @@ def _zapier_gmail_call(tool_name: str, arguments: dict = None, timeout: int = 15
 
 def _is_zapier_gmail_available() -> bool:
     """Quick probe for Zapier Gmail MCP availability."""
+    global _ZAPIER_GMAIL_UNAVAILABLE
+    if _ZAPIER_GMAIL_UNAVAILABLE:
+        return False
     try:
         payload = {"jsonrpc": "2.0", "id": "ping", "method": "tools/list", "params": {}}
         resp = requests.post(
@@ -123,6 +146,9 @@ def _is_zapier_gmail_available() -> bool:
             headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
             timeout=5
         )
+        if resp.status_code in (401, 403, 404):
+            _ZAPIER_GMAIL_UNAVAILABLE = True
+            return False
         return resp.status_code == 200
     except Exception:
         return False
@@ -283,11 +309,12 @@ def _parse_email_date(date_str: Optional[str]) -> str:
 def _fetch_from_imap(max_results: int = 10, query: str = "") -> List[Dict[str, Any]]:
     """Fetches real incoming/recent emails from Gmail via SSL IMAP."""
     results = []
-    clean_password = GMAIL_APP_PASSWORD.replace(" ", "")
+    gmail_addr, gmail_pwd = _get_live_gmail_credentials()
+    clean_password = gmail_pwd.replace(" ", "")
     
     mail = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=5.0)
     try:
-        mail.login(GMAIL_ADDRESS, clean_password)
+        mail.login(gmail_addr, clean_password)
         mail.select("INBOX")
         
         if query:
@@ -337,7 +364,7 @@ def _fetch_from_imap(max_results: int = 10, query: str = "") -> List[Dict[str, A
                 "id": f"imap_{e_id.decode('utf-8', errors='ignore')}",
                 "thread_id": f"thread_{e_id.decode('utf-8', errors='ignore')}",
                 "sender": sender,
-                "recipient": GMAIL_ADDRESS,
+                "recipient": gmail_addr,
                 "subject": subject,
                 "date": iso_date,
                 "snippet": clean_snippet or "(No content)",
@@ -358,7 +385,8 @@ def list_unread_emails(max_results: int = 10, query: str = "") -> str:
     Lists unread incoming emails and recruiter messages from Gmail.
     Returns JSON formatted list of messages with sender, subject, date, snippet, and body.
     """
-    if GMAIL_ADDRESS and GMAIL_APP_PASSWORD:
+    gmail_addr, gmail_pwd = _get_live_gmail_credentials()
+    if gmail_addr and gmail_pwd:
         try:
             emails = _fetch_from_imap(max_results=max_results, query=query)
             return json.dumps({"status": "SUCCESS", "mode": "LIVE_GMAIL_IMAP", "count": len(emails), "emails": emails})
@@ -391,12 +419,13 @@ def read_email(message_id: str) -> str:
     Retrieves the complete content of an email message by its identifier.
     Supports both live IMAP messages (prefixed with imap_) and sandbox messages.
     """
-    if message_id.startswith("imap_") and GMAIL_ADDRESS and GMAIL_APP_PASSWORD:
+    gmail_addr, gmail_pwd = _get_live_gmail_credentials()
+    if message_id.startswith("imap_") and gmail_addr and gmail_pwd:
         e_id = message_id.replace("imap_", "")
-        clean_password = GMAIL_APP_PASSWORD.replace(" ", "")
+        clean_password = gmail_pwd.replace(" ", "")
         try:
             mail = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=5.0)
-            mail.login(GMAIL_ADDRESS, clean_password)
+            mail.login(gmail_addr, clean_password)
             mail.select("INBOX")
             res_status, data = mail.fetch(e_id.encode(), "(BODY.PEEK[])")
             if res_status == "OK" and data:
@@ -421,7 +450,7 @@ def read_email(message_id: str) -> str:
                                 "id": message_id,
                                 "thread_id": f"thread_{e_id}",
                                 "sender": sender,
-                                "recipient": GMAIL_ADDRESS,
+                                "recipient": gmail_addr,
                                 "subject": subject,
                                 "date": iso_date,
                                 "snippet": clean_snippet or "(No content)",
@@ -468,44 +497,64 @@ def draft_email_reply(thread_id: str, to: str, subject: str, reply_body: str) ->
 @server.tool()
 def send_email(to: str, subject: str, body: str, approved: bool = False) -> str:
     """
-    Transmits an email externally.
-    CRITICAL: Requires explicit human authorization before execution.
+    Transmits an email externally via Gmail SMTP (or Zapier MCP if healthy).
+    Enforces Human-In-The-Loop `approved=True` flag and prevents header injection.
     """
     if not approved:
         return json.dumps({
             "status": "HALTED_FOR_APPROVAL",
-            "error": "Safety guardrail active: Sending external emails requires explicit Human-In-The-Loop approval."
+            "error": "Safety guardrail active: Sending external emails requires explicit authorization."
         })
 
-    if GMAIL_ADDRESS and GMAIL_APP_PASSWORD:
-        clean_password = GMAIL_APP_PASSWORD.replace(" ", "")
+    if any(ch in (to or "") or ch in (subject or "") for ch in ("\r", "\n", "\x00")):
+        return json.dumps({
+            "status": "VALIDATION_ERROR",
+            "error": "Invalid control characters detected in recipient or subject header."
+        })
+
+    _, parsed_addr = parseaddr((to or "").strip())
+    if not re.match(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$", parsed_addr):
+        return json.dumps({
+            "status": "VALIDATION_ERROR",
+            "error": f"Invalid recipient email address: '{to}'"
+        })
+
+    clean_subject = (subject or "Message from Mohil").strip()
+    clean_body = (body or "").strip()
+    if not clean_body:
+        return json.dumps({"status": "VALIDATION_ERROR", "error": "Email body cannot be empty."})
+
+    gmail_addr, gmail_pwd = _get_live_gmail_credentials()
+    if gmail_addr and gmail_pwd:
+        clean_password = gmail_pwd.replace(" ", "")
         try:
             msg = MIMEMultipart()
-            msg["From"] = GMAIL_ADDRESS
-            msg["To"] = to
-            msg["Subject"] = subject
-            msg.attach(MIMEText(body, "plain"))
-            
-            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=5.0) as server_smtp:
-                server_smtp.login(GMAIL_ADDRESS, clean_password)
+            msg["From"] = gmail_addr
+            msg["To"] = parsed_addr
+            msg["Subject"] = clean_subject
+            msg.attach(MIMEText(clean_body, "plain", "utf-8"))
+
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=12.0) as server_smtp:
+                server_smtp.login(gmail_addr, clean_password)
                 server_smtp.send_message(msg)
-                
+
             return json.dumps({
                 "status": "SENT",
                 "mode": "LIVE_GMAIL_SMTP",
-                "recipient": to,
-                "subject": subject,
+                "from": gmail_addr,
+                "recipient": parsed_addr,
+                "subject": clean_subject,
                 "sent_at": datetime.now(timezone.utc).isoformat()
             })
         except Exception as e:
-            return json.dumps({"status": "ERROR", "error": f"Failed sending email via SMTP: {str(e)}"})
+            return json.dumps({"status": "ERROR", "mode": "LIVE_GMAIL_SMTP", "error": f"Failed sending email via SMTP: {str(e)}"})
 
     return json.dumps({
         "status": "SENT_SIMULATED",
         "mode": "SIMULATION_SANDBOX",
-        "recipient": to,
-        "subject": subject,
-        "note": "Email transmission simulated successfully (Live credentials not configured)."
+        "recipient": parsed_addr,
+        "subject": clean_subject,
+        "note": "Email transmission simulated (Live Gmail SMTP credentials not configured)."
     })
 
 @server.tool()
@@ -513,15 +562,16 @@ def get_mailbox_status() -> str:
     """
     Returns current connection health, active authentication mode, and configured email address.
     """
-    has_creds = bool(GMAIL_ADDRESS and GMAIL_APP_PASSWORD)
+    gmail_addr, gmail_pwd = _get_live_gmail_credentials()
+    has_creds = bool(gmail_addr and gmail_pwd)
     zapier_ok = _is_zapier_gmail_available()
-    mode = "ZAPIER_GMAIL_MCP" if zapier_ok else ("LIVE_GMAIL_IMAP" if has_creds else "SIMULATION_SANDBOX")
+    mode = "LIVE_GMAIL_SMTP_IMAP" if has_creds else ("ZAPIER_GMAIL_MCP" if zapier_ok else "SIMULATION_SANDBOX")
     return json.dumps({
         "connected": True,
         "mode": mode,
         "zapier_mcp_active": zapier_ok,
         "zapier_mcp_id": ZAPIER_GMAIL_MCP_ID,
-        "configured_address": GMAIL_ADDRESS or "mohilc24@gmail.com",
+        "configured_address": gmail_addr or "mohilc24@gmail.com",
         "credentials_present": has_creds,
         "checked_at": datetime.now(timezone.utc).isoformat()
     })

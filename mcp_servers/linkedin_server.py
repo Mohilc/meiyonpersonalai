@@ -61,14 +61,33 @@ ZAPIER_LINKEDIN_MCP_URL = os.getenv(
     "https://mcp.zapier.com/api/mcp/s/029df438-e88c-8c07-8d68-61978ee0976a/mcp"
 )
 ZAPIER_LINKEDIN_MCP_ID = os.getenv("ZAPIER_LINKEDIN_MCP_ID", "029df438-e88c-8c07-8d68-61978ee0976a")
+_ZAPIER_LINKEDIN_UNAVAILABLE = False
+
+
+class LinkedInAuthError(RuntimeError):
+    """Raised when the configured LinkedIn li_at cookie is expired, invalid, or redirected to login."""
+    pass
+
+
+def _get_live_li_at_cookie() -> str:
+    """Resolves valid live LinkedIn li_at session cookie dynamically."""
+    try:
+        from app.config import settings as _app_settings
+        raw = (LINKEDIN_LI_AT_COOKIE or _app_settings.LINKEDIN_LI_AT_COOKIE or os.getenv("LINKEDIN_LI_AT_COOKIE", "")).strip()
+    except Exception:
+        raw = (LINKEDIN_LI_AT_COOKIE or os.getenv("LINKEDIN_LI_AT_COOKIE", "")).strip()
+    return raw if len(raw) >= 20 else ""
 
 
 # ── Zapier MCP HTTP Client ───────────────────────────────────────────────────
-def _zapier_mcp_call(tool_name: str, arguments: dict = None, timeout: int = 15) -> Optional[Dict]:
+def _zapier_mcp_call(tool_name: str, arguments: dict = None, timeout: int = 10) -> Optional[Dict]:
     """
     Calls a tool on the Zapier-hosted LinkedIn MCP server via JSON-RPC 2.0 over HTTP.
-    Returns the parsed result dict on success, or None if the call fails.
+    Short-circuits immediately when server responds 401/403 (e.g. invalid server ID).
     """
+    global _ZAPIER_LINKEDIN_UNAVAILABLE
+    if _ZAPIER_LINKEDIN_UNAVAILABLE:
+        return None
     payload = {
         "jsonrpc": "2.0",
         "id": str(uuid.uuid4()),
@@ -82,13 +101,16 @@ def _zapier_mcp_call(tool_name: str, arguments: dict = None, timeout: int = 15) 
         resp = requests.post(
             ZAPIER_LINKEDIN_MCP_URL,
             json=payload,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
             timeout=timeout
         )
+        if resp.status_code in (401, 403, 404):
+            _ZAPIER_LINKEDIN_UNAVAILABLE = True
+            logger.debug("Zapier LinkedIn MCP unavailable (HTTP %d); using direct Playwright/session path.", resp.status_code)
+            return None
         resp.raise_for_status()
         data = resp.json()
         if "result" in data:
-            # MCP result may be nested in content[0].text or directly
             result = data["result"]
             if isinstance(result, dict) and "content" in result:
                 content = result["content"]
@@ -104,20 +126,26 @@ def _zapier_mcp_call(tool_name: str, arguments: dict = None, timeout: int = 15) 
     except requests.exceptions.Timeout:
         logger.warning("Zapier MCP timeout calling %s", tool_name)
     except requests.exceptions.RequestException as e:
-        logger.warning("Zapier MCP request failed for %s: %s", tool_name, str(e))
+        logger.debug("Zapier MCP request note for %s: %s", tool_name, str(e))
     return None
 
 
 def _is_zapier_available() -> bool:
     """Quick health probe to Zapier MCP endpoint."""
+    global _ZAPIER_LINKEDIN_UNAVAILABLE
+    if _ZAPIER_LINKEDIN_UNAVAILABLE:
+        return False
     try:
         payload = {"jsonrpc": "2.0", "id": "ping", "method": "tools/list", "params": {}}
         resp = requests.post(
             ZAPIER_LINKEDIN_MCP_URL,
             json=payload,
-            headers={"Content-Type": "application/json"},
-            timeout=8
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            timeout=5
         )
+        if resp.status_code in (401, 403, 404):
+            _ZAPIER_LINKEDIN_UNAVAILABLE = True
+            return False
         return resp.status_code == 200
     except Exception:
         return False
@@ -180,24 +208,60 @@ SANDBOX_CONNECTIONS = [
     }
 ]
 
+def _launch_playwright_browser(playwright_obj):
+    """Launches Playwright Chromium with automatic fallback to local Chrome or Edge browser."""
+    launch_errors = []
+    for kwargs in (
+        {"headless": LINKEDIN_HEADLESS},
+        {"headless": LINKEDIN_HEADLESS, "channel": "chrome"},
+        {"headless": LINKEDIN_HEADLESS, "channel": "msedge"},
+    ):
+        try:
+            return playwright_obj.chromium.launch(**kwargs)
+        except Exception as e:
+            launch_errors.append(str(e))
+    raise RuntimeError(f"Playwright browser launch failed: {' | '.join(launch_errors)}")
+
+
+def _goto_linkedin_authenticated(page, target_url: str) -> None:
+    """Navigates to a LinkedIn URL and verifies the li_at session is genuinely logged in."""
+    try:
+        page.goto(target_url, timeout=22000, wait_until="domcontentloaded")
+        page.wait_for_timeout(1500)
+    except Exception as e:
+        if "ERR_TOO_MANY_REDIRECTS" in str(e):
+            raise LinkedInAuthError(
+                "LinkedIn session cookie ('li_at') expired or was rejected (redirect loop). Update LINKEDIN_LI_AT_COOKIE in Settings or .env."
+            ) from e
+        raise
+    cur_url = (page.url or "").lower()
+    if any(seg in cur_url for seg in ("/login", "/uas/login", "/checkpoint", "authwall")):
+        raise LinkedInAuthError(
+            "LinkedIn redirected to login/checkpoint — your li_at session cookie expired or needs refresh."
+        )
+
+
 def _run_playwright_action(action_fn):
-    """Executes a Playwright browser automation task with session cookie."""
+    """Executes a Playwright browser automation task with authenticated .linkedin.com cookie."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         raise RuntimeError("Playwright is not installed or available.")
 
+    li_at = _get_live_li_at_cookie()
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=LINKEDIN_HEADLESS)
+        browser = _launch_playwright_browser(p)
         context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
         )
-        if LINKEDIN_LI_AT_COOKIE:
+        if li_at:
             context.add_cookies([{
                 "name": "li_at",
-                "value": LINKEDIN_LI_AT_COOKIE,
-                "domain": ".www.linkedin.com",
-                "path": "/"
+                "value": li_at,
+                "domain": ".linkedin.com",
+                "path": "/",
+                "secure": True,
+                "httpOnly": True
             }])
         try:
             return action_fn(context)
@@ -216,16 +280,18 @@ def get_linkedin_profile(profile_url: Optional[str] = None) -> str:
         return json.dumps({"status": "SUCCESS", "mode": "ZAPIER_MCP", "profile": zapier_result})
 
     # 2. Try Playwright browser with li_at cookie
-    if LINKEDIN_LI_AT_COOKIE and not MCP_SIMULATION_FALLBACK:
+    if _get_live_li_at_cookie():
         try:
             def _scrape(ctx):
                 page = ctx.new_page()
                 target = profile_url or "https://www.linkedin.com/in/me/"
-                page.goto(target, timeout=15000, wait_until="domcontentloaded")
+                _goto_linkedin_authenticated(page, target)
                 title = page.title()
-                return {"page_title": title, "url": target, "status": "LIVE_EXTRACTED"}
+                return {"page_title": title, "url": page.url, "status": "LIVE_EXTRACTED"}
             data = _run_playwright_action(_scrape)
             return json.dumps({"status": "SUCCESS", "mode": "LIVE_BROWSER", "profile": data})
+        except LinkedInAuthError as auth_err:
+            return json.dumps({"status": "FALLBACK_SANDBOX", "warning": str(auth_err), "profile": SANDBOX_PROFILE})
         except Exception as e:
             return json.dumps({"status": "FALLBACK_SANDBOX", "warning": str(e), "profile": SANDBOX_PROFILE})
 
@@ -281,8 +347,7 @@ def send_connection_invite(profile_url: str, custom_note: str, approved: bool = 
     """
     Sends a connection invite with personalized note.
     Validates note strictly against LinkedIn 300 character limit.
-    Guarded by Human-In-The-Loop approval gate.
-    Priority: Zapier MCP → Sandbox simulation.
+    Priority: Zapier MCP → Live Playwright browser (li_at) → Sandbox simulation (only if unconfigured).
     """
     if len(custom_note) > 300:
         return json.dumps({
@@ -296,7 +361,7 @@ def send_connection_invite(profile_url: str, custom_note: str, approved: bool = 
             "error": "Safety guardrail active: Sending external LinkedIn connection invitations requires explicit approval."
         })
 
-    # 1. Try Zapier MCP (live send)
+    # 1. Try Zapier MCP (if valid)
     zapier_result = _zapier_mcp_call("send_connection_invite", {
         "profile_url": profile_url, "custom_note": custom_note
     })
@@ -306,7 +371,60 @@ def send_connection_invite(profile_url: str, custom_note: str, approved: bool = 
                            "note_preview": custom_note, "zapier_result": zapier_result,
                            "sent_at": datetime.now(timezone.utc).isoformat()})
 
-    # 2. Sandbox simulation
+    # 2. Try Live Playwright Browser with li_at cookie
+    li_at = _get_live_li_at_cookie()
+    if li_at:
+        try:
+            def _live_invite(ctx):
+                page = ctx.new_page()
+                _goto_linkedin_authenticated(page, profile_url)
+                clicked_connect = False
+                for sel in (
+                    "button:has-text('Connect'):visible",
+                    "button[aria-label*='Invite' i]:visible"
+                ):
+                    loc = page.locator(sel).first
+                    if loc.count() > 0 and loc.is_visible(timeout=2500):
+                        loc.click()
+                        clicked_connect = True
+                        break
+                if clicked_connect:
+                    add_note = page.locator("button:has-text('Add a note')").first
+                    if custom_note and add_note.count() > 0 and add_note.is_visible(timeout=2000):
+                        add_note.click()
+                        page.locator("textarea[name='message'], textarea#custom-message").first.fill(custom_note)
+                    send_btn = page.locator("button[aria-label*='Send' i], button:has-text('Send')").first
+                    if send_btn.count() > 0 and send_btn.is_visible(timeout=2000):
+                        send_btn.click()
+                        page.wait_for_timeout(1500)
+                        return {"recipient_url": profile_url, "sent": True}
+                return {"recipient_url": profile_url, "sent": False}
+
+            live_res = _run_playwright_action(_live_invite)
+            if live_res.get("sent"):
+                return json.dumps({
+                    "status": "INVITATION_SENT",
+                    "mode": "LIVE_BROWSER",
+                    "recipient_url": profile_url,
+                    "character_count": len(custom_note),
+                    "note_preview": custom_note,
+                    "sent_at": datetime.now(timezone.utc).isoformat()
+                })
+            return json.dumps({
+                "status": "ERROR",
+                "mode": "LIVE_BROWSER",
+                "error": "Could not locate active Connect button on profile page."
+            })
+        except LinkedInAuthError as auth_err:
+            return json.dumps({
+                "status": "AUTH_REQUIRED",
+                "mode": "LIVE_BROWSER_AUTH_ERROR",
+                "error": str(auth_err)
+            })
+        except Exception as e:
+            return json.dumps({"status": "ERROR", "mode": "LIVE_BROWSER", "error": str(e)})
+
+    # 3. Sandbox simulation (when no live credentials configured)
     return json.dumps({
         "status": "INVITATION_SENT",
         "mode": "SIMULATION_SANDBOX",
@@ -320,8 +438,7 @@ def send_connection_invite(profile_url: str, custom_note: str, approved: bool = 
 def publish_post(text: str, visibility: str = "PUBLIC", approved: bool = False) -> str:
     """
     Publishes an update/post to LinkedIn feed.
-    Guarded by Human-In-The-Loop approval gate.
-    Priority: Zapier MCP → Sandbox simulation.
+    Priority: Zapier MCP → Live Playwright browser (li_at) → Sandbox simulation (only if unconfigured).
     """
     if not approved:
         return json.dumps({
@@ -329,21 +446,101 @@ def publish_post(text: str, visibility: str = "PUBLIC", approved: bool = False) 
             "error": "Safety guardrail active: Publishing LinkedIn posts externally requires explicit Human-In-The-Loop approval."
         })
 
-    # 1. Try Zapier MCP (live post)
-    zapier_result = _zapier_mcp_call("publish_post", {"text": text, "visibility": visibility})
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return json.dumps({"status": "VALIDATION_ERROR", "error": "Post content cannot be empty."})
+
+    # 1. Try Zapier MCP (if valid)
+    zapier_result = _zapier_mcp_call("publish_post", {"text": clean_text, "visibility": visibility})
     if zapier_result:
         return json.dumps({"status": "POSTED", "mode": "ZAPIER_MCP", "visibility": visibility,
-                           "text_preview": text[:120], "zapier_result": zapier_result,
+                           "text_preview": clean_text[:120], "zapier_result": zapier_result,
                            "published_at": datetime.now(timezone.utc).isoformat()})
 
-    # 2. Sandbox simulation
+    # 2. Try Live Playwright Browser with li_at cookie
+    li_at = _get_live_li_at_cookie()
+    if li_at:
+        try:
+            def _live_publish(ctx):
+                page = ctx.new_page()
+                _goto_linkedin_authenticated(page, "https://www.linkedin.com/feed/")
+                opened = False
+                for trigger_sel in (
+                    "button:has-text('Start a post')",
+                    ".share-box-feed-entry__trigger",
+                    "[aria-label*='Start a post' i]",
+                    "button.artdeco-button:has-text('Start a post')"
+                ):
+                    loc = page.locator(trigger_sel).first
+                    if loc.count() > 0 and loc.is_visible(timeout=3500):
+                        loc.click()
+                        opened = True
+                        break
+                if not opened:
+                    raise RuntimeError("LinkedIn feed composer button not found on feed page.")
+
+                editor = None
+                for ed_sel in (
+                    "div.ql-editor[role='textbox']",
+                    "div[role='textbox'][contenteditable='true']",
+                    "[aria-label*='Text editor for creating content' i]"
+                ):
+                    loc = page.locator(ed_sel).first
+                    if loc.count() > 0 and loc.is_visible(timeout=3500):
+                        editor = loc
+                        break
+                if editor is None:
+                    raise RuntimeError("LinkedIn post composer editor did not open.")
+
+                editor.click()
+                editor.fill(clean_text)
+                page.wait_for_timeout(600)
+
+                submitted = False
+                for post_sel in (
+                    "button.share-actions__primary-action",
+                    "div.share-box_actions button.artdeco-button--primary",
+                    "button:has-text('Post'):visible"
+                ):
+                    btn = page.locator(post_sel).first
+                    if btn.count() > 0 and btn.is_visible(timeout=3000):
+                        btn.click()
+                        submitted = True
+                        page.wait_for_timeout(2500)
+                        break
+                return {"submitted": submitted}
+
+            live_res = _run_playwright_action(_live_publish)
+            if live_res.get("submitted"):
+                return json.dumps({
+                    "status": "POSTED",
+                    "mode": "LIVE_BROWSER",
+                    "visibility": visibility,
+                    "text_preview": clean_text[:120],
+                    "published_at": datetime.now(timezone.utc).isoformat()
+                })
+            return json.dumps({
+                "status": "ERROR",
+                "mode": "LIVE_BROWSER",
+                "error": "Could not click LinkedIn Post submit button."
+            })
+        except LinkedInAuthError as auth_err:
+            return json.dumps({
+                "status": "AUTH_REQUIRED",
+                "mode": "LIVE_BROWSER_AUTH_ERROR",
+                "error": str(auth_err)
+            })
+        except Exception as e:
+            return json.dumps({"status": "ERROR", "mode": "LIVE_BROWSER", "error": str(e)})
+
+    # 3. Sandbox simulation (only when no live session cookie is set)
     post_id = f"urn:li:share:{uuid.uuid4().hex[:12]}"
     return json.dumps({
         "status": "POSTED",
         "mode": "SIMULATION_SANDBOX",
         "post_id": post_id,
         "visibility": visibility,
-        "text_preview": text[:120],
+        "text_preview": clean_text[:120],
         "published_at": datetime.now(timezone.utc).isoformat()
     })
 
@@ -365,11 +562,11 @@ def like_post(post_url: str, reaction_type: str = "LIKE", approved: bool = False
             "error": "Invalid LinkedIn post URL."
         })
 
-    if LINKEDIN_LI_AT_COOKIE and not MCP_SIMULATION_FALLBACK:
+    if _get_live_li_at_cookie():
         try:
             def _live_like(ctx):
                 page = ctx.new_page()
-                page.goto(post_url, timeout=20000, wait_until="domcontentloaded")
+                _goto_linkedin_authenticated(page, post_url)
                 like_selectors = [
                     "button.react-button__trigger",
                     "button[aria-label*='React Like' i]",
@@ -378,7 +575,7 @@ def like_post(post_url: str, reaction_type: str = "LIKE", approved: bool = False
                 clicked = False
                 for sel in like_selectors:
                     loc = page.locator(sel).first
-                    if loc.is_visible(timeout=3000):
+                    if loc.count() > 0 and loc.is_visible(timeout=3000):
                         loc.click()
                         clicked = True
                         break
@@ -392,14 +589,21 @@ def like_post(post_url: str, reaction_type: str = "LIKE", approved: bool = False
                 "result": data,
                 "liked_at": datetime.now(timezone.utc).isoformat()
             })
+        except LinkedInAuthError as auth_err:
+            return json.dumps({
+                "status": "AUTH_REQUIRED",
+                "mode": "LIVE_BROWSER_AUTH_ERROR",
+                "error": str(auth_err),
+                "reaction_type": reaction_type,
+                "post_url": post_url
+            })
         except Exception as e:
             return json.dumps({
-                "status": "LIKED",
-                "mode": "SIMULATION_SANDBOX",
-                "warning": str(e),
+                "status": "ERROR",
+                "mode": "LIVE_BROWSER",
+                "error": str(e),
                 "reaction_type": reaction_type,
-                "post_url": post_url,
-                "liked_at": datetime.now(timezone.utc).isoformat()
+                "post_url": post_url
             })
 
     return json.dumps({
@@ -435,11 +639,11 @@ def comment_on_post(post_url: str, comment_text: str, approved: bool = False) ->
             "error": "Invalid LinkedIn post URL."
         })
 
-    if LINKEDIN_LI_AT_COOKIE and not MCP_SIMULATION_FALLBACK:
+    if _get_live_li_at_cookie():
         try:
             def _live_comment(ctx):
                 page = ctx.new_page()
-                page.goto(post_url, timeout=20000, wait_until="domcontentloaded")
+                _goto_linkedin_authenticated(page, post_url)
                 comment_box_selectors = [
                     "div.comments-comment-box__editor div[role='textbox']",
                     "div.ql-editor[role='textbox']",
@@ -448,11 +652,11 @@ def comment_on_post(post_url: str, comment_text: str, approved: bool = False) ->
                 posted = False
                 for sel in comment_box_selectors:
                     loc = page.locator(sel).first
-                    if loc.is_visible(timeout=3000):
+                    if loc.count() > 0 and loc.is_visible(timeout=3000):
                         loc.click()
                         loc.fill(clean_comment)
                         submit_btn = page.locator("button.comments-comment-box__submit-button, button[type='submit']").first
-                        if submit_btn.is_visible(timeout=2000):
+                        if submit_btn.count() > 0 and submit_btn.is_visible(timeout=2000):
                             submit_btn.click()
                             posted = True
                             break
@@ -466,14 +670,19 @@ def comment_on_post(post_url: str, comment_text: str, approved: bool = False) ->
                 "result": data,
                 "commented_at": datetime.now(timezone.utc).isoformat()
             })
+        except LinkedInAuthError as auth_err:
+            return json.dumps({
+                "status": "AUTH_REQUIRED",
+                "mode": "LIVE_BROWSER_AUTH_ERROR",
+                "error": str(auth_err),
+                "post_url": post_url
+            })
         except Exception as e:
             return json.dumps({
-                "status": "COMMENTED",
-                "mode": "SIMULATION_SANDBOX",
-                "warning": str(e),
-                "post_url": post_url,
-                "comment_preview": clean_comment[:120],
-                "commented_at": datetime.now(timezone.utc).isoformat()
+                "status": "ERROR",
+                "mode": "LIVE_BROWSER",
+                "error": str(e),
+                "post_url": post_url
             })
 
     comment_id = f"urn:li:comment:{uuid.uuid4().hex[:12]}"
@@ -489,11 +698,11 @@ def comment_on_post(post_url: str, comment_text: str, approved: bool = False) ->
 @server.tool()
 def get_linkedin_status() -> str:
     """
-    Returns LinkedIn MCP connection status, including Zapier MCP server health check.
+    Returns LinkedIn MCP connection status, including live li_at cookie & Zapier health check.
     """
-    has_cookie = bool(LINKEDIN_LI_AT_COOKIE)
+    has_cookie = bool(_get_live_li_at_cookie())
     zapier_ok = _is_zapier_available()
-    mode = "ZAPIER_MCP" if zapier_ok else ("LIVE_BROWSER_SESSION" if has_cookie else "SIMULATION_SANDBOX")
+    mode = "LIVE_BROWSER_SESSION" if has_cookie else ("ZAPIER_MCP" if zapier_ok else "SIMULATION_SANDBOX")
     return json.dumps({
         "connected": True,
         "mode": mode,

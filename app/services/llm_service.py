@@ -29,28 +29,22 @@ def generate_contextual_fallback(prompt: str, candidate_name: str = "Mohil") -> 
     
     if any(w in clean_p for w in ("hi", "hello", "hey", "good morning", "good evening", "how are you", "what's up")):
         return (
-            f"Hey {display_name}! Doing well — hope your classes at Mar Baselios and your drone builds are moving along smoothly today.\n\n"
-            f"What's on the radar right now? Need me to check attendance, set a reminder, or triage your inbox?"
+            f"Hey {display_name}! All set here — want me to check mail, verify a company, post on LinkedIn, or set a reminder?"
         )
 
     if any(w in clean_p for w in ("tired", "exhausted", "stressed", "overwhelmed", "busy")):
         return (
-            f"Honestly {display_name}, balancing CSE coursework with drone robotics takes real energy, so it makes total sense if you're running low right now.\n\n"
-            f"Don't sweat trying to tackle everything at once — tell me the one thing bugging you most on your desk and let's knock it out or set a reminder for later."
+            f"Fair enough, {display_name} — pick the top one thing on your plate and I'll handle or schedule the rest."
         )
 
     if any(w in clean_p for w in ("remind", "reminder", "alarm", "schedule alert")):
         return (
-            f"Sure thing, {display_name} — drop what you want to be reminded about and when (like `/remind in 30m check drone battery` or *\"remind me tomorrow at 9am to review DBMS notes\"*), "
-            f"and I'll lock it into your scheduler and ping you right on time."
+            f"Drop the task and time (e.g. `/remind in 30m check battery`) and I'll ping you right on schedule."
         )
         
     if any(w in clean_p for w in ("drone", "uav", "telemetry", "yolo", "vision", "robotics")):
         return (
-            f"That's right up your alley in autonomous systems, {display_name}! "
-            f"Real-time computer vision and telemetry on edge hardware are challenging engineering frontiers.\n\n"
-            f"What specific architecture or optimization are you looking at right now? "
-            f"Are we looking to improve inference frame rate, minimize latency, or enhance tracking accuracy?"
+            f"Got it, {display_name} — share the bottleneck (FPS, TensorRT export, or telemetry loop) and we'll fix it fast."
         )
         
     if any(w in clean_p for w in ("email", "mail", "gmail", "inbox", "message", "recruiter email")):
@@ -93,8 +87,7 @@ def generate_contextual_fallback(prompt: str, candidate_name: str = "Mohil") -> 
         )
         
     return (
-        f"Got it, {display_name}. That tracks completely.\n\n"
-        f"Tell me a bit more about what outcome you're aiming for — or if you'd like me to save this, set a reminder, or pull live data, just say the word."
+        f"Got it, {display_name}. Tell me the exact action or question—company lookup, mail send, LinkedIn post, or reminder—and I'll run it."
     )
 
 

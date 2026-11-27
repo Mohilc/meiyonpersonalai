@@ -24,12 +24,15 @@ client = TestClient(app)
 
 
 def test_training_config_defaults():
-    """Verify default hyperparameters for Unsloth training."""
+    """Verify default hyperparameters and anti-overfitting settings for Unsloth training."""
     cfg = UnslothTrainingConfig()
     assert "Llama-3.2-3B" in cfg.base_model_name
     assert cfg.load_in_4bit is True
     assert cfg.lora_r == 16
     assert cfg.lora_alpha == 16
+    assert cfg.max_steps <= 30
+    assert cfg.weight_decay >= 0.05
+    assert cfg.load_best_model_at_end is True
     assert "q_proj" in cfg.target_modules
     assert cfg.export_gguf_quantization == "q4_k_m"
 

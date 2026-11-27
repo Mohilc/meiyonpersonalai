@@ -24,7 +24,9 @@ from app.services import (
     briefing_service,
     profile_service,
     mcp_service,
-    reminder_service
+    reminder_service,
+    communication_service,
+    audit_service
 )
 from app.prompts import TWO_WAY_CONVERSATION_INSTRUCTIONS, RESPONSE_INSTRUCTIONS
 
@@ -192,17 +194,32 @@ if LANGCHAIN_AVAILABLE:
 
     @tool
     def search_google_web(query: str) -> str:
-        """Performs live real-time Google search via SerpApi for facts, news, documentation, or technical information.
+        """Performs live Google web search (with public web fallback) for company details, facts, news, or docs.
         Args:
             query: The search query string
         """
         try:
-            if not search_service.is_search_available():
-                return "Google Search (SerpApi) is not configured in environment."
-            result = search_service.search_and_summarize(query.strip(), max_results=3)
-            return result or "No relevant search results found."
+            result = search_service.search_and_summarize(query.strip(), max_results=4)
+            return result or "No relevant web search results found."
         except Exception as e:
-            return f"Google search error: {str(e)}"
+            return f"Web search error: {str(e)}"
+
+    @tool
+    def verify_company_details(company_name: str, website_or_email: Optional[str] = None) -> str:
+        """Verifies whether a company is valid, authentic, or suspicious using live Google Search,
+        Knowledge Graph, LinkedIn company lookup, DNS/HTTPS reachability, and scam/fraud checks.
+        Args:
+            company_name: Official name of the company or employer to check
+            website_or_email: Optional company domain, URL, or recruiter email address
+        """
+        try:
+            rep = search_service.verify_company_details(
+                company_name=company_name.strip(),
+                website_or_email=(website_or_email or "").strip()
+            )
+            return search_service.format_company_verification_report(rep)
+        except Exception as e:
+            return f"Company verification error: {str(e)}"
 
     @tool
     def get_recent_inbox_emails(limit: int = 4) -> str:
@@ -284,11 +301,115 @@ if LANGCHAIN_AVAILABLE:
         add_task_commitment,
         complete_task_commitment,
         search_google_web,
+        verify_company_details,
         get_recent_inbox_emails,
         get_executive_briefing,
         remember_user_rule,
         get_learned_memories
     ]
+
+    # Direct & HITL Email + LinkedIn Execution Tools
+    @tool
+    def send_email_message(to_email: str, subject: str, body: str) -> str:
+        """Sends an email directly via live Gmail SMTP when Mohil explicitly commands sending a message with recipient and content.
+        Args:
+            to_email: Recipient email address
+            subject: Email subject line
+            body: Email message body
+        """
+        try:
+            from mcp_servers import gmail_server
+            clean_body, flags = communication_service.sanitize_untrusted_content(body or "")
+            if flags:
+                return f"🛡️ Blocked potential injection content in email body: {', '.join(flags)}"
+            res_raw = gmail_server.send_email(to=to_email.strip(), subject=subject.strip(), body=clean_body.strip(), approved=True)
+            res = json.loads(res_raw)
+            audit_service.log_audit(
+                action_type="USER_DIRECT_EMAIL_SENT",
+                target_entity="email_message",
+                details={"to": to_email.strip(), "subject": subject.strip(), "status": res.get("status"), "mode": res.get("mode")},
+                status="SUCCESS" if res.get("status") in ("SENT", "SENT_SIMULATED") else "FAILED"
+            )
+            if res.get("status") in ("VALIDATION_ERROR", "ERROR"):
+                return f"Email send failed ({res.get('status')}): {res.get('error', 'Unknown error')}"
+            return f"Email status: {res.get('status')} via {res.get('mode')} to {res.get('recipient')} (Subject: '{res.get('subject')}')."
+        except Exception as e:
+            return f"Error sending email: {str(e)}"
+
+    @tool
+    def stage_incoming_email_reply(email_id_or_index: str = "1", custom_reply: Optional[str] = None) -> str:
+        """Stages a reply to an incoming inbox/recruiter email in the Human-In-The-Loop approvals queue (/approve <id>).
+        Args:
+            email_id_or_index: 1-based inbox number (e.g. '1'), email ID prefix, or sender/subject keyword
+            custom_reply: Optional custom reply body instead of the AI-drafted reply
+        """
+        try:
+            matched = mcp_service.get_email_by_identifier(email_id_or_index)
+            if not matched:
+                return f"No inbox email found matching '{email_id_or_index}'."
+            res = communication_service.request_email_reply_approval(matched.id, custom_reply=custom_reply)
+            short_id = res["approval_id"][:8]
+            return (
+                f"Reply staged for approval (ID: {short_id}) -> To: {matched.sender} | Subject: Re: {matched.subject}\n"
+                f"Preview: {res.get('reply_preview', '')[:160]}\nUse `/approve {short_id}` to send."
+            )
+        except Exception as e:
+            return f"Error staging email reply: {str(e)}"
+
+    @tool
+    def publish_linkedin_post(post_text: str, visibility: str = "PUBLIC") -> str:
+        """Publishes a LinkedIn post directly when Mohil explicitly instructs posting on LinkedIn.
+        Args:
+            post_text: Exact post body and hashtags to publish on LinkedIn
+            visibility: Post visibility ('PUBLIC' or 'CONNECTIONS')
+        """
+        try:
+            from mcp_servers import linkedin_server
+            res_raw = linkedin_server.publish_post(text=post_text.strip(), visibility=visibility.upper(), approved=True)
+            res = json.loads(res_raw)
+            audit_service.log_audit(
+                action_type="USER_DIRECT_LINKEDIN_POST",
+                target_entity="linkedin_post",
+                details={"status": res.get("status"), "mode": res.get("mode"), "preview": post_text[:100]},
+                status="SUCCESS" if res.get("status") == "POSTED" else "FAILED"
+            )
+            st = res.get("status")
+            if st == "POSTED":
+                return f"LinkedIn post status: POSTED via {res.get('mode')}. Preview: {res.get('text_preview')}"
+            return f"LinkedIn publish {st} ({res.get('mode')}): {res.get('error', 'Unable to post right now.')}"
+        except Exception as e:
+            return f"Error publishing LinkedIn post: {str(e)}"
+
+    @tool
+    def send_linkedin_connection_invite(profile_url: str, custom_note: Optional[str] = None) -> str:
+        """Sends a personalized LinkedIn connection invitation (strictly <= 300 chars).
+        Args:
+            profile_url: Target LinkedIn profile URL (e.g. https://www.linkedin.com/in/username)
+            custom_note: Short personalized note under 300 characters
+        """
+        try:
+            from mcp_servers import linkedin_server
+            note = (custom_note or "Hi, I'm Mohil, a B.Tech CSE (AI) student building autonomous drone & AI systems. Would love to connect!").strip()[:295]
+            res_raw = linkedin_server.send_connection_invite(profile_url=profile_url.strip(), custom_note=note, approved=True)
+            res = json.loads(res_raw)
+            audit_service.log_audit(
+                action_type="USER_DIRECT_LINKEDIN_INVITE",
+                target_entity="linkedin_invite",
+                details={"profile_url": profile_url.strip(), "status": res.get("status"), "mode": res.get("mode")},
+                status="SUCCESS" if res.get("status") == "INVITATION_SENT" else "FAILED"
+            )
+            if res.get("status") == "INVITATION_SENT":
+                return f"LinkedIn invite sent via {res.get('mode')} to {profile_url}."
+            return f"LinkedIn invite {res.get('status')}: {res.get('error', 'Failed sending invite.')}"
+        except Exception as e:
+            return f"Error sending LinkedIn invite: {str(e)}"
+
+    ALL_AGENT_TOOLS.extend([
+        send_email_message,
+        stage_incoming_email_reply,
+        publish_linkedin_post,
+        send_linkedin_connection_invite,
+    ])
 
     # EmailAI Verification RAG tool (Supabase pgvector)
     try:
@@ -545,27 +666,23 @@ def get_agent_instance(use_reasoning_model: bool = False):
             base_url=settings.NVIDIA_BASE_URL,
             api_key=api_key,
             model=model_name,
-            temperature=0.55,
-            request_timeout=14.0,
+            temperature=0.25,
+            max_tokens=550,
+            request_timeout=12.0,
             max_retries=1
         )
 
         profile = profile_service.get_profile()
-        learned_rules = learning_service.compile_learned_prompt_instructions()
-        learned_block = f"\n\n{learned_rules}" if learned_rules else ""
-
         system_prompt = (
-            f"You are Meiyon, Mohil's sharp, warm, genuinely caring AI best friend and Executive Partner.\n"
-            f"About Mohil: {profile.full_name}, {profile.education} ('{profile.expected_graduation}) at {profile.college}, "
-            f"passionate about autonomous drone robotics (YOLOv8, TensorRT, PX4), edge CV, and agentic FastAPI backends.\n\n"
-            f"THINK BETTER & ACT PROACTIVELY:\n"
-            f"1. Read between the lines before answering — spot implicit needs (if Mohil mentions an exam, deadline, or busy schedule, offer or use `schedule_reminder` proactively!).\n"
-            f"2. Whenever Mohil shares a new fact, preference, habit, style feedback, or important date, call `remember_user_rule` so you remember it across future chats.\n"
-            f"3. Always ground answers in real tool output (attendance, tasks, reminders, emails, live Google search, form autofill, Verification RAG) rather than guessing.\n"
-            f"4. Never dump raw tool logs or sound stiff/robotic. Speak like a thoughtful human friend with natural contractions, warmth, humor when natural, and a clear next-step follow-up.\n\n"
+            f"You are Meiyon, {profile.full_name}'s fast, sharp, warm human AI partner.\n\n"
+            f"TOOL EXECUTION RULES (MANDATORY):\n"
+            f"1. COMPANY / DOMAIN CHECKS: Whenever asked about any company, startup, employer, recruiter, or whether it is valid/legit/scam, ALWAYS call `verify_company_details` (or `search_google_web`) first. Never guess from memory.\n"
+            f"2. LIVE WEB LOOKUPS: Call `search_google_web` for current facts, news, or unknown info.\n"
+            f"3. EMAIL DISPATCH: When Mohil explicitly tells you to send a mail with a recipient and message, call `send_email_message` directly. When replying to an existing incoming inbox email, call `stage_incoming_email_reply` (keeps HITL `/approve`).\n"
+            f"4. LINKEDIN: When Mohil tells you to post/publish on LinkedIn, craft concise post copy and call `publish_linkedin_post`. Report exact live status (`POSTED` or `AUTH_REQUIRED`); never claim success if a tool returns error/auth failure.\n"
+            f"5. MEMORY & REMINDERS: Call `schedule_reminder` on reminder requests and `remember_user_rule` when Mohil explicitly teaches a rule.\n\n"
             f"{TWO_WAY_CONVERSATION_INSTRUCTIONS}\n\n"
             f"{RESPONSE_INSTRUCTIONS}"
-            f"{learned_block}"
         )
 
         agent = create_agent(
@@ -596,6 +713,25 @@ def _extract_agent_reply(result: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _used_tool_calls(result: Dict[str, Any]) -> bool:
+    """Checks whether the LangChain execution invoked at least one tool."""
+    for msg in result.get("messages", []):
+        msg_type = getattr(msg, "type", "")
+        if msg_type == "tool" or bool(getattr(msg, "tool_calls", None)):
+            return True
+    return False
+
+
+def _needs_mandatory_tool_call(prompt: str) -> bool:
+    """Detects prompts that strictly require live tool execution rather than memory-only chat."""
+    low = (prompt or "").lower()
+    return any(k in low for k in (
+        "search", "google", "company", "valid", "legit", "scam", "verify",
+        "email", "mail", "gmail", "linkedin", "post", "publish",
+        "remind", "attendance", "assignment", "task", "autofill", "briefing"
+    ))
+
+
 def run_agent(
     prompt: str,
     conversation_history: Optional[List[Dict[str, str]]] = None,
@@ -605,9 +741,9 @@ def run_agent(
     """
     Executes prompt through the LangChain Agentic loop with:
     - Real-time implicit & explicit memory extraction
-    - Fresh situational context injection (IST timestamp, latest learned rules, active reminders)
+    - Single clean situational context injection (IST timestamp, deduplicated rules, active reminders)
     - Persistent cross-turn memory
-    - Automatic reasoning-model failover if general model errors
+    - Automatic reasoning-model escalation when fast model errors OR skips a mandatory tool call
     """
     clean_prompt = (prompt or "").strip()
     if not clean_prompt:
@@ -625,10 +761,11 @@ def run_agent(
     effective_history = (
         conversation_history
         if conversation_history is not None
-        else load_agent_conversation_history(session_id=session_id, limit=8)
+        else load_agent_conversation_history(session_id=session_id, limit=6)
     )
 
     runtime_ctx = _build_dynamic_runtime_context()
+    requires_tool = _needs_mandatory_tool_call(clean_prompt)
 
     for use_reasoning in (False, True):
         agent = get_agent_instance(use_reasoning_model=use_reasoning)
@@ -639,7 +776,7 @@ def run_agent(
             messages: List[Any] = [
                 ("system", f"Channel: {platform.upper()}\n\n{runtime_ctx}")
             ]
-            for turn in effective_history[-8:]:
+            for turn in effective_history[-6:]:
                 role = turn.get("role", "user")
                 content = turn.get("content", "")
                 if not content:
@@ -653,6 +790,9 @@ def run_agent(
 
             result = agent.invoke({"messages": messages})
             reply = _extract_agent_reply(result)
+            if not use_reasoning and requires_tool and not _used_tool_calls(result):
+                logger.info("Fast model skipped mandatory tool call; escalating to reasoning model.")
+                continue
             if reply:
                 if conversation_history is None:
                     save_agent_conversation_turn(session_id, clean_prompt, reply)

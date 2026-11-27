@@ -145,6 +145,89 @@ class AgentChatRequest(BaseModel):
     session_id: str = "default"
 
 
+class DirectEmailSendRequest(BaseModel):
+    to_email: str
+    subject: str
+    body: str
+
+
+class DirectLinkedInPublishRequest(BaseModel):
+    text: str
+    visibility: str = "PUBLIC"
+
+
+class MCPConfigUpdateRequest(BaseModel):
+    gmail_address: Optional[str] = None
+    gmail_app_password: Optional[str] = None
+    linkedin_li_at_cookie: Optional[str] = None
+
+
+@router.post("/emails/send")
+def send_direct_email(payload: DirectEmailSendRequest):
+    """Directly sends an email requested explicitly by the user via Gmail MCP / SMTP."""
+    import json
+    from mcp_servers import gmail_server
+    res_raw = gmail_server.send_email(
+        to=payload.to_email.strip(),
+        subject=payload.subject.strip(),
+        body=payload.body.strip(),
+        approved=True
+    )
+    res = json.loads(res_raw)
+    audit_service.log_audit(
+        action_type="USER_DIRECT_EMAIL_SENT",
+        target_entity="email_message",
+        details={"to": payload.to_email, "subject": payload.subject, "status": res.get("status"), "mode": res.get("mode")},
+        status="SUCCESS" if res.get("status") in ("SENT", "SENT_SIMULATED") else "FAILED"
+    )
+    if res.get("status") in ("VALIDATION_ERROR", "ERROR"):
+        raise HTTPException(status_code=400, detail=res.get("error", "Email dispatch failed"))
+    return res
+
+
+@router.post("/linkedin/publish")
+def publish_direct_linkedin_post(payload: DirectLinkedInPublishRequest):
+    """Directly publishes a LinkedIn post explicitly authored/approved by the user."""
+    import json
+    from mcp_servers import linkedin_server
+    res_raw = linkedin_server.publish_post(
+        text=payload.text.strip(),
+        visibility=payload.visibility.upper(),
+        approved=True
+    )
+    res = json.loads(res_raw)
+    audit_service.log_audit(
+        action_type="USER_DIRECT_LINKEDIN_POST",
+        target_entity="linkedin_post",
+        details={"status": res.get("status"), "mode": res.get("mode"), "preview": payload.text[:100]},
+        status="SUCCESS" if res.get("status") == "POSTED" else "FAILED"
+    )
+    if res.get("status") in ("VALIDATION_ERROR", "ERROR", "AUTH_REQUIRED"):
+        raise HTTPException(status_code=400, detail=res.get("error", "LinkedIn publish failed"))
+    return res
+
+
+@router.post("/mcp/config")
+def update_mcp_runtime_config(payload: MCPConfigUpdateRequest):
+    """Updates runtime Gmail & LinkedIn MCP credentials in memory without restarting the server."""
+    from app.config import settings
+    from mcp_servers import gmail_server, linkedin_server
+    updated_fields = []
+    if payload.gmail_address is not None and payload.gmail_address.strip():
+        settings.GMAIL_ADDRESS = payload.gmail_address.strip()
+        gmail_server.GMAIL_ADDRESS = settings.GMAIL_ADDRESS
+        updated_fields.append("gmail_address")
+    if payload.gmail_app_password is not None and payload.gmail_app_password.strip():
+        settings.GMAIL_APP_PASSWORD = payload.gmail_app_password.strip()
+        gmail_server.GMAIL_APP_PASSWORD = settings.GMAIL_APP_PASSWORD
+        updated_fields.append("gmail_app_password")
+    if payload.linkedin_li_at_cookie is not None and payload.linkedin_li_at_cookie.strip():
+        settings.LINKEDIN_LI_AT_COOKIE = payload.linkedin_li_at_cookie.strip()
+        linkedin_server.LINKEDIN_LI_AT_COOKIE = settings.LINKEDIN_LI_AT_COOKIE
+        updated_fields.append("linkedin_li_at_cookie")
+    return {"status": "UPDATED", "updated_fields": updated_fields}
+
+
 @router.post("/agent/chat")
 def chat_with_langchain_agent(payload: AgentChatRequest):
     """Executes message through LangChain autonomous agent with persistent memory & reminder tools."""

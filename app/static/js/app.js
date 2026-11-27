@@ -175,7 +175,16 @@ const elements = {
   mcpGmailAddr: document.getElementById('mcp-gmail-addr'),
   mcpLinkedinStatusBadge: document.getElementById('mcp-linkedin-status-badge'),
   mcpLinkedinMode: document.getElementById('mcp-linkedin-mode'),
-  mcpLinkedinSession: document.getElementById('mcp-linkedin-session')
+  mcpLinkedinSession: document.getElementById('mcp-linkedin-session'),
+  composeEmailTo: document.getElementById('compose-email-to'),
+  composeEmailSubject: document.getElementById('compose-email-subject'),
+  composeEmailBody: document.getElementById('compose-email-body'),
+  btnSendDirectEmail: document.getElementById('btn-send-direct-email'),
+  btnPublishLinkedinPost: document.getElementById('btn-publish-linkedin-post'),
+  btnSaveMcpConfig: document.getElementById('btn-save-mcp-config'),
+  cfgGmailAddr: document.getElementById('cfg-gmail-addr'),
+  cfgGmailPwd: document.getElementById('cfg-gmail-pwd'),
+  cfgLinkedinCookie: document.getElementById('cfg-linkedin-cookie')
 };
 
 
@@ -1026,6 +1035,21 @@ async function loadApprovals() {
           btnApprove.addEventListener('click', async () => {
             const reason = prompt("Optional authorization note:", "Approved by Mohil");
             await api.post(`/api/approvals/${appr.id}/decide`, { decision: 'APPROVED', reason });
+            try {
+              const payloadObj = JSON.parse(appr.action_payload || '{}');
+              const act = payloadObj.action_type || (payloadObj.recipient ? 'EMAIL_REPLY' : '');
+              if (act && (act.includes('EMAIL') || act.includes('GMAIL') || act.includes('LINKEDIN'))) {
+                const execRes = await api.post(`/api/communication/mcp/execute-approved/${appr.id}`, {});
+                const mcpStatus = execRes.dispatch_status || (execRes.mcp_result && execRes.mcp_result.status) || execRes.status;
+                if (execRes.mcp_result && execRes.mcp_result.error) {
+                  alert(`Authorized, dispatch note (${mcpStatus}): ${execRes.mcp_result.error}`);
+                } else {
+                  alert(`Authorized & executed via MCP (${mcpStatus})!`);
+                }
+              }
+            } catch (execErr) {
+              alert("Authorized, MCP execution note: " + execErr.message);
+            }
             loadApprovals();
             loadBriefing();
           });
@@ -1526,6 +1550,75 @@ async function generateLinkedInConnectionNote() {
   }
 }
 
+async function publishLinkedInPostDirect() {
+  const hook = elements.liPostHook ? elements.liPostHook.textContent.trim() : '';
+  const body = elements.liPostBody ? elements.liPostBody.textContent.trim() : '';
+  const hashtags = elements.liPostHashtags ? elements.liPostHashtags.textContent.trim() : '';
+  const fullText = [hook, body, hashtags].filter(Boolean).join('\n\n');
+  if (!fullText) {
+    alert("Generate a LinkedIn post draft first.");
+    return;
+  }
+  try {
+    if (elements.btnPublishLinkedinPost) {
+      elements.btnPublishLinkedinPost.disabled = true;
+      elements.btnPublishLinkedinPost.textContent = "Publishing...";
+    }
+    const res = await api.post('/api/communication/linkedin/publish', { text: fullText, visibility: 'PUBLIC' });
+    alert(`LinkedIn Post Published (${res.mode || res.status})!`);
+    await loadCommunications();
+  } catch (err) {
+    alert("LinkedIn Publish Error: " + err.message);
+  } finally {
+    if (elements.btnPublishLinkedinPost) {
+      elements.btnPublishLinkedinPost.disabled = false;
+      elements.btnPublishLinkedinPost.textContent = "🚀 Publish Post Now";
+    }
+  }
+}
+
+async function sendDirectEmailFromUI() {
+  const to_email = elements.composeEmailTo ? elements.composeEmailTo.value.trim() : '';
+  const subject = elements.composeEmailSubject ? elements.composeEmailSubject.value.trim() : '';
+  const body = elements.composeEmailBody ? elements.composeEmailBody.value.trim() : '';
+  if (!to_email || !subject || !body) {
+    alert("Please enter recipient email, subject, and message body.");
+    return;
+  }
+  try {
+    if (elements.btnSendDirectEmail) {
+      elements.btnSendDirectEmail.disabled = true;
+      elements.btnSendDirectEmail.textContent = "Sending...";
+    }
+    const res = await api.post('/api/communication/emails/send', { to_email, subject, body });
+    alert(`Email sent to ${res.recipient} (${res.mode || res.status})!`);
+    if (elements.composeEmailBody) elements.composeEmailBody.value = '';
+  } catch (err) {
+    alert("Email Send Error: " + err.message);
+  } finally {
+    if (elements.btnSendDirectEmail) {
+      elements.btnSendDirectEmail.disabled = false;
+      elements.btnSendDirectEmail.textContent = "Send Mail";
+    }
+  }
+}
+
+async function saveMcpCredentialsFromModal() {
+  try {
+    const payload = {
+      gmail_address: elements.cfgGmailAddr ? elements.cfgGmailAddr.value.trim() || null : null,
+      gmail_app_password: elements.cfgGmailPwd ? elements.cfgGmailPwd.value.trim() || null : null,
+      linkedin_li_at_cookie: elements.cfgLinkedinCookie ? elements.cfgLinkedinCookie.value.trim() || null : null
+    };
+    const res = await api.post('/api/communication/mcp/config', payload);
+    alert(`Updated runtime MCP settings: ${(res.updated_fields || []).join(', ') || 'No changes'}`);
+    if (elements.mcpConfigModal) elements.mcpConfigModal.classList.remove('active');
+    await loadCommunications();
+  } catch (err) {
+    alert("Failed saving MCP config: " + err.message);
+  }
+}
+
 // Event Listeners
 function setupEventListeners() {
   elements.btnOpenTaskModal.addEventListener('click', () => openTaskModal());
@@ -1577,6 +1670,9 @@ function setupEventListeners() {
   if (elements.btnCloseMcpModal) elements.btnCloseMcpModal.addEventListener('click', () => elements.mcpConfigModal.classList.remove('active'));
   if (elements.btnCloseMcpBtn) elements.btnCloseMcpBtn.addEventListener('click', () => elements.mcpConfigModal.classList.remove('active'));
   if (elements.btnGeneratePost) elements.btnGeneratePost.addEventListener('click', generateLinkedInPost);
+  if (elements.btnPublishLinkedinPost) elements.btnPublishLinkedinPost.addEventListener('click', publishLinkedInPostDirect);
+  if (elements.btnSendDirectEmail) elements.btnSendDirectEmail.addEventListener('click', sendDirectEmailFromUI);
+  if (elements.btnSaveMcpConfig) elements.btnSaveMcpConfig.addEventListener('click', saveMcpCredentialsFromModal);
   if (elements.btnGenerateNote) elements.btnGenerateNote.addEventListener('click', generateLinkedInConnectionNote);
 
   // Sub-tabs for LinkedIn

@@ -124,7 +124,9 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             "• `/emails` - Live Gmail inbox & recruiter communications\n"
             "• `/email <1-5>` - Read full email body & details\n"
             "• `/reply <1-5>` - Stage AI email response with approval gate\n"
+            "• `/mail <to> | <subject> | <body>` - Send an email directly via Gmail SMTP\n"
             "• `/linkedin` - Check LinkedIn messages & connection requests\n"
+            "• `/company <name>` - Verify company details & legitimacy via Google\n"
             "• `/tasks` - View scheduled task commitments\n"
             "• `/task add <Title> [| Due Date]` - Add new task commitment (Zapier synced)\n"
             "• `/done <id>` - Mark a task as completed\n"
@@ -353,13 +355,13 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
         lines.append("💡 *Actions:* Reply `/email 1` (or 2, 3...) to read the full body, or `/reply 1` to draft an email response.")
         return "\n".join(lines)
 
-    email_read_match = re.search(r"(?:read|view|open|show|details of|check)?\s*email\s+(\d+|[a-zA-Z0-9_\-]+)", clean_text, re.IGNORECASE)
+    email_read_match = re.search(r"(?:(?:read|view|open|show|details of|check)\s+email\s+(\d+|[a-zA-Z0-9_\-]+)|\bemail\s+(\d+)\b)", clean_text, re.IGNORECASE)
     if (
         cmd.startswith("/email ") or cmd.startswith("/read ") or
         cmd.startswith("read email ") or cmd.startswith("view email ") or
         cmd.startswith("open email ") or cmd.startswith("show email ") or
         cmd.startswith("email details ") or cmd.startswith("details of email ") or
-        (email_read_match and not is_email_list_query and not cmd.startswith("/reply"))
+        (email_read_match and not is_email_list_query and not cmd.startswith("/reply") and not any(w in cmd for w in ("send", "compose", "write", "company", "valid", "verify", "scam")))
     ):
         raw = clean_text
         for pfx in ("/email ", "/read ", "read email ", "view email ", "open email ", "show email ", "email details ", "details of email "):
@@ -368,7 +370,7 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
                 break
         else:
             if email_read_match:
-                raw = email_read_match.group(1).strip()
+                raw = (email_read_match.group(1) or email_read_match.group(2) or "").strip()
         matched_email = mcp_service.get_email_by_identifier(raw)
         if not matched_email:
             return f"❌ Could not find an email matching '{raw}'. Reply `/emails` to see available messages in your inbox."
@@ -506,10 +508,15 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             ApprovalDecision(decision=ApprovalStatusEnum.APPROVED, reason="Authorized via Mobile Messaging")
         )
         mcp_res = mcp_service.execute_approved_action(matched.id)
+        inner = mcp_res.get("mcp_result", {}) if isinstance(mcp_res, dict) else {}
+        dispatch_st = inner.get("status") or mcp_res.get("status", "EXECUTED")
+        summary_txt = f"Status: {dispatch_st} ({inner.get('mode', 'MCP')})"
+        if inner.get("error"):
+            summary_txt += f"\nNote: {inner['error']}"
         return format_action_executed_notification(
             action_title=matched.title,
             approval_id=matched.id,
-            result_summary=f"Status: {mcp_res.get('status', 'EXECUTED')}",
+            result_summary=summary_txt,
             platform=platform
         )
 
@@ -811,7 +818,40 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             f"💡 *Commands:* Reply `/supabase backup` to snapshot database, or `/supabase restore` to pull latest."
         )
 
-    # 3B. Live Google Web Search & AI Research Commands (SerpApi)
+    # 3B. Live Google Company Verification & Direct Mail Dispatch
+    if cmd.startswith("/company ") or cmd.startswith("verify company ") or cmd.startswith("check company "):
+        raw = clean_text
+        for pfx in ("/company ", "verify company ", "check company "):
+            if raw.lower().startswith(pfx):
+                raw = raw[len(pfx):].strip()
+                break
+        parts = [p.strip() for p in raw.split("|", 1)]
+        comp_name = parts[0]
+        domain_or_email = parts[1] if len(parts) > 1 else ""
+        if comp_name:
+            from app.services import search_service
+            rep = search_service.verify_company_details(comp_name, website_or_email=domain_or_email)
+            return search_service.format_company_verification_report(rep)
+
+    if cmd.startswith("/mail ") or cmd.startswith("/sendmail "):
+        raw = clean_text.split(" ", 1)[1].strip() if " " in clean_text else ""
+        parts = [p.strip() for p in raw.split("|")]
+        if len(parts) < 3:
+            return "⚠️ Format: `/mail to@domain.com | Subject | Message body`"
+        to_addr, subj, mail_body = parts[0], parts[1], parts[2]
+        from mcp_servers import gmail_server
+        res = json.loads(gmail_server.send_email(to=to_addr, subject=subj, body=mail_body, approved=True))
+        audit_service.log_audit(
+            action_type="USER_DIRECT_EMAIL_SENT",
+            target_entity="email_message",
+            details={"to": to_addr, "subject": subj, "status": res.get("status"), "mode": res.get("mode")},
+            status="SUCCESS" if res.get("status") in ("SENT", "SENT_SIMULATED") else "FAILED"
+        )
+        if res.get("status") in ("SENT", "SENT_SIMULATED"):
+            return f"✉️ Sent via `{res.get('mode')}` to `{res.get('recipient')}` — *{res.get('subject')}*"
+        return f"❌ Mail send failed ({res.get('status')}): {res.get('error', 'Unknown error')}"
+
+    # 3C. Live Google Web Search & AI Research Commands (SerpApi)
     search_match = re.search(r"^(?:can you )?(?:search google for|search for|look up|google|find info on|search online for)\s+(.+)", clean_text, re.IGNORECASE)
     if cmd.startswith("/search ") or cmd.startswith("/google ") or cmd.startswith("search: ") or cmd.startswith("google: ") or (search_match and not any(k in cmd for k in ("email", "attendance", "assignment", "pdf", "briefing", "task"))):
         raw = clean_text
@@ -1105,17 +1145,17 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
     # C. Live Google Web Search & Real-Time Intelligence Grounding (SerpApi)
     SEARCH_TRIGGERS = (
         "search", "google", "look up", "find info", "latest", "what is", "who is",
-        "tell me about", "research", "news", "price of", "documentation", "how to"
+        "tell me about", "research", "news", "price of", "documentation", "how to",
+        "company", "valid", "legit", "scam", "verify", "authentic", "real company"
     )
     if any(k in cmd for k in SEARCH_TRIGGERS):
         # Do not trigger web search for internal system state queries
         if not any(k in cmd for k in ("attendance", "my email", "inbox", "supabase", "my task", "my assignment", "briefing")):
             try:
                 from app.services import search_service
-                if search_service.is_search_available():
-                    web_summary = search_service.search_and_summarize(clean_text, max_results=3)
-                    if web_summary and "Could not retrieve" not in web_summary:
-                        system_prompt += f"\n\n=== REAL-TIME GOOGLE SEARCH GROUNDING (SerpApi) ===\n{web_summary}\n"
+                web_summary = search_service.search_and_summarize(clean_text, max_results=3)
+                if web_summary and "Could not retrieve" not in web_summary:
+                    system_prompt += f"\n\n=== REAL-TIME GOOGLE SEARCH GROUNDING ===\n{web_summary}\n"
             except Exception as e:
                 logger.warning("SerpApi grounding failed: %s", str(e))
 

@@ -89,17 +89,18 @@ def verify_job_listing(company: str, source_url: str, description: str) -> Tuple
                 recruiter_consistency = f"Corporate domain contact: {em_domain}"
                 evidence_findings.append(f"Recruiter email matches corporate domain: {em}")
 
-    # 4. Live Web Reconnaissance via Google Search (SerpApi) for unverified domains
+    # 4. Live Google Reconnaissance & Domain Verification for non-ATS domains
     if not is_trusted_ats and len(company.strip()) > 3:
         try:
             from app.services import search_service
-            if search_service.is_search_available():
-                rep = search_service.verify_company_reputation(company.strip())
-                if not rep.get("is_safe"):
-                    for hit in rep.get("suspicious_hits", []):
-                        suspicious_indicators.append(f"Online scam alert found for '{company}': {hit.get('source')}")
-                else:
-                    evidence_findings.append(f"Live Google reconnaissance confirmed clean reputation for '{company}'")
+            details = search_service.verify_company_details(company.strip(), website_or_email=source_url)
+            for rf in details.get("red_flags", [])[:3]:
+                if any(k in rf.lower() for k in ("free personal webmail", "reputation alert")):
+                    suspicious_indicators.append(rf)
+            if details.get("is_valid") and details.get("official_website"):
+                evidence_findings.append(
+                    f"Live Google verification matched '{company}' -> {details['official_website']} ({details['verdict']})"
+                )
         except Exception:
             pass
 
