@@ -295,3 +295,39 @@ def test_agent_anti_noise_learning_prompt_dedup_and_tool_escalation():
         assert "Infosys is verified" in reply
         assert fast_mock.invoke.called
         assert reason_mock.invoke.called
+
+
+def test_agent_combined_list_and_self_improvement_tools():
+    """Verifies list_reminders_and_memories and reflect_and_improve_self tools in ALL_AGENT_TOOLS."""
+    tool_names = [t.name for t in agent_service.ALL_AGENT_TOOLS]
+    assert "list_reminders_and_memories" in tool_names
+    assert "reflect_and_improve_self" in tool_names
+
+    sched = agent_service.schedule_reminder.invoke({
+        "message_or_task": "Check ESC Telemetry",
+        "remind_at": "in 25 minutes"
+    })
+    assert "Reminder scheduled" in sched
+
+    rem_rule = agent_service.remember_user_rule.invoke({
+        "preference_or_rule": "Prefer bulleted checklists"
+    })
+    assert "Learned" in rem_rule
+
+    combined_out = agent_service.list_reminders_and_memories.invoke({})
+    assert "REMINDERS" in combined_out
+    assert "REMEMBERED" in combined_out
+    assert "Check ESC Telemetry" in combined_out
+    assert "Prefer bulleted checklists" in combined_out
+
+    reflect_out = agent_service.reflect_and_improve_self.invoke({})
+    assert "Self-improvement complete" in reflect_out
+
+    # Cleanup
+    dismiss_out = agent_service.dismiss_active_reminder.invoke({"reminder_id_prefix": "r1"})
+    assert "Dismissed reminder" in dismiss_out or "No reminder" in dismiss_out
+    from app.services import learning_service, task_service, reminder_service
+    learning_service.deactivate_memory("Prefer bulleted checklists")
+    for t in task_service.list_tasks():
+        if "ESC Telemetry" in t.title:
+            task_service.delete_task(t.id)

@@ -131,13 +131,16 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             "• `/task add <Title> [| Due Date]` - Add new task commitment (Zapier synced)\n"
             "• `/done <id>` - Mark a task as completed\n"
             "• `/remind <when> | <message>` - Set proactive reminder (e.g. `/remind in 30m | Check drone battery`)\n"
-            "• `/reminders` - List upcoming & active reminders\n"
+            "• `/reminders` - List upcoming & active reminders (1-by-1)\n"
+            "• `/review` or `reminder and remember` - Show unified 1-by-1 Reminders + Remembered list\n"
+            "• `snooze r1 15` / `dismiss r1` - Snooze or dismiss any reminder by number or ID\n"
             "• `/autofill <url>` - Auto-fill job applications, Google Forms & generate bookmarklet\n"
             "• `/important <Title>: <Content>` - Mark & save critical data/fact\n\n"
             "🧠 *Self-Learning & Adaptive Persona:*\n"
-            "• `/memory` - View everything I've learned about your habits & style\n"
+            "• `/memory` - View everything I've learned (numbered 1-by-1)\n"
             "• `/remember <text>` - Teach me a new rule (e.g. `/remember Call me bro and be casual`)\n"
-            "• `/forget <key/id>` - Delete an outdated learned rule\n"
+            "• `/forget <m1/id/text>` - Delete an outdated learned rule by number or ID\n"
+            "• `/improve` - Run self-improvement reflection & conflict cleanup\n"
             "• `/clear` - Reset conversation memory buffer\n\n"
             "☁️ *Supabase Cloud Storage & Persistence:*\n"
             "• `/supabase` - View Supabase cloud connection & stored files\n"
@@ -150,25 +153,59 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             + (f"\n\n🔐 *Security Guard:* Your Telegram Chat ID is `{sender_id}`. Set `TELEGRAM_ALLOWED_CHAT_ID={sender_id}` in your environment to lock access exclusively to your account." if platform == "telegram" and not settings.TELEGRAM_ALLOWED_CHAT_ID else "")
         )
 
+    if cmd in ("/review", "/listall", "review"):
+        return learning_service.build_one_by_one_reminder_and_memory_list()
+
+    if cmd in ("/improve", "/reflect", "improve yourself", "self improve", "run self improvement"):
+        stats = learning_service.run_self_improvement_cycle()
+        return (
+            f"🧬 *Self-Improvement Cycle Complete:*\n"
+            f"• Reviewed: *{stats['memories_reviewed']}* rules | Active clean rules: *{stats['active_rules_count']}*\n"
+            f"• Pruned noise: *{stats['noise_pruned']}* | Merged dups: *{stats['duplicates_merged']}*\n"
+            f"• Conflicts resolved: *{stats['conflicts_resolved']}* | New chat insights: *{stats['new_insights_learned']}*"
+        )
+
+    if cmd.startswith("/dismiss ") or cmd.startswith("dismiss "):
+        from app.services import reminder_service
+        target = clean_text.split(maxsplit=1)[1].strip() if " " in clean_text else ""
+        matched = reminder_service.resolve_reminder_by_index_or_prefix(target)
+        if not matched:
+            return f"❌ No active reminder found matching `{target}`."
+        dismissed = reminder_service.dismiss_reminder(matched.id)
+        return f"✅ Dismissed reminder: *{dismissed.delivery_message}* (`{dismissed.id[:8]}`)"
+
+    if cmd.startswith("/snooze ") or cmd.startswith("snooze "):
+        from app.services import reminder_service
+        parts = clean_text.split()[1:]
+        if not parts:
+            return "⚠️ Usage: `snooze r1 15` (or `/snooze <id> 15`)"
+        target = parts[0]
+        mins = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 15
+        matched = reminder_service.resolve_reminder_by_index_or_prefix(target)
+        if not matched:
+            return f"❌ No active reminder found matching `{target}`."
+        snoozed = reminder_service.snooze_reminder(matched.id, minutes=max(1, min(mins, 1440)))
+        return f"⏰ Snoozed *{snoozed.delivery_message}* for {mins}m -> `{reminder_service.format_ist_timestamp(snoozed.remind_at)}`"
+
     if cmd in ("/memory", "/learned", "memory", "learned", "my memory", "what have you learned") or any(p in cmd for p in ("what do you remember", "what have you learned", "show your memory", "show my memory", "show learned rules", "memory bank")):
-        mems = learning_service.list_active_memories()
+        mems = learning_service.get_clean_active_memories(limit=25)
         if not mems:
             return (
                 "🧠 *Self-Learning Memory Bank:*\n"
                 "I haven't learned specific custom rules yet!\n\n"
                 "💡 *Teach me anytime by replying:*\n"
-                "• `/remember I prefer a warm, casual tone with emojis`\n"
-                "• `/remember Call me bro`\n"
-                "• Or just talk to me naturally—I automatically learn your preferences!"
+                "• `/remember I prefer short crisp answers`\n"
+                "• `/remember Call me Mohil`"
             )
         lines = [
             f"🧠 *MEIYON'S LEARNED MEMORY & ADAPTIVE PERSONA*",
-            f"• *Learned Rules:* {len(mems)} active memories\n"
+            f"• *Learned Rules:* {len(mems)} active memories (1-by-1)\n"
         ]
         for idx, m in enumerate(mems, 1):
             short_id = m.id[:8]
-            lines.append(f"*{idx}.* `[{m.category.value}]` *{m.key}:*\n   _{m.content}_\n   (ID: `{short_id}`)")
-        lines.append("\n💡 *Actions:* Reply `/remember <text>` to teach me more, or `/forget <id>` to remove one.")
+            conf_pct = int(round(m.confidence_score * 100))
+            lines.append(f"*{idx}.* `[{m.category.value} | {conf_pct}%]` *{m.key}:*\n   _{m.content}_\n   (Ref: `m{idx}` | ID: `{short_id}`)")
+        lines.append("\n💡 *Actions:* Reply `/remember <text>` to add, `/forget m1` to remove 1-by-1, or `reminder and remember` for both lists.")
         return "\n".join(lines)
 
     if cmd.startswith("/remember ") or cmd.startswith("/learn ") or cmd.startswith("remember: "):
@@ -211,11 +248,12 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
         from app.services import reminder_service
         rems = reminder_service.list_reminders(status="SCHEDULED")
         if not rems:
-            return "⏰ All caught up — zero scheduled reminders right now! Set one anytime with `/remind in 30m | Check battery` or just tell me naturally."
-        lines = [f"⏰ *Upcoming Reminders ({len(rems)}):*\n"]
-        for r in rems[:8]:
+            return "⏰ All caught up — zero scheduled reminders right now! Set one anytime with `/remind in 30m | Check battery` or `reminder tomorrow 9am Call HR`."
+        lines = [f"⏰ *Upcoming Reminders ({len(rems)}, 1-by-1):*\n"]
+        for idx, r in enumerate(rems[:10], 1):
             ist_str = reminder_service.format_ist_timestamp(r.remind_at)
-            lines.append(f"• *{r.delivery_message}* — `{ist_str}` (ID: `{r.id[:8]}`)")
+            lines.append(f"*{idx}.* *{r.delivery_message}* — `{ist_str}` (`r{idx}` | ID: `{r.id[:8]}`)")
+        lines.append("\n👉 `snooze r1 15` or `dismiss r1` to act one by one.")
         return "\n".join(lines)
 
     if cmd.startswith("/remind "):
@@ -224,16 +262,7 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
         if "|" in body:
             when_part, msg_part = [p.strip() for p in body.split("|", 1)]
         else:
-            # Handle forms like "/remind in 30m check battery" or "/remind tomorrow 9am submit assignment"
-            m = re.match(
-                r"^((?:in\s+)?\d+(?:\.\d+)?\s*(?:s|sec|secs|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)|(?:today|tomorrow|tmrw)(?:\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?|\d{1,2}(?::\d{2})?\s*(?:am|pm))\s+(?:to\s+)?(.+)$",
-                body,
-                re.IGNORECASE
-            )
-            if m:
-                when_part, msg_part = m.group(1).strip(), m.group(2).strip()
-            else:
-                when_part, msg_part = "in 30 minutes", body
+            msg_part, when_part = reminder_service.parse_reminder_clause(body)
         rem, ist_str = reminder_service.schedule_smart_reminder(
             message_or_title=msg_part,
             when_str=when_part,
@@ -243,6 +272,12 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             f"⏰ Got it! I'll ping you on *{ist_str}* about *{msg_part}*.\n"
             f"_(Ref: `{rem.id[:8]}`)_"
         )
+
+    # Smart Dual 'Reminder' & 'Remember' Keyword / Compound Task Parser
+    dual_res = learning_service.parse_dual_reminder_and_remember(clean_text, channel=platform.upper())
+    if dual_res:
+        add_conversation_turn(sender_id, clean_text, dual_res["reply"])
+        return dual_res["reply"]
 
     if cmd.startswith("/autofill ") or cmd.startswith("autofill "):
         target_url = clean_text.split(maxsplit=1)[1].strip()

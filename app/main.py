@@ -70,6 +70,16 @@ async def lifespan(app: FastAPI):
     logger.info("Starting keep-alive pinger (every 10 min) for 24/7 uptime...")
     scheduler.add_job(_keep_alive_ping, "interval", minutes=10, id="keep_alive", replace_existing=True)
 
+    # Periodic self-learning reflection cycle (deduplication, conflict resolution & memory consolidation)
+    from app.services import learning_service
+    scheduler.add_job(
+        learning_service.run_self_improvement_cycle,
+        "interval",
+        hours=6,
+        id="self_improvement_reflection",
+        replace_existing=True,
+    )
+
     # Supabase cloud persistence & auto-backup
     from app.services import supabase_service
     if supabase_service.is_configured():

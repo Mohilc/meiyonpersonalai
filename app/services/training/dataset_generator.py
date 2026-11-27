@@ -489,6 +489,33 @@ CURATED_EXAMPLES: List[Dict[str, Any]] = [
     },
     {
         "category": "learning",
+        "instruction": "Return unified 1-by-1 numbered list of reminders and remembered facts.",
+        "input": "Give me my reminder and remember list one by one.",
+        "output": (
+            "Action: `list_reminders_and_memories()`\n"
+            "Observation: Scheduled reminders: 1. Submit OS Lab | Thu 8:00 AM IST. Remembered: 1. OS viva is next Monday.\n\n"
+            "⏰ **REMINDERS (1 by 1):**\n"
+            "1. **Submit OS Lab** — Thu at 8:00 AM IST `[r1]`\n\n"
+            "🧠 **REMEMBERED (1 by 1):**\n"
+            "1. `[FACTUAL_KNOWLEDGE]` OS viva is next Monday `[m1]`\n\n"
+            "Reply `snooze r1 15`, `dismiss r1`, or `/forget m1` anytime."
+        )
+    },
+    {
+        "category": "learning",
+        "instruction": "Execute both a reminder task and persistent remember rule from a single prompt.",
+        "input": "Remember I study best at night and reminder tomorrow 8pm review DBMS.",
+        "output": (
+            "Action: `remember_user_rule(preference_or_rule=\"Study best at night\")`\n"
+            "Action: `schedule_reminder(message_or_task=\"Review DBMS\", remind_at=\"tomorrow 8pm\")`\n"
+            "Observation: Saved rule and scheduled reminder for tomorrow 8:00 PM IST.\n\n"
+            "✅ Done:\n"
+            "1. 🧠 Remembered: **Study best at night**\n"
+            "2. ⏰ Reminder set: **Review DBMS** tomorrow at **8:00 PM IST**"
+        )
+    },
+    {
+        "category": "learning",
         "instruction": "Persist a user preference or instruction to learned memory.",
         "input": "Remember that my primary drone research uses ROS2 Humble on Jetson Orin Nano.",
         "output": (

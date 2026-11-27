@@ -598,7 +598,7 @@ agenticai/
 │   │   └── task.py                   # Task & reminder models
 │   ├── services/                     # Business Logic & Integrations
 │   │   ├── academic_service.py       # Attendance tracking, absences & ReportLab PDF
-│   │   ├── agent_service.py          # LangChain autonomous agent & 23-tool suite (company verify, Gmail SMTP, LinkedIn, reminders & memory)
+│   │   ├── agent_service.py          # LangChain autonomous agent & 25-tool suite (company verify, Gmail SMTP, LinkedIn, 1-by-1 reminder/memory & self-reflection)
 │   │   ├── audit_service.py          # Security audit trail & gate evaluation
 │   │   ├── autofill/                 # Autonomous Form & Link Autofill Engine
 │   │   │   ├── __init__.py           # Package coordinator & exports
@@ -670,9 +670,9 @@ agenticai/
 │       └── train_unsloth.py          # Standalone Unsloth training script
 ├── sql/                              # Database Schemas & Migrations
 │   └── create_verification_vectors.sql # Standalone Supabase pgvector table DDL
-├── tests/                            # Automated Pytest Suite (116/116 Tests Passing)
+├── tests/                            # Automated Pytest Suite (119/119 Tests Passing)
 │   ├── test_academic.py              # Attendance, absence, assignment & PDF tests (5 tests)
-│   ├── test_agent.py                 # LangChain reasoning, company verify, mail, LinkedIn, reminders & memory tests (11 tests)
+│   ├── test_agent.py                 # LangChain reasoning, company verify, mail, LinkedIn, reminders & memory tests (12 tests)
 │   ├── test_api.py                   # REST endpoint, security & backdoor tests (6 tests)
 │   ├── test_approvals.py             # Security gate & audit tests (1 test)
 │   ├── test_autofill.py              # Autofill, SSRF, injection & history tests (15 tests)
@@ -680,7 +680,7 @@ agenticai/
 │   ├── test_career.py                # Job fraud detection & resume tailoring tests (3 tests)
 │   ├── test_communication.py         # Prompt injection & scam triage tests (5 tests)
 │   ├── test_database.py              # SQLite WAL mode & backup/restore tests (3 tests)
-│   ├── test_learning.py              # Self-learning engine, memory & persona tests (6 tests)
+│   ├── test_learning.py              # Self-learning engine, dual reminder/remember, reflection & persona tests (8 tests)
 │   ├── test_mcp.py                   # Gmail & LinkedIn MCP server & tool tests (7 tests)
 │   ├── test_messaging.py             # Telegram & WhatsApp webhook tests (9 tests)
 │   ├── test_model_training.py        # Unsloth dataset, quality & auth tests (11 tests)
@@ -703,7 +703,7 @@ agenticai/
 
 | Method | Endpoint | Description | Security Guardrail |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/communication/agent/chat` | Multi-step autonomous reasoning across 23 tools | Persistent Memory & Context |
+| `POST` | `/api/communication/agent/chat` | Multi-step autonomous reasoning across 25 tools | Persistent Memory & Context |
 | `POST` | `/api/communication/emails/send` | Direct Gmail SMTP outbound mail dispatch | CRLF & Injection Guard |
 | `POST` | `/api/communication/linkedin/publish` | Direct LinkedIn feed publishing (`li_at` Chrome/Zapier) | Session Auth Verified |
 | `POST` | `/api/autofill/fill` | End-to-end form autofill, answer synthesis & bookmarklet | Staged for Review |
@@ -725,6 +725,8 @@ agenticai/
 | `PATCH`| `/api/academic/assignments/{id}` | Updates assignment status and records marks | Ledger Write |
 | `GET` | `/api/academic/report/pdf` | Generates and streams official ReportLab PDF report | Dynamic Generator |
 | `GET` | `/api/learning/memories` | Lists active learned memories and tone preferences | Read-only |
+| `GET` | `/api/learning/combined-list` | Returns numbered 1-by-1 Reminders + Remembered items | Read-only |
+| `POST` | `/api/learning/reflect` | Triggers self-improvement reflection & conflict cleanup | Self-Adaptation |
 | `POST` | `/api/learning/memories` | Teaches AI a new preference, fact, or style rule | Memory Store |
 | `DELETE`| `/api/learning/memories/{id}`| Deactivates an outdated memory rule | Soft Delete |
 | `POST` | `/api/learning/feedback` | Submits conversational feedback for instant adaptation | Feedback Loop |
@@ -767,7 +769,7 @@ uv run python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - **Web Dashboard**: [http://localhost:8000](http://localhost:8000)
 - **Interactive Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-### C. Running the Complete Automated Test Suite (116/116 Tests Passing)
+### C. Running the Complete Automated Test Suite (119/119 Tests Passing)
 
 The test suite thoroughly validates academic tracking, self-learning adaptation, Supabase cloud persistence, prompt injection defense, SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
 
@@ -778,9 +780,9 @@ uv run pytest -v
 
 ```
 ============================= test session starts =============================
-collected 116 items
+collected 119 items
 tests/test_academic.py ... test_verification_rag.py  [100%]
-================================= 116 passed ==================================
+================================= 119 passed ==================================
 ```
 
 ---

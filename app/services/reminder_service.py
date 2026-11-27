@@ -308,6 +308,75 @@ def dismiss_reminder(remind_id: str) -> Optional[ReminderResponse]:
         conn.close()
 
 
+def parse_reminder_clause(text: str) -> Tuple[str, str]:
+    """
+    Extracts (task_message, when_str) from natural reminder phrases like:
+    'reminder in 30m check battery', 'remind me tomorrow 9am to revise OS',
+    'reminder: call HR | 5pm'.
+    """
+    raw = (text or "").strip()
+    raw = re.sub(
+        r"^(?:set\s+a?\s*|add\s+a?\s*)?(?:reminder|remind(?:\s+me)?)\s*(?:to|for|about|:|\-)?\s*",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    if "|" in raw:
+        p1, p2 = [p.strip() for p in raw.split("|", 1)]
+        # Determine which side holds the time expression
+        time_hint = re.compile(r"(?:\b(?:in\s+\d+|today|tomorrow|tmrw|\d{1,2}(?::\d{2})?\s*(?:am|pm))\b|\d+\s*(?:s|sec|m|min|h|hr|d|day))", re.IGNORECASE)
+        if time_hint.search(p1) and not time_hint.search(p2):
+            return p2 or "Scheduled Reminder", p1
+        return p1 or "Scheduled Reminder", p2 or "in 30 minutes"
+
+    lead_time = re.match(
+        r"^((?:in\s+)?\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)"
+        r"|(?:today|tomorrow|tmrw)(?:\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?"
+        r"|(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm))\s+(?:to\s+)?(.+)$",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if lead_time:
+        return lead_time.group(2).strip(" .,:;-") or "Scheduled Reminder", lead_time.group(1).strip()
+
+    trail_time = re.match(
+        r"^(.+?)\s+((?:in\s+)\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)"
+        r"|(?:tomorrow|tmrw|today)(?:\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?"
+        r"|(?:at\s+)\d{1,2}(?::\d{2})?\s*(?:am|pm))$",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if trail_time:
+        return trail_time.group(1).strip(" .,:;-") or "Scheduled Reminder", trail_time.group(2).strip()
+
+    return (raw or "Scheduled Reminder"), "in 30 minutes"
+
+
+def resolve_reminder_by_index_or_prefix(identifier: str, status: Optional[str] = "SCHEDULED") -> Optional[ReminderResponse]:
+    """Resolves a reminder from 'r1'/'1' (1-based index) or UUID/short prefix."""
+    clean = (identifier or "").strip().lower()
+    if not clean:
+        return None
+    idx_match = re.match(r"^r?(\d+)$", clean)
+    rems = list_reminders(status=status)
+    if idx_match:
+        idx = int(idx_match.group(1)) - 1
+        if 0 <= idx < len(rems):
+            return rems[idx]
+        # Fallback to all reminders if not found in filtered list
+        all_rems = list_reminders()
+        if 0 <= idx < len(all_rems):
+            return all_rems[idx]
+    for r in rems:
+        if r.id.lower().startswith(clean):
+            return r
+    for r in list_reminders():
+        if r.id.lower().startswith(clean):
+            return r
+    return None
+
+
 def list_reminders(status: Optional[str] = None) -> List[ReminderResponse]:
     """Lists reminders filtered by status."""
     conn = get_db_connection()

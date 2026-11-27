@@ -20,11 +20,11 @@ from app.models.learning import (
 
 logger = logging.getLogger(__name__)
 
-# Patterns for explicit learning triggers (flexible anchors)
+# Patterns for explicit learning triggers (stop cleanly before compound reminder clauses)
 EXPLICIT_REMEMBER_PATTERNS = [
-    r"(?:remember|note down|keep in mind|learn|don't forget|never forget)\s*(?:that|this)?[:\s]+(.+)",
-    r"from now on[,\s]+(?:always\s+)?(.+)",
-    r"please (?:remember|note down)[:\s]+(.+)"
+    r"(?:remember|note down|keep in mind|learn|don't forget|never forget)\s*(?:that|this)?[:\s]+(.+?)(?=\s*(?:;|\n|\band\s+(?:set\s+a?\s*)?remind(?:er)?\b|$))",
+    r"from now on[,\s]+(?:always\s+)?(.+?)(?=\s*(?:;|\n|$))",
+    r"please (?:remember|note down)[:\s]+(.+?)(?=\s*(?:;|\n|$))"
 ]
 
 def _notify_agent_memory_changed() -> None:
@@ -39,17 +39,79 @@ def _notify_agent_memory_changed() -> None:
 TONE_STYLE_PATTERNS = [
     (r"(?:be|talk|speak|sound)\s+(?:more\s+)?(?:friendly|casual|informal|warm|human|chill|approachable)", "warm_and_casual", "Speak warmly, casually, and conversationally like a close, trusted friend. Avoid robotic or stiff corporate phrasing."),
     (r"(?:be|talk|speak|sound)\s+(?:more\s+)?(?:professional|formal|executive|serious)", "professional_executive", "Maintain a polished, crisp, and high-level executive demeanor with structured strategic clarity."),
-    (r"(?:be|keep it|give)\s+(?:more\s+)?(?:concise|short|brief|crisp|direct)", "concise_direct", "Keep responses short, crisp, and directly to the point. Avoid fluff or preamble."),
+    (r"(?:(?:be|keep it|give|make)\s+(?:more\s+)?(?:concise|short|brief|crisp|direct|rush|fast)|don't write long|stop writing long)", "concise_direct", "Keep responses short, crisp, and directly to the point. Avoid fluff or preamble."),
     (r"(?:use|add)\s+(?:more\s+)?(?:emojis|visuals)", "use_emojis", "Use expressive, friendly emojis to make messages vibrant and engaging."),
     (r"(?:stop using|don't use|avoid|no)\s+(?:corporate|buzzwords|jargon|cliches)", "avoid_corporate_jargon", "Strictly avoid corporate buzzwords, generic HR templates, or cliché corporate boilerplate."),
     (r"(?:call me|my name is)\s+([a-zA-Z0-9_\-]+)", "preferred_name", "Address the user as {match}.")
 ]
+
+# Mutually exclusive keys so switching tones automatically retires contradictory rules
+MUTUALLY_EXCLUSIVE_KEYS = {
+    "warm_and_casual": {"professional_executive"},
+    "professional_executive": {"warm_and_casual"},
+}
+
+_TOPIC_STOPWORDS = {
+    "the", "is", "are", "was", "were", "a", "an", "on", "at", "in", "to", "for",
+    "of", "and", "or", "my", "our", "this", "that", "it", "be", "with", "important",
+    "schedule", "deadline", "working", "user", "preference", "career", "goal", "primary",
+    "next", "today", "tomorrow", "morning", "evening", "night", "will", "should"
+}
 
 # Patterns for corrections and dislikes
 CORRECTION_PATTERNS = [
     r"^(?:no|actually|that's wrong|incorrect)[,\s]+(.+)",
     r"^i (?:don't like|hate|dislike)\s+(?:when you|it when you)?\s*(.+)"
 ]
+
+
+def _tokenize_topic(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+", (text or "").lower())
+    return {w for w in words if len(w) >= 2 and w not in _TOPIC_STOPWORDS}
+
+
+def _supersede_conflicts_in_conn(conn, clean_key: str, clean_cat: str, clean_content: str, now_iso: str) -> int:
+    """Deactivates contradictory style keys or semantically superseded active memories."""
+    superseded = 0
+    # 1. Explicit mutually exclusive style pairs
+    for conflict_k in MUTUALLY_EXCLUSIVE_KEYS.get(clean_key, set()):
+        cur = conn.execute(
+            "UPDATE learned_memories SET is_active = 0, updated_at = ? WHERE key = ? AND is_active = 1;",
+            (now_iso, conflict_k),
+        )
+        superseded += cur.rowcount
+
+    # 2. Topic update superseding for schedules / corrections / user preferences
+    new_tokens = _tokenize_topic(clean_content)
+    if not new_tokens:
+        return superseded
+
+    # Extract anchor nouns for schedules (e.g. 'exam', 'viva', 'interview', 'project')
+    schedule_anchors = {"exam", "test", "quiz", "viva", "interview", "presentation", "lab", "deadline", "submission"}
+    new_sched_anchors = new_tokens.intersection(schedule_anchors)
+
+    if clean_cat in ("FACTUAL_KNOWLEDGE", "CORRECTION", "PREFERENCE"):
+        rows = conn.execute(
+            "SELECT id, key, category, content FROM learned_memories WHERE is_active = 1 AND key != ?;",
+            (clean_key,),
+        ).fetchall()
+        for r in rows:
+            old_tokens = _tokenize_topic(r["content"])
+            if not old_tokens:
+                continue
+            overlap = len(new_tokens & old_tokens) / max(1, min(len(new_tokens), len(old_tokens)))
+            same_schedule_subject = bool(
+                new_sched_anchors
+                and (old_tokens & new_sched_anchors)
+                and len((new_tokens & old_tokens) - schedule_anchors) >= 1
+            )
+            if (overlap >= 0.72 and len(new_tokens & old_tokens) >= 2) or same_schedule_subject:
+                conn.execute(
+                    "UPDATE learned_memories SET is_active = 0, updated_at = ? WHERE id = ?;",
+                    (now_iso, r["id"]),
+                )
+                superseded += 1
+    return superseded
 
 
 def add_or_update_memory(
@@ -59,7 +121,7 @@ def add_or_update_memory(
     source: str = "EXPLICIT_USER_COMMAND",
     confidence_score: float = 1.0
 ) -> LearnedMemory:
-    """Creates or updates a persistent learned memory in the database."""
+    """Creates, reinforces, or updates a persistent learned memory while resolving contradictions."""
     conn = get_db_connection()
     now_iso = datetime.now(timezone.utc).isoformat()
     clean_cat = category.upper().strip()
@@ -68,17 +130,20 @@ def add_or_update_memory(
 
     try:
         with conn:
-            # Check if key already exists
-            cur = conn.execute("SELECT id FROM learned_memories WHERE key = ?;", (clean_key,))
+            _supersede_conflicts_in_conn(conn, clean_key, clean_cat, clean_content, now_iso)
+
+            # Check if key already exists (or exact normalized content already active)
+            cur = conn.execute("SELECT id, confidence_score FROM learned_memories WHERE key = ?;", (clean_key,))
             existing = cur.fetchone()
 
             if existing:
                 real_id = existing["id"]
+                boosted_conf = min(1.0, max(confidence_score, float(existing["confidence_score"] or 0.8) + 0.05))
                 conn.execute("""
                 UPDATE learned_memories
                 SET content = ?, category = ?, source = ?, confidence_score = ?, is_active = 1, updated_at = ?
                 WHERE id = ?;
-                """, (clean_content, clean_cat, source, confidence_score, now_iso, real_id))
+                """, (clean_content, clean_cat, source, boosted_conf, now_iso, real_id))
             else:
                 real_id = str(uuid.uuid4())
                 conn.execute("""
@@ -146,11 +211,40 @@ def list_active_memories(category: Optional[str] = None) -> List[LearnedMemory]:
         conn.close()
 
 
+def resolve_memory_by_index_or_key(identifier: str) -> Optional[LearnedMemory]:
+    """Resolves an active learned memory from 'm1'/'1', ID prefix, key, or text match."""
+    target = (identifier or "").strip()
+    if not target:
+        return None
+    low = target.lower()
+    mems = get_clean_active_memories()
+    idx_match = re.match(r"^m?(\d+)$", low)
+    if idx_match:
+        idx = int(idx_match.group(1)) - 1
+        if 0 <= idx < len(mems):
+            return mems[idx]
+    for m in mems:
+        if m.id.lower() == low or m.key.lower() == low or m.id.lower().startswith(low):
+            return m
+    for m in mems:
+        if low in m.key.lower() or low in m.content.lower():
+            return m
+    return None
+
+
 def deactivate_memory(memory_id_or_key: str) -> bool:
-    """Soft-deletes/deactivates a memory by ID, short ID, key, or content match."""
-    conn = get_db_connection()
-    target = memory_id_or_key.strip()
+    """Soft-deletes/deactivates a memory by index ('m1'/'1'), ID, short ID, key, or content match."""
+    target = (memory_id_or_key or "").strip()
     target_lower = target.lower()
+
+    # Support 1-based list selection like '/forget m1' or '/forget 1'
+    if re.match(r"^m?\d+$", target_lower):
+        resolved = resolve_memory_by_index_or_key(target)
+        if resolved:
+            target = resolved.id
+            target_lower = resolved.id.lower()
+
+    conn = get_db_connection()
     now_iso = datetime.now(timezone.utc).isoformat()
     changed = False
     try:
@@ -303,36 +397,44 @@ _NOISY_PROMPT_SUBSTRINGS = (
 )
 
 
+def _is_noisy_memory(m: LearnedMemory) -> bool:
+    key_low = (m.key or "").lower().strip()
+    content_low = (m.content or "").lower().strip()
+    if any(key_low.startswith(pfx) for pfx in _NOISY_PROMPT_PREFIXES):
+        return True
+    if any(sub in content_low for sub in _NOISY_PROMPT_SUBSTRINGS):
+        return True
+    return not content_low
+
+
+def get_clean_active_memories(limit: Optional[int] = None) -> List[LearnedMemory]:
+    """Returns deduplicated, high-signal active memories in priority order."""
+    memories = list_active_memories()
+    cleaned: List[LearnedMemory] = []
+    seen = set()
+    for m in memories:
+        if _is_noisy_memory(m):
+            continue
+        norm = m.content.strip().lower()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(m)
+        if limit and len(cleaned) >= limit:
+            break
+    return cleaned
+
+
 def compile_learned_prompt_instructions(max_rules: int = 12) -> str:
     """
     Compiles deduplicated, high-signal learned memories and styles into a concise
     prompt block without injecting test noise or repetitive prompt bloat.
     """
-    memories = list_active_memories()
-    if not memories:
+    cleaned = get_clean_active_memories(limit=max_rules)
+    if not cleaned:
         return ""
 
-    filtered_lines: List[str] = []
-    seen_contents = set()
-    for m in memories:
-        key_low = (m.key or "").lower().strip()
-        content_clean = (m.content or "").strip()
-        content_low = content_clean.lower()
-        if any(key_low.startswith(pfx) for pfx in _NOISY_PROMPT_PREFIXES):
-            continue
-        if any(sub in content_low for sub in _NOISY_PROMPT_SUBSTRINGS):
-            continue
-        if content_low in seen_contents:
-            continue
-        seen_contents.add(content_low)
-        cat_badge = f"[{m.category.value}]"
-        filtered_lines.append(f"• {cat_badge} {content_clean}")
-        if len(filtered_lines) >= max_rules:
-            break
-
-    if not filtered_lines:
-        return ""
-
+    filtered_lines = [f"• [{m.category.value}] {m.content.strip()}" for m in cleaned]
     lines = [
         "=== SELF-LEARNED ADAPTIVE USER PREFERENCES & PERSONA ===",
         "Follow these active preferences cleanly and naturally:\n",
@@ -340,6 +442,275 @@ def compile_learned_prompt_instructions(max_rules: int = 12) -> str:
         "\nApply these preferences concisely without repeating them back verbatim unless asked."
     ]
     return "\n".join(lines)
+
+
+def build_one_by_one_reminder_and_memory_list(include_delivered: bool = True) -> str:
+    """
+    Builds a crisp, numbered 1-by-1 list separating time-bound Reminders (tasks)
+    from persistent Remembered Facts/Rules so Mohil can review or act one by one.
+    """
+    from app.services import reminder_service
+
+    sched_rems = reminder_service.list_reminders(status="SCHEDULED")
+    deliv_rems = reminder_service.list_reminders(status="DELIVERED") if include_delivered else []
+    reminders = sched_rems + deliv_rems[:3]
+    memories = get_clean_active_memories(limit=25)
+
+    lines: List[str] = ["📋 *REMINDERS & REMEMBERED ITEMS (1 by 1)*"]
+
+    lines.append(f"\n⏰ *REMINDERS ({len(reminders)}):* — Time-triggered alerts")
+    if not reminders:
+        lines.append("1. _None right now._ (Add one: `reminder in 30m Check battery`)")
+    else:
+        for idx, r in enumerate(reminders[:12], 1):
+            ist_str = reminder_service.format_ist_timestamp(r.remind_at)
+            st_tag = "DUE" if r.status.value == "DELIVERED" else "SCHEDULED"
+            lines.append(f"{idx}. *{r.delivery_message or 'Reminder'}* — `{ist_str}` `[{st_tag} | r{idx} / {r.id[:8]}]`")
+        lines.append("👉 Act 1-by-1: `snooze r1 15` or `dismiss r1` | Add: `reminder <when> <task>`")
+
+    lines.append(f"\n🧠 *REMEMBERED ({len(memories)}):* — Permanent facts & rules")
+    if not memories:
+        lines.append("1. _No custom rules saved yet._ (Add one: `remember Always keep answers short`)")
+    else:
+        for idx, m in enumerate(memories[:15], 1):
+            conf_pct = int(round(m.confidence_score * 100))
+            lines.append(f"{idx}. `[{m.category.value}]` {m.content.strip()} `[{conf_pct}% | m{idx} / {m.id[:8]}]`")
+        lines.append("👉 Act 1-by-1: `/forget m1` (or `/forget <id>`) | Add: `remember <fact/rule>`")
+
+    return "\n".join(lines)
+
+
+def parse_dual_reminder_and_remember(text: str, channel: str = "TELEGRAM") -> Optional[Dict[str, Any]]:
+    """
+    Handles bare or compound 'reminder' and 'remember' inputs:
+    - Bare list keywords ('reminder and remember', 'list reminder and remember', 'reminder', 'remember')
+    - Dual inputs containing BOTH reminder + remember clauses in one message
+    - Natural reminder phrases ('reminder in 30m check battery', 'remind me 9am submit assignment')
+    """
+    from app.services import reminder_service
+
+    clean = (text or "").strip()
+    low = clean.lower()
+    has_reminder_kw = bool(re.search(r"\b(?:reminders?|remind)\b", low))
+    has_remember_kw = bool(re.search(r"\b(?:remember|remembered)\b", low))
+
+    if not (has_reminder_kw or has_remember_kw):
+        return None
+
+    # 1. Pure list / inspection requests (including two-word 'reminder remember' / 'reminder and remember')
+    stripped_filler = re.sub(
+        r"\b(?:give|me|my|show|list|view|get|all|the|a|to|and|this|one|by|both|upcoming|active|saved|task|tisk|tasks|with|for)\b",
+        " ",
+        low,
+    )
+    stripped_filler = re.sub(r"[^a-z0-9]+", " ", stripped_filler).strip()
+    if stripped_filler in ("reminder remember", "remember reminder", "reminders remember", "remember reminders"):
+        return {"mode": "LIST_BOTH", "reply": build_one_by_one_reminder_and_memory_list()}
+
+    if stripped_filler in ("reminder", "reminders", "remind"):
+        rems = reminder_service.list_reminders(status="SCHEDULED")
+        lines = [f"⏰ *REMINDERS ({len(rems)}):*"]
+        if not rems:
+            lines.append("1. _Zero scheduled reminders._\nAdd anytime: `reminder in 30m check drone battery`")
+        else:
+            for idx, r in enumerate(rems[:12], 1):
+                lines.append(f"{idx}. *{r.delivery_message}* — `{reminder_service.format_ist_timestamp(r.remind_at)}` `[r{idx} / {r.id[:8]}]`")
+            lines.append("\n👉 Reply `snooze r1 15` or `dismiss r1`, or add `reminder tomorrow 9am <task>`.")
+        return {"mode": "LIST_REMINDERS", "reply": "\n".join(lines)}
+
+    if stripped_filler in ("remember", "remembered"):
+        mems = get_clean_active_memories(limit=15)
+        lines = [f"🧠 *REMEMBERED ({len(mems)}):*"]
+        if not mems:
+            lines.append("1. _Nothing custom saved yet._\nTeach me: `remember Keep replies brief`")
+        else:
+            for idx, m in enumerate(mems, 1):
+                conf_pct = int(round(m.confidence_score * 100))
+                lines.append(f"{idx}. `[{m.category.value}]` {m.content.strip()} `[{conf_pct}% | m{idx} / {m.id[:8]}]`")
+            lines.append("\n👉 Reply `/forget m1` to remove one, or `remember <fact>` to teach a new one.")
+        return {"mode": "LIST_MEMORIES", "reply": "\n".join(lines)}
+
+    # 2. If user is asking a lookup question about remembered items / reminders, don't overwrite DB
+    if low.endswith("?") and any(k in low for k in ("what ", "list ", "show ", "do i have", "did you")):
+        if has_reminder_kw and has_remember_kw:
+            return {"mode": "LIST_BOTH", "reply": build_one_by_one_reminder_and_memory_list()}
+        return None
+
+    # 3. Compound OR single actionable 'reminder' / 'remember' execution
+    # Split cleanly if both appear in one prompt
+    if has_reminder_kw and has_remember_kw:
+        clauses = re.split(r"\s*(?:;|\n|\band\s+(?:also\s+|please\s+)?(?=(?:set\s+a?\s*)?(?:remind(?:er)?|remember)\b))\s*", clean, flags=re.IGNORECASE)
+        created_rems = []
+        created_mems = []
+        for cl in clauses:
+            cl_s = cl.strip()
+            if not cl_s:
+                continue
+            cl_low = cl_s.lower()
+            if re.search(r"\b(?:remember|note down|keep in mind)\b", cl_low) and not re.match(r"^(?:set\s+)?remind(?:er)?\b", cl_low):
+                res_mem = extract_learnings_from_user_text(cl_s)
+                if res_mem:
+                    created_mems.append(res_mem["content"])
+                else:
+                    body = re.sub(r"^.*?\bremember\b(?:\s+that|\s+this)?[:\s]*", "", cl_s, flags=re.IGNORECASE).strip()
+                    if len(body) > 2:
+                        slug = re.sub(r"[^a-z0-9_]+", "_", body[:28].lower()).strip("_")
+                        saved = add_or_update_memory("PREFERENCE", f"user_{slug}", body, "EXPLICIT_USER_COMMAND")
+                        created_mems.append(saved.content)
+            elif re.search(r"\b(?:remind(?:er)?)\b", cl_low):
+                msg_part, when_part = reminder_service.parse_reminder_clause(cl_s)
+                rem, ist_str = reminder_service.schedule_smart_reminder(msg_part, when_str=when_part, channel=channel)
+                created_rems.append(f"{msg_part} — `{ist_str}` (`{rem.id[:8]}`)")
+
+        if created_rems or created_mems:
+            out_lines = ["✅ *Processed Both Reminder & Remembered Rules:*"]
+            for i, item in enumerate(created_rems, 1):
+                out_lines.append(f"⏰ Reminder {i}: {item}")
+            for i, item in enumerate(created_mems, 1):
+                out_lines.append(f"🧠 Remembered {i}: _{item}_")
+            out_lines.append("\nType `reminder and remember` anytime for your full 1-by-1 list.")
+            return {
+                "mode": "DUAL_SAVED",
+                "reminders_count": len(created_rems),
+                "memories_count": len(created_mems),
+                "reply": "\n".join(out_lines),
+            }
+
+    # 4. Single natural reminder phrasing (e.g. "reminder in 20m check email", "remind me 9am submit assignment")
+    if has_reminder_kw and not has_remember_kw:
+        if re.match(r"^(?:set\s+a?\s*|add\s+a?\s*)?(?:reminder|remind\s+me)\b", low) and len(clean.split()) >= 3:
+            msg_part, when_part = reminder_service.parse_reminder_clause(clean)
+            rem, ist_str = reminder_service.schedule_smart_reminder(msg_part, when_str=when_part, channel=channel)
+            return {
+                "mode": "REMINDER_SAVED",
+                "reply": f"⏰ Reminder set: *{msg_part}* at `{ist_str}` _(Ref: `{rem.id[:8]}`)_.",
+            }
+
+    return None
+
+
+def run_self_improvement_cycle() -> Dict[str, Any]:
+    """
+    Upgrades Meiyon's self-learning intelligence:
+    1. Audits and deactivates duplicate, noisy, or conflicting rules.
+    2. Reinforces explicit rules and decays contradictory low-confidence auto-facts.
+    3. Reflects on recent user turns in agent_conversations to capture missed facts/preferences.
+    4. Invalidates stale agent prompt cache and logs an audit entry.
+    """
+    conn = get_db_connection()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    reviewed = 0
+    noise_pruned = 0
+    duplicates_merged = 0
+    conflicts_resolved = 0
+    new_insights = 0
+
+    try:
+        with conn:
+            rows = conn.execute(
+                "SELECT * FROM learned_memories WHERE is_active = 1 ORDER BY updated_at DESC;"
+            ).fetchall()
+            reviewed = len(rows)
+
+            seen_norm: Dict[str, str] = {}
+            seen_keys = set()
+
+            for r in rows:
+                mem = _row_to_memory(r)
+                if _is_noisy_memory(mem):
+                    conn.execute(
+                        "UPDATE learned_memories SET is_active = 0, updated_at = ? WHERE id = ?;",
+                        (now_iso, mem.id),
+                    )
+                    noise_pruned += 1
+                    continue
+
+                # Resolve mutual style conflicts (keep newest updated row, retire older conflicting one)
+                if mem.key in seen_keys:
+                    continue
+                seen_keys.add(mem.key)
+                for conflict_k in MUTUALLY_EXCLUSIVE_KEYS.get(mem.key, set()):
+                    if conflict_k not in seen_keys:
+                        cur_conf = conn.execute(
+                            "UPDATE learned_memories SET is_active = 0, updated_at = ? WHERE key = ? AND is_active = 1;",
+                            (now_iso, conflict_k),
+                        )
+                        conflicts_resolved += cur_conf.rowcount
+                        seen_keys.add(conflict_k)
+
+                norm_c = mem.content.strip().lower()
+                if norm_c in seen_norm:
+                    conn.execute(
+                        "UPDATE learned_memories SET is_active = 0, updated_at = ? WHERE id = ?;",
+                        (now_iso, mem.id),
+                    )
+                    duplicates_merged += 1
+                    continue
+                seen_norm[norm_c] = mem.id
+
+                # Reinforce high-signal explicit rules gently; decay stale low-confidence entries
+                if mem.source == MemorySourceEnum.EXPLICIT_USER_COMMAND and mem.confidence_score < 1.0:
+                    conn.execute(
+                        "UPDATE learned_memories SET confidence_score = ?, updated_at = ? WHERE id = ?;",
+                        (min(1.0, round(mem.confidence_score + 0.05, 2)), now_iso, mem.id),
+                    )
+                elif mem.confidence_score < 0.35:
+                    conn.execute(
+                        "UPDATE learned_memories SET is_active = 0, updated_at = ? WHERE id = ?;",
+                        (now_iso, mem.id),
+                    )
+                    noise_pruned += 1
+
+            # Reflect on recent user turns for missed explicit facts/preferences
+            try:
+                user_rows = conn.execute(
+                    "SELECT content FROM agent_conversations WHERE role = 'user' ORDER BY created_at DESC LIMIT 25;"
+                ).fetchall()
+                recent_user_texts = [(ur["content"] or "").strip() for ur in user_rows if (ur["content"] or "").strip()]
+            except Exception:
+                recent_user_texts = []
+    finally:
+        conn.close()
+
+    # Run reflection extraction after closing primary connection
+    for txt in recent_user_texts:
+        existing_low = [m.content.lower() for m in get_clean_active_memories(limit=30)]
+        if any(txt.lower() in ex for ex in existing_low):
+            continue
+        extracted = extract_learnings_from_user_text(txt)
+        if extracted and extracted.get("content", "").lower() not in existing_low:
+            new_insights += 1
+
+    _notify_agent_memory_changed()
+    active_after = len(get_clean_active_memories())
+
+    try:
+        from app.services import audit_service
+        audit_service.log_audit(
+            action_type="SELF_IMPROVEMENT_CYCLE",
+            target_entity="learned_memories",
+            details={
+                "reviewed": reviewed,
+                "noise_pruned": noise_pruned,
+                "duplicates_merged": duplicates_merged,
+                "conflicts_resolved": conflicts_resolved,
+                "new_insights": new_insights,
+                "active_rules_count": active_after,
+            },
+            status="SUCCESS",
+        )
+    except Exception:
+        pass
+
+    return {
+        "status": "SUCCESS",
+        "memories_reviewed": reviewed,
+        "noise_pruned": noise_pruned,
+        "duplicates_merged": duplicates_merged,
+        "conflicts_resolved": conflicts_resolved,
+        "new_insights_learned": new_insights,
+        "active_rules_count": active_after,
+    }
 
 
 def _row_to_memory(row: Any) -> LearnedMemory:

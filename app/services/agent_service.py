@@ -280,17 +280,39 @@ if LANGCHAIN_AVAILABLE:
 
     @tool
     def get_learned_memories() -> str:
-        """Retrieves all active memories and preferences that Meiyon has learned about Mohil."""
+        """Retrieves all clean active memories and preferences Mohil taught Meiyon, listed 1-by-1."""
         try:
-            mems = learning_service.list_active_memories()
+            mems = learning_service.get_clean_active_memories(limit=20)
             if not mems:
                 return "No custom learned memories recorded yet."
-            lines = [f"Found {len(mems)} active learned memory rule(s):"]
-            for m in mems:
-                lines.append(f"• [{m.category.value}] {m.key}: {m.content}")
+            lines = [f"Found {len(mems)} active learned memory rule(s) (1-by-1):"]
+            for idx, m in enumerate(mems, 1):
+                lines.append(f"{idx}. [{m.category.value}] {m.content} (key: {m.key}, ref: m{idx} / {m.id[:8]})")
             return "\n".join(lines)
         except Exception as e:
             return f"Error reading memories: {str(e)}"
+
+    @tool
+    def list_reminders_and_memories() -> str:
+        """Returns a unified 1-by-1 numbered list of BOTH upcoming time-based Reminders AND persistent Remembered facts/rules."""
+        try:
+            return learning_service.build_one_by_one_reminder_and_memory_list()
+        except Exception as e:
+            return f"Error listing reminders and memories: {str(e)}"
+
+    @tool
+    def reflect_and_improve_self() -> str:
+        """Runs Meiyon's self-improvement cycle: prunes noise, resolves contradictory rules, reinforces active preferences, and learns missed insights from recent chats."""
+        try:
+            stats = learning_service.run_self_improvement_cycle()
+            return (
+                f"Self-improvement complete: reviewed {stats['memories_reviewed']} rules | "
+                f"pruned noise: {stats['noise_pruned']} | merged dups: {stats['duplicates_merged']} | "
+                f"conflicts resolved: {stats['conflicts_resolved']} | new insights: {stats['new_insights_learned']} | "
+                f"clean active rules: {stats['active_rules_count']}."
+            )
+        except Exception as e:
+            return f"Self-improvement cycle error: {str(e)}"
 
     ALL_AGENT_TOOLS = [
         get_college_attendance,
@@ -505,16 +527,15 @@ if LANGCHAIN_AVAILABLE:
 
     @tool
     def snooze_active_reminder(reminder_id_prefix: str, minutes: int = 15) -> str:
-        """Snoozes an active reminder by pushing its alert forward by N minutes.
+        """Snoozes an active reminder by index ('r1'/'1') or ID prefix, pushing its alert forward by N minutes.
         Args:
-            reminder_id_prefix: The reminder ID or 8-character prefix
+            reminder_id_prefix: Reminder number ('r1', '1') or 8-character ID prefix
             minutes: Minutes to snooze forward (default 15)
         """
         try:
-            all_rems = reminder_service.list_reminders()
-            match = next((r for r in all_rems if r.id.startswith(reminder_id_prefix.strip())), None)
+            match = reminder_service.resolve_reminder_by_index_or_prefix(reminder_id_prefix)
             if not match:
-                return f"No reminder found matching ID prefix '{reminder_id_prefix}'."
+                return f"No reminder found matching '{reminder_id_prefix}'."
             snoozed = reminder_service.snooze_reminder(match.id, minutes=max(1, min(minutes, 1440)))
             ist_str = reminder_service.format_ist_timestamp(snoozed.remind_at)
             return f"Snoozed reminder '{snoozed.delivery_message}' for {minutes} mins -> next alert {ist_str}."
@@ -523,15 +544,14 @@ if LANGCHAIN_AVAILABLE:
 
     @tool
     def dismiss_active_reminder(reminder_id_prefix: str) -> str:
-        """Dismisses an active or delivered reminder once handled.
+        """Dismisses an active or delivered reminder once handled using index ('r1'/'1') or ID prefix.
         Args:
-            reminder_id_prefix: The reminder ID or 8-character prefix
+            reminder_id_prefix: Reminder number ('r1', '1') or 8-character ID prefix
         """
         try:
-            all_rems = reminder_service.list_reminders()
-            match = next((r for r in all_rems if r.id.startswith(reminder_id_prefix.strip())), None)
+            match = reminder_service.resolve_reminder_by_index_or_prefix(reminder_id_prefix)
             if not match:
-                return f"No reminder found matching ID prefix '{reminder_id_prefix}'."
+                return f"No reminder found matching '{reminder_id_prefix}'."
             dismissed = reminder_service.dismiss_reminder(match.id)
             return f"Dismissed reminder '{dismissed.delivery_message}' (ID: {dismissed.id[:8]})."
         except Exception as e:
@@ -541,7 +561,9 @@ if LANGCHAIN_AVAILABLE:
         schedule_reminder,
         list_upcoming_reminders,
         snooze_active_reminder,
-        dismiss_active_reminder
+        dismiss_active_reminder,
+        list_reminders_and_memories,
+        reflect_and_improve_self
     ])
 else:
     ALL_AGENT_TOOLS = []
@@ -680,7 +702,11 @@ def get_agent_instance(use_reasoning_model: bool = False):
             f"2. LIVE WEB LOOKUPS: Call `search_google_web` for current facts, news, or unknown info.\n"
             f"3. EMAIL DISPATCH: When Mohil explicitly tells you to send a mail with a recipient and message, call `send_email_message` directly. When replying to an existing incoming inbox email, call `stage_incoming_email_reply` (keeps HITL `/approve`).\n"
             f"4. LINKEDIN: When Mohil tells you to post/publish on LinkedIn, craft concise post copy and call `publish_linkedin_post`. Report exact live status (`POSTED` or `AUTH_REQUIRED`); never claim success if a tool returns error/auth failure.\n"
-            f"5. MEMORY & REMINDERS: Call `schedule_reminder` on reminder requests and `remember_user_rule` when Mohil explicitly teaches a rule.\n\n"
+            f"5. REMINDER vs REMEMBER TASK RULES:\n"
+            f"   - 'reminder' / 'remind' = time-based alert task -> use `schedule_reminder`, `list_upcoming_reminders`, `snooze_active_reminder`, `dismiss_active_reminder`.\n"
+            f"   - 'remember' = long-term self-learning memory/rule/fact -> use `remember_user_rule` or `get_learned_memories`.\n"
+            f"   - When Mohil gives BOTH 'reminder' and 'remember' (or asks for lists one-by-one), execute BOTH or call `list_reminders_and_memories` and format items cleanly 1-by-1.\n"
+            f"   - When asked to optimize/clean/improve memory, call `reflect_and_improve_self`.\n\n"
             f"{TWO_WAY_CONVERSATION_INSTRUCTIONS}\n\n"
             f"{RESPONSE_INSTRUCTIONS}"
         )
@@ -728,7 +754,8 @@ def _needs_mandatory_tool_call(prompt: str) -> bool:
     return any(k in low for k in (
         "search", "google", "company", "valid", "legit", "scam", "verify",
         "email", "mail", "gmail", "linkedin", "post", "publish",
-        "remind", "attendance", "assignment", "task", "autofill", "briefing"
+        "remind", "reminder", "remember", "memory", "reflect", "improve",
+        "attendance", "assignment", "task", "autofill", "briefing"
     ))
 
 

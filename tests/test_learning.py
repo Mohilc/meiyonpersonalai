@@ -134,3 +134,93 @@ def test_bot_messaging_learning_commands():
         text="/forget PX4 autopilot firmware"
     )
     assert "Memory Removed" in msg3 or "forgotten" in msg3
+
+
+def test_dual_reminder_and_remember_list_and_actions():
+    """Verifies bare keywords, dual reminder+remember parsing, 1-by-1 listing & indexed actions."""
+    from app.services import reminder_service, task_service
+
+    # 1. Dual prompt sets BOTH reminder and persistent memory
+    dual_res = messaging_bot_service.handle_incoming_text(
+        sender_id="test_dual_user",
+        platform="telegram",
+        text="Remember I study best late at night and reminder tomorrow 9am submit OS lab"
+    )
+    assert "Reminder" in dual_res
+    assert "Remembered" in dual_res
+    assert "study best late at night" in dual_res
+    assert "submit OS lab" in dual_res
+
+    # 2. Bare 'reminder and remember' gives structured 1-by-1 list
+    list_res = messaging_bot_service.handle_incoming_text(
+        sender_id="test_dual_user",
+        platform="telegram",
+        text="give me list to reminder and remember this one by one"
+    )
+    assert "REMINDERS" in list_res
+    assert "REMEMBERED" in list_res
+    assert "1." in list_res
+    assert "submit OS lab" in list_res
+
+    # 3. Single keyword 'reminder' and 'remember' understood cleanly
+    rem_only = messaging_bot_service.handle_incoming_text("test_dual_user", "telegram", "reminder")
+    assert "REMINDERS" in rem_only
+    mem_only = messaging_bot_service.handle_incoming_text("test_dual_user", "telegram", "remember")
+    assert "REMEMBERED" in mem_only
+
+    # 4. 1-by-1 indexed actions (snooze r1, dismiss r1) + combined API route
+    resp_comb = client.get("/api/learning/combined-list")
+    assert resp_comb.status_code == 200
+    assert "formatted_one_by_one" in resp_comb.json()
+
+    snooze_res = messaging_bot_service.handle_incoming_text("test_dual_user", "telegram", "snooze r1 20")
+    assert "Snoozed" in snooze_res
+    dismiss_res = messaging_bot_service.handle_incoming_text("test_dual_user", "telegram", "dismiss r1")
+    assert "Dismissed" in dismiss_res
+
+    # Cleanup auto-created tasks & memory
+    for r in reminder_service.list_reminders():
+        if "submit OS lab" in (r.delivery_message or ""):
+            task_service.delete_task(r.task_id)
+    learning_service.deactivate_memory("study best late at night")
+
+
+def test_self_improvement_conflict_resolution_and_reflection():
+    """Verifies style/schedule conflict superseding, duplicate pruning & /api/learning/reflect."""
+    from app.services import agent_service
+
+    # 1. Mutual style conflict: switching to professional supersedes warm_and_casual
+    learning_service.add_or_update_memory("COMMUNICATION_STYLE", "warm_and_casual", "Be warm and casual")
+    assert learning_service.get_memory_by_key("warm_and_casual") is not None
+
+    learning_service.add_or_update_memory("COMMUNICATION_STYLE", "professional_executive", "Be formal and executive")
+    assert learning_service.get_memory_by_key("professional_executive") is not None
+    assert learning_service.get_memory_by_key("warm_and_casual") is None
+
+    # 2. Schedule update superseding (Monday exam replaces Friday exam)
+    m_old = learning_service.extract_learnings_from_user_text("My AI exam is on Friday morning")
+    m_new = learning_service.extract_learnings_from_user_text("My AI exam is on Monday morning")
+    assert m_old is not None and m_new is not None
+    active_contents = [m.content.lower() for m in learning_service.get_clean_active_memories()]
+    assert any("monday morning" in c for c in active_contents)
+    assert not any("friday morning" in c for c in active_contents)
+
+    # 3. Reflection engine via API & Telegram /improve
+    agent_service.save_agent_conversation_turn(
+        "pytest_reflect_session",
+        "Remember that I deploy bots on Hugging Face Spaces",
+        "Saved!"
+    )
+    resp_ref = client.post("/api/learning/reflect")
+    assert resp_ref.status_code == 200
+    stats = resp_ref.json()
+    assert stats["status"] == "SUCCESS"
+    assert stats["memories_reviewed"] >= 1
+
+    bot_imp = messaging_bot_service.handle_incoming_text("test_dual_user", "telegram", "/improve")
+    assert "Self-Improvement Cycle Complete" in bot_imp
+
+    # Cleanup
+    learning_service.deactivate_memory("professional_executive")
+    learning_service.deactivate_memory("monday morning")
+    learning_service.deactivate_memory("Hugging Face Spaces")

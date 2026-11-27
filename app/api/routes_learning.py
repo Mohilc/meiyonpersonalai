@@ -64,3 +64,22 @@ def view_compiled_prompt_context():
     """Returns the compiled self-learning instructions injected into AI prompts."""
     return {"prompt_instructions": learning_service.compile_learned_prompt_instructions()}
 
+
+@router.get("/combined-list")
+def get_combined_reminder_and_memory_list():
+    """Returns active Reminders and Remembered items cleanly formatted 1-by-1."""
+    from app.services import reminder_service
+    reminders = reminder_service.list_reminders(status="SCHEDULED") + reminder_service.list_reminders(status="DELIVERED")[:5]
+    memories = learning_service.get_clean_active_memories(limit=25)
+    return {
+        "reminders": [r.model_dump() for r in reminders],
+        "memories": [m.model_dump() for m in memories],
+        "formatted_one_by_one": learning_service.build_one_by_one_reminder_and_memory_list(),
+    }
+
+
+@router.post("/reflect")
+def trigger_self_improvement():
+    """Runs Meiyon's self-improvement cycle: deduplication, conflict resolution & memory reflection."""
+    return learning_service.run_self_improvement_cycle()
+
