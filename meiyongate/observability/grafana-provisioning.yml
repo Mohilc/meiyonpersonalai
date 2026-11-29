@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: "MeiyonGate"
+    orgId: 1
+    folder: "Meiyon AI"
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

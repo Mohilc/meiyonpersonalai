@@ -47,6 +47,11 @@ class Settings(BaseSettings):
     FINE_TUNED_MODEL_NAME: str = "meiyon:latest"
     FINE_TUNED_API_KEY: str = "ollama"
 
+    # MeiyonGate Rust LLM Gateway (Unified Router, Caching, Circuit Breaker, Security & Prometheus)
+    MEIYONGATE_ENABLED: bool = True
+    MEIYONGATE_URL: str = "http://127.0.0.1:8080/v1"
+    MEIYONGATE_API_KEY: str = "meiyon-local-key"
+
     # AI Provider Defaults (pluggable)
     AI_PROVIDER: str = "nvidia_nim"  # nvidia_nim, gemini, ollama, local_heuristic
     AI_API_KEY: str = ""

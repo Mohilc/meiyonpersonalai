@@ -1,0 +1,69 @@
+# MeiyonGate Rust LLM Gateway Configuration
+
+[server]
+host = "0.0.0.0"
+port = 8080
+max_concurrent_requests = 4096
+
+[security]
+# mode = "block" rejects with HTTP 400; mode = "sanitize" scrubs matched injections to [BLOCKED_INJECTION_ATTEMPT]
+injection_mode = "block"
+enabled = true
+
+[cache]
+exact_enabled = true
+exact_max_entries = 4096
+semantic_enabled = true
+semantic_max_entries = 1024
+semantic_similarity_threshold = 0.84
+ttl_seconds = 300
+
+[circuit_breaker]
+failure_threshold = 3
+cooldown_seconds = 30
+
+[providers.nvidia_nim]
+base_url = "https://integrate.api.nvidia.com/v1"
+timeout_ms = 12000
+api_keys = []
+
+[providers.ollama_local]
+base_url = "http://localhost:11434/v1"
+timeout_ms = 8000
+api_keys = ["ollama"]
+
+[providers.gemini]
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+timeout_ms = 12000
+api_keys = []
+
+# Ordered routing chains with automatic timeout/5xx/429 failover
+[routes]
+"meiyon-auto" = [
+  { provider = "nvidia_nim", model = "nvidia/nemotron-3.5-bolt-e4b", input_cost_per_1m = 0.10, output_cost_per_1m = 0.20 },
+  { provider = "nvidia_nim", model = "mistralai/mistral-large-4-1t-a52b", input_cost_per_1m = 0.80, output_cost_per_1m = 2.40 },
+  { provider = "nvidia_nim", model = "meta/muse-glimmer-30b", input_cost_per_1m = 0.30, output_cost_per_1m = 0.60 },
+  { provider = "ollama_local", model = "meiyon:latest", input_cost_per_1m = 0.0, output_cost_per_1m = 0.0 },
+]
+
+"meiyon-fast" = [
+  { provider = "nvidia_nim", model = "nvidia/nemotron-3.5-bolt-e4b", input_cost_per_1m = 0.10, output_cost_per_1m = 0.20 },
+  { provider = "nvidia_nim", model = "nvidia/nemotron-3.5-lightning-30b-a3b", input_cost_per_1m = 0.15, output_cost_per_1m = 0.30 },
+  { provider = "ollama_local", model = "meiyon:latest", input_cost_per_1m = 0.0, output_cost_per_1m = 0.0 },
+]
+
+"meiyon-reasoning" = [
+  { provider = "nvidia_nim", model = "mistralai/mistral-large-4-1t-a52b", input_cost_per_1m = 0.80, output_cost_per_1m = 2.40 },
+  { provider = "nvidia_nim", model = "meta/muse-glimmer-30b", input_cost_per_1m = 0.30, output_cost_per_1m = 0.60 },
+  { provider = "nvidia_nim", model = "nvidia/nemotron-3.5-bolt-e4b", input_cost_per_1m = 0.10, output_cost_per_1m = 0.20 },
+]
+
+"meiyon-local" = [
+  { provider = "ollama_local", model = "meiyon:latest", input_cost_per_1m = 0.0, output_cost_per_1m = 0.0 },
+  { provider = "nvidia_nim", model = "nvidia/nemotron-3.5-bolt-e4b", input_cost_per_1m = 0.10, output_cost_per_1m = 0.20 },
+]
+
+[budgets.default]
+requests_per_min = 600
+tokens_per_min = 500000
+max_usd_budget = 50.0

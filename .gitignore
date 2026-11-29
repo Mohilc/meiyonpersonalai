@@ -17,3 +17,8 @@ data/reports/
 outputs/
 *.gguf
 *.bin
+
+# Rust build artifacts
+meiyongate/target/
+target/
+benchmarks/*.json

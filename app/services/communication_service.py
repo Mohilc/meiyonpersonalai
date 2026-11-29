@@ -39,7 +39,24 @@ PHISHING_SCAM_PATTERNS = [
 ]
 
 def sanitize_untrusted_content(text: str) -> Tuple[str, List[str]]:
-    """Defends against prompt injection in untrusted emails and external documents."""
+    """Defends against prompt injection using MeiyonGate Rust scanner (when active) or Python regex fallback."""
+    if text:
+        try:
+            from app.services import llm_service
+            if llm_service.is_meiyongate_available():
+                import httpx
+                base = settings.MEIYONGATE_URL.rstrip("/")
+                scan_url = f"{base}/security/scan" if base.endswith("/v1") else f"{base}/v1/security/scan"
+                with httpx.Client(timeout=0.25) as client:
+                    resp = client.post(scan_url, json={"text": text})
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        rules = data.get("matched_rules", [])
+                        flags = [f"Prompt injection pattern detected (Rust Gateway): '{r}'" for r in rules]
+                        return data.get("sanitized_text", text), flags
+        except Exception:
+            pass
+
     flags = []
     sanitized = text
     for pattern in PROMPT_INJECTION_PATTERNS:

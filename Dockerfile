@@ -1,41 +1,43 @@
-# Use official lightweight Python 3.11 image
-FROM python:3.11-slim
+# Stage 1: Compile MeiyonGate Rust LLM Gateway (--release with rustls, zero OpenSSL C dependency)
+FROM rust:1-slim-bookworm AS rust-builder
 
-# Prevent Python from writing .pyc and buffer stdout/stderr
+WORKDIR /build/meiyongate
+COPY meiyongate/Cargo.toml meiyongate/Cargo.lock* ./
+COPY meiyongate/src ./src
+RUN cargo build --release && strip /build/meiyongate/target/release/meiyongate
+
+# Stage 2: Combined Python FastAPI + Rust MeiyonGate runtime for Hugging Face Spaces & Render
+FROM python:3.11-slim-bookworm
+
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ENV PORT=7860
+ENV MEIYONGATE_PORT=8080
+ENV MEIYONGATE_ENABLED=true
+ENV MEIYONGATE_URL=http://127.0.0.1:8080/v1
 
-# Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Hugging Face Spaces runs as user ID 1000 for container security
 RUN useradd -m -u 1000 appuser
-
 WORKDIR /app
 
-# Install Python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application source code
 COPY --chown=appuser:appuser . .
+COPY --from=rust-builder --chown=appuser:appuser /build/meiyongate/target/release/meiyongate /app/bin/meiyongate
+RUN sed -i 's/\r$//' /app/start.sh && chmod +x /app/bin/meiyongate /app/start.sh
 
-# Ensure data directories exist and are writable by appuser
 RUN mkdir -p /app/data/backups /app/data/reports && chown -R appuser:appuser /app
 
-# Switch to non-root user for Hugging Face security
 USER appuser
 
-# Expose default Hugging Face Spaces port
-EXPOSE 7860
+EXPOSE 7860 8080
 
-# Healthcheck
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD curl -f http://localhost:${PORT}/api/webhooks/status || exit 1
 
-# Start the application using dynamic $PORT (7860 on Hugging Face, or Render-assigned port)
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-7860}"]
+CMD ["/app/start.sh"]

@@ -1,4 +1,5 @@
-"""LLM Orchestration Service for NVIDIA NIM Multi-Model Pool and Local AI Fallback."""
+"""LLM Orchestration Service for MeiyonGate Rust Gateway, NVIDIA NIM Pool & Local Fallback."""
+import time
 import logging
 from typing import Optional, List, Dict, Any
 import httpx
@@ -6,6 +7,31 @@ import httpx
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+_GATEWAY_HEALTH_CACHE: Dict[str, Any] = {"ok": False, "checked_at": 0.0}
+
+
+def is_meiyongate_available(force: bool = False) -> bool:
+    """Checks whether MeiyonGate Rust LLM Gateway is reachable (15s cached sub-second probe)."""
+    if not getattr(settings, "MEIYONGATE_ENABLED", False):
+        return False
+    now = time.time()
+    if not force and (now - _GATEWAY_HEALTH_CACHE["checked_at"]) < 15.0:
+        return bool(_GATEWAY_HEALTH_CACHE["ok"])
+    base = (getattr(settings, "MEIYONGATE_URL", "") or "").rstrip("/")
+    if not base:
+        return False
+    health_url = base[:-3] + "/health" if base.endswith("/v1") else f"{base}/health"
+    ok = False
+    try:
+        with httpx.Client(timeout=0.35) as client:
+            resp = client.get(health_url)
+            ok = resp.status_code == 200
+    except Exception:
+        ok = False
+    _GATEWAY_HEALTH_CACHE["ok"] = ok
+    _GATEWAY_HEALTH_CACHE["checked_at"] = now
+    return ok
 
 def generate_contextual_fallback(prompt: str, candidate_name: str = "Mohil") -> str:
     """
@@ -137,6 +163,45 @@ def generate_completion(
     """
     if settings.AI_PROVIDER != "nvidia_nim":
         return generate_contextual_fallback(prompt)
+
+    # -1. MeiyonGate Rust LLM Gateway priority route (exact/semantic cache, circuit breaker, injection filter)
+    if is_meiyongate_available():
+        try:
+            gw_base = settings.MEIYONGATE_URL.rstrip("/")
+            gw_url = f"{gw_base}/chat/completions" if gw_base.endswith("/v1") else f"{gw_base}/v1/chat/completions"
+            gw_model = "meiyon-reasoning" if task_type in ("reasoning", "vision") else "meiyon-auto"
+            gw_messages: List[Dict[str, str]] = []
+            if system_prompt:
+                gw_messages.append({"role": "system", "content": system_prompt})
+            if conversation_history:
+                for turn in conversation_history[-6:]:
+                    gw_messages.append({"role": turn.get("role", "user"), "content": turn.get("content", "")})
+            gw_messages.append({"role": "user", "content": prompt})
+
+            with httpx.Client(timeout=12.0) as gw_client:
+                gw_resp = gw_client.post(
+                    gw_url,
+                    headers={
+                        "Authorization": f"Bearer {getattr(settings, 'MEIYONGATE_API_KEY', 'meiyon-local-key')}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": gw_model,
+                        "messages": gw_messages,
+                        "max_tokens": min(max_tokens, 1024),
+                        "temperature": temperature,
+                    },
+                )
+                if gw_resp.status_code == 200:
+                    gw_data = gw_resp.json()
+                    gw_choices = gw_data.get("choices", [])
+                    if gw_choices:
+                        gw_content = gw_choices[0].get("message", {}).get("content")
+                        if gw_content and gw_content.strip():
+                            return gw_content.strip()
+        except Exception as e:
+            _GATEWAY_HEALTH_CACHE["ok"] = False
+            logger.debug("MeiyonGate route error (%s); falling back directly to NVIDIA pool.", str(e))
 
     # 0. Fine-Tuned Model priority check (e.g., local Ollama / vLLM / Unsloth fine-tuned model)
     if getattr(settings, "FINE_TUNED_MODEL_ENABLED", False):

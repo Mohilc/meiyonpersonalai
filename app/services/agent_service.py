@@ -659,33 +659,42 @@ def _build_dynamic_runtime_context() -> str:
 
 
 def get_agent_instance(use_reasoning_model: bool = False):
-    """Initializes or returns cached LangChain agent with warm human persona & full tool binding."""
+    """Initializes or returns cached LangChain agent routed via MeiyonGate (when live) or direct NVIDIA NIM."""
     if not LANGCHAIN_AVAILABLE:
         return None
 
-    cache_key = "reasoning_agent" if use_reasoning_model else "agent"
+    from app.services import llm_service
+    use_gateway = llm_service.is_meiyongate_available()
+
+    cache_key = f"{'gw' if use_gateway else 'direct'}_{'reasoning' if use_reasoning_model else 'general'}"
     if cache_key in _AGENT_CACHE:
         return _AGENT_CACHE[cache_key]
 
-    api_key = (
-        (settings.NVIDIA_REASONING_KEY if use_reasoning_model else settings.NVIDIA_GENERAL_KEY)
-        or settings.NVIDIA_GENERAL_KEY
-        or settings.NVIDIA_REASONING_KEY
-        or settings.AI_API_KEY
-    )
-    if not api_key:
-        logger.warning("No NVIDIA API key configured for LangChain agent.")
-        return None
+    if use_gateway:
+        base_url = settings.MEIYONGATE_URL
+        api_key = settings.MEIYONGATE_API_KEY
+        model_name = "meiyon-reasoning" if use_reasoning_model else "meiyon-auto"
+    else:
+        base_url = settings.NVIDIA_BASE_URL
+        api_key = (
+            (settings.NVIDIA_REASONING_KEY if use_reasoning_model else settings.NVIDIA_GENERAL_KEY)
+            or settings.NVIDIA_GENERAL_KEY
+            or settings.NVIDIA_REASONING_KEY
+            or settings.AI_API_KEY
+        )
+        if not api_key:
+            logger.warning("No NVIDIA API key configured for LangChain agent.")
+            return None
 
-    model_name = (
-        (settings.NVIDIA_REASONING_MODEL or "mistralai/mistral-large-4-1t-a52b")
-        if use_reasoning_model
-        else (settings.NVIDIA_GENERAL_MODEL or "nvidia/nemotron-3.5-bolt-e4b")
-    )
+        model_name = (
+            (settings.NVIDIA_REASONING_MODEL or "mistralai/mistral-large-4-1t-a52b")
+            if use_reasoning_model
+            else (settings.NVIDIA_GENERAL_MODEL or "nvidia/nemotron-3.5-bolt-e4b")
+        )
 
     try:
         llm = ChatOpenAI(
-            base_url=settings.NVIDIA_BASE_URL,
+            base_url=base_url,
             api_key=api_key,
             model=model_name,
             temperature=0.25,

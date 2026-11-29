@@ -66,14 +66,18 @@ The Personal AI Manager features a high-performance Dark Glassmorphism interface
 6. [Self-Learning Engine & Adaptive Persona Memory](#6-self-learning-engine--adaptive-persona-memory)
 7. [Supabase Cloud Storage & Database Persistence](#7-supabase-cloud-storage--database-persistence)
 8. [LangChain Agentic AI Orchestration & Autonomous Tool Suite](#8-langchain-agentic-ai-orchestration--autonomous-tool-suite)
-9. [Model Performance, Latency Benchmarks & Task Improvement Tracking](#9-model-performance-latency-benchmarks--task-improvement-tracking)
+9. [Model Performance, Latency Benchmarks & MeiyonGate Rust Gateway](#9-model-performance-latency-benchmarks--task-improvement-tracking)
+   - [MeiyonGate Rust LLM Gateway vs FastAPI Benchmarks](#meiyongate-rust-llm-gateway-vs-fastapi-benchmarks)
 10. [Mobile Messaging & Dual-Channel Executive AI (Telegram & WhatsApp)](#10-mobile-messaging--dual-channel-executive-ai-telegram--whatsapp)
    - [A. Interactive Command Matrix](#a-interactive-command-matrix)
    - [B. Two-Way Multi-Turn Dialogue & Persona Continuity](#b-two-way-multi-turn-dialogue--persona-continuity)
 11. [Cybersecurity & Threat Defense System](#11-cybersecurity--threat-defense-system)
-12. [Complete Repository Structure](#12-complete-repository-structure)
-13. [REST API Documentation & Endpoints](#13-rest-api-documentation--endpoints)
-14. [Setup, Quick Start & Operations](#14-setup-quick-start--operations)
+12. [EmailAI Verification RAG (Google Drive & Supabase pgvector)](#12-emailai-verification-rag-google-drive--supabase-pgvector)
+13. [Custom Model Fine-Tuning with Unsloth AI](#13-custom-model-fine-tuning-with-unsloth-ai)
+14. [Autonomous Link & Form Autofill Engine](#14-autonomous-link--form-autofill-engine)
+15. [Complete Repository Structure](#15-complete-repository-structure)
+16. [REST API Documentation & Endpoints](#16-rest-api-documentation--endpoints)
+17. [Setup, Quick Start & Operations](#17-setup-quick-start--operations)
 
 ---
 
@@ -377,6 +381,22 @@ The 2D multi-line visualization above charts end-to-end response latency across 
 2. **Instant Asynchronous Typing Pulse**: Integrated `send_telegram_chat_action(chat_id, "typing")` into both async long-poller loops and webhook handlers, providing immediate feedback in `< 50ms`.
 3. **Fail-Fast Bounded Timeouts**: LangChain `ChatOpenAI` client bounded to `request_timeout=12.0s, max_retries=1`, eliminating blocking delays or runaway retry spirals.
 
+### MeiyonGate Rust LLM Gateway vs FastAPI Benchmarks
+
+Meiyon routes all completions, LangChain agent traffic, and prompt-injection scans through **MeiyonGate** ([`meiyongate/`](meiyongate/)), a custom Rust (`axum` + `tokio` + `reqwest`) OpenAI-compatible gateway that eliminates 30s upstream hangs via automated provider failover (NVIDIA NIM -> local Ollama `meiyon:latest` -> Gemini), per-provider **Circuit Breakers**, unbuffered **SSE token streaming**, two-tier caching (**L1 SHA-256 exact** + **L2 128-dim cosine similarity**), per-key **RPM/TPM/USD budgets**, **Rust DFA `RegexSet` prompt-injection filtering**, and live **Prometheus + Grafana** observability ([`benchmarks/BENCHMARK_RESULTS.md`](benchmarks/BENCHMARK_RESULTS.md)).
+
+Measured locally with **Grafana k6** (`40` virtual users, `10s` per run) against an identical local OpenAI mock upstream (`2ms` upstream latency) comparing the Rust binary (`meiyongate.exe`, `--release`) vs a functionally identical **Python FastAPI** baseline ([`benchmarks/python_gateway/main.py`](benchmarks/python_gateway/main.py)):
+
+| Workload Scenario | Gateway Engine | Throughput (RPS) | p95 Latency | Avg Latency | RSS Memory | Error Rate |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **L1 Exact + L2 Semantic Cache** | **MeiyonGate (Rust)** | **8,516.3 req/s** | **`11.52 ms`** | `4.27 ms` | **`10.8 MB`** | `0.0%` |
+| **L1 Exact + L2 Semantic Cache** | FastAPI Mirror (Python) | `1,042.3 req/s` | `55.31 ms` | `38.04 ms` | `100.79 MB` | `0.0%` |
+| **Live Proxy + Regex Filter + Metrics** | **MeiyonGate (Rust)** | **986.3 req/s** | **`59.06 ms`** | `39.89 ms` | **`13.25 MB`** | `0.0%` |
+| **Live Proxy + Regex Filter + Metrics** | FastAPI Mirror (Python) | `168.7 req/s` | `649.29 ms` | `235.03 ms` | `100.4 MB` | `0.0%` |
+
+- **8.17x Higher Cached Throughput & 9.3x Lower Memory**: Rust handles `8,516.3 req/s` at `10.8 MB` RAM (`11.52 ms` p95) vs Python FastAPI at `1,042.3 req/s` and `100.79 MB` RAM.
+- **5.85x Higher Proxy Throughput & 11.0x Lower p95 Tail Latency**: Under concurrent upstream proxy load with regex scanning and Prometheus histograms, Rust maintains `59.06 ms` p95 latency vs `649.29 ms` on Python.
+
 ---
 
 ## 10. Mobile Messaging & Dual-Channel Executive AI (Telegram & WhatsApp)
@@ -642,6 +662,12 @@ agenticai/
 │   ├── architecture_hero.png         # Infographic banner
 │   ├── agent_cognition_loop.jpg      # Cognitive architecture workflow
 │   └── dashboard_preview.jpg         # Executive dashboard showcase
+├── benchmarks/                       # Grafana k6 Load Benchmarks (Rust vs FastAPI)
+│   ├── BENCHMARK_RESULTS.md          # Measured RPS, p95 Latency & RSS report
+│   ├── k6_gateway_bench.js           # k6 constant-VU load test script
+│   ├── mock_upstream.py              # Local OpenAI JSON + SSE upstream mock
+│   ├── python_gateway/main.py        # FastAPI baseline mirror for fair comparison
+│   └── run_benchmarks.py             # End-to-end automated harness & RSS tracker
 ├── data/                             # SQLite Storage, Datasets & Reports
 │   ├── manager.db                    # Primary database in WAL mode (git-ignored)
 │   ├── backups/                      # Snapshot backup archives (git-ignored)
@@ -660,6 +686,12 @@ agenticai/
 │   ├── task_server.py                # Tasks & Important Data Server (Zapier MCP / SQLite)
 │   ├── gmail_server.py               # Gmail MCP server (Zapier MCP / IMAP/SMTP)
 │   └── linkedin_server.py            # LinkedIn MCP server (Zapier MCP / Playwright)
+├── meiyongate/                       # MeiyonGate Rust LLM Gateway (Axum + Tokio)
+│   ├── Cargo.toml                    # Release crate with rustls, dashmap & regex
+│   ├── config.toml                   # Providers, failover chains, cache & budget caps
+│   ├── Dockerfile                    # Minimal multi-stage Rust gateway container
+│   ├── observability/                # Prometheus scrape config & Grafana dashboard
+│   └── src/                          # Gateway router, SSE, circuit breaker, cache, security
 ├── notebooks/                        # 1-Click Interactive Colab & Jupyter Notebooks
 │   └── meiyon_unsloth_finetuning.ipynb # 1-Click Google Colab fine-tuning notebook
 ├── scripts/                          # Utility & Benchmark Scripts
@@ -670,7 +702,7 @@ agenticai/
 │       └── train_unsloth.py          # Standalone Unsloth training script
 ├── sql/                              # Database Schemas & Migrations
 │   └── create_verification_vectors.sql # Standalone Supabase pgvector table DDL
-├── tests/                            # Automated Pytest Suite (119/119 Tests Passing)
+├── tests/                            # Automated Pytest Suite (124/124 Python + 5/5 Rust Cargo Tests)
 │   ├── test_academic.py              # Attendance, absence, assignment & PDF tests (5 tests)
 │   ├── test_agent.py                 # LangChain reasoning, company verify, mail, LinkedIn, reminders & memory tests (12 tests)
 │   ├── test_api.py                   # REST endpoint, security & backdoor tests (6 tests)
@@ -680,6 +712,7 @@ agenticai/
 │   ├── test_career.py                # Job fraud detection & resume tailoring tests (3 tests)
 │   ├── test_communication.py         # Prompt injection & scam triage tests (5 tests)
 │   ├── test_database.py              # SQLite WAL mode & backup/restore tests (3 tests)
+│   ├── test_gateway.py               # MeiyonGate routing, fallback & injection scan tests (5 tests)
 │   ├── test_learning.py              # Self-learning engine, dual reminder/remember, reflection & persona tests (8 tests)
 │   ├── test_mcp.py                   # Gmail & LinkedIn MCP server & tool tests (7 tests)
 │   ├── test_messaging.py             # Telegram & WhatsApp webhook tests (9 tests)
@@ -745,6 +778,7 @@ agenticai/
 | `GET` | `/api/approvals` | Lists actions awaiting explicit user authorization | Security Gate |
 | `POST` | `/api/approvals/{id}/decision` | Authorizes or rejects a staged action | User Decision Logged |
 | `GET` | `/api/webhooks/status` | Checks live status of Telegram & WhatsApp gateways | Read-only |
+| `GET` | `/api/system/gateway` | Checks live MeiyonGate Rust LLM Gateway health & routing status | Read-only |
 
 ---
 
@@ -769,20 +803,24 @@ uv run python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - **Web Dashboard**: [http://localhost:8000](http://localhost:8000)
 - **Interactive Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-### C. Running the Complete Automated Test Suite (119/119 Tests Passing)
+### C. Running the Complete Automated Test Suite (124/124 Python + 5/5 Rust Cargo Tests)
 
-The test suite thoroughly validates academic tracking, self-learning adaptation, Supabase cloud persistence, prompt injection defense, SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
+The test suite thoroughly validates academic tracking, self-learning adaptation, Supabase cloud persistence, prompt injection defense (both Python and Rust DFA RegexSet), MeiyonGate routing/fallback/circuit-breakers/caching/budgets, SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
 
 ```powershell
 $env:PYTHONIOENCODING="utf-8"
 uv run pytest -v
+
+# Rust gateway unit tests (security, L1/L2 cache, circuit breaker, budgets)
+cd meiyongate && cargo test
 ```
 
 ```
 ============================= test session starts =============================
-collected 119 items
+collected 124 items
 tests/test_academic.py ... test_verification_rag.py  [100%]
-================================= 119 passed ==================================
+================================= 124 passed ==================================
+test result: ok. 5 passed; 0 failed (meiyongate cargo test)
 ```
 
 ---

@@ -30,8 +30,33 @@ def health_check():
         "timezone": settings.TIMEZONE,
         "uptime": uptime_str,
         "uptime_seconds": uptime_seconds,
-        "telegram_polling": settings.TELEGRAM_ENABLED and bool(settings.TELEGRAM_BOT_TOKEN)
+        "telegram_polling": settings.TELEGRAM_ENABLED and bool(settings.TELEGRAM_BOT_TOKEN),
+        "meiyongate_enabled": settings.MEIYONGATE_ENABLED,
     }
+
+
+@router.get("/gateway")
+def gateway_status():
+    """Returns live connectivity and health status of the MeiyonGate Rust LLM Gateway."""
+    from app.services import llm_service
+    import httpx
+    available = llm_service.is_meiyongate_available(force=True)
+    details: Dict[str, Any] = {
+        "enabled": settings.MEIYONGATE_ENABLED,
+        "url": settings.MEIYONGATE_URL,
+        "connected": available,
+    }
+    if available:
+        base = settings.MEIYONGATE_URL.rstrip("/")
+        health_url = base[:-3] + "/health" if base.endswith("/v1") else f"{base}/health"
+        try:
+            with httpx.Client(timeout=1.0) as client:
+                r = client.get(health_url)
+                if r.status_code == 200:
+                    details["gateway_health"] = r.json()
+        except Exception:
+            pass
+    return details
 
 @router.post("/mode")
 def update_autonomy_mode(payload: ModeUpdateRequest):
