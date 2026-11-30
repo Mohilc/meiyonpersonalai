@@ -26,36 +26,43 @@ def get_messaging_status():
 
 @router.post("/telegram")
 async def telegram_webhook(request: Request):
-    """Processes incoming Telegram message webhooks."""
+    """Processes incoming Telegram message webhooks (text, photo, image document, voice, and audio)."""
     data = await request.json()
     message = data.get("message", {})
-    chat = message.get("chat", {})
-    chat_id = str(chat.get("id", ""))
-    text = message.get("text", "")
-
-    if chat_id and text:
-        messaging_bot_service.send_telegram_chat_action(chat_id=chat_id, action="typing")
-        reply = messaging_bot_service.handle_incoming_text(sender_id=chat_id, platform="telegram", text=text)
-        messaging_bot_service.send_telegram_message(chat_id=chat_id, text=reply)
+    if isinstance(message, dict) and message:
+        messaging_bot_service.handle_telegram_message_payload(message)
 
     return {"status": "OK"}
+
 
 @router.post("/whatsapp")
 async def whatsapp_twilio_webhook(
     From: Optional[str] = Form(None),
-    Body: Optional[str] = Form(None)
+    Body: Optional[str] = Form(None),
+    NumMedia: Optional[str] = Form("0"),
+    MediaUrl0: Optional[str] = Form(None),
+    MediaContentType0: Optional[str] = Form(None),
 ):
     """
-    Processes incoming WhatsApp messages from Twilio.
+    Processes incoming WhatsApp text, images, and voice notes from Twilio.
     Returns standard TwiML XML response.
     """
     sender = From or ""
     incoming_text = Body or ""
+    try:
+        has_media = int(NumMedia or "0") > 0 and bool(MediaUrl0)
+    except ValueError:
+        has_media = bool(MediaUrl0)
 
-    if not sender or not incoming_text:
+    if not sender or (not incoming_text and not has_media):
         return PlainTextResponse("<Response></Response>", media_type="text/xml")
 
-    reply_text = messaging_bot_service.handle_incoming_text(sender_id=sender, platform="whatsapp", text=incoming_text)
+    reply_text = messaging_bot_service.handle_whatsapp_media_or_text(
+        sender=sender,
+        body=incoming_text,
+        media_url=MediaUrl0 if has_media else None,
+        media_content_type=MediaContentType0 if has_media else None,
+    )
     
     # Return TwiML response (using CDATA to safeguard special characters)
     twiml = (

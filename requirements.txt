@@ -32,8 +32,9 @@ langchain-openai>=1.8.0; python_version >= '3.11'
 # Testing
 pytest>=8.3.0
 
-# Document & Report Generation
+# Document, Vision & Report Generation
 reportlab>=4.0.0
+pillow>=10.0.0
 
 # Cloud Storage & Database Persistence (Supabase)
 supabase>=2.33.0

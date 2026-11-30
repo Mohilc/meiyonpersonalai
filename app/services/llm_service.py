@@ -419,27 +419,23 @@ def analyze_image_multimodal(
     candidate_name: str = "Mohil"
 ) -> Dict[str, Any]:
     """
-    Performs multimodal vision perception and reasoning using Mistral Large 4 (1T MoE)
-    and Meta Muse Glimmer with automatic multi-key failover across active NVIDIA accounts.
+    Performs multimodal vision perception and reasoning across NVIDIA Super-VL 120B,
+    Mistral Large 4, Meta Muse Glimmer, MeiyonGate, Gemini Vision, and Nemotron OCR v2 fallback.
     """
     import base64
-    key_pool = get_api_key_pool(task_type="vision")
-    if not key_pool:
-        return {"status": "ERROR", "error": "No vision API keys configured."}
 
     b64 = base64.b64encode(image_bytes).decode("utf-8")
     mime = f"image/{image_format.lower().replace('jpg', 'jpeg')}"
     data_url = f"data:{mime};base64,{b64}"
 
     multimodal_models = [
+        settings.NVIDIA_VISION_MODEL or "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        getattr(settings, "NVIDIA_VL_FALLBACK_MODEL", "mistralai/mistral-large-4-1t-a52b"),
         getattr(settings, "NVIDIA_MISTRAL_MODEL", "mistralai/mistral-large-4-1t-a52b"),
-        settings.NVIDIA_VISION_MODEL or "mistralai/mistral-large-4-1t-a52b",
-        getattr(settings, "NVIDIA_MUSE_MODEL", "meta/muse-glimmer-30b")
+        getattr(settings, "NVIDIA_MUSE_MODEL", "meta/muse-glimmer-30b"),
     ]
     seen = set()
     models_to_try = [m for m in multimodal_models if m and not (m in seen or seen.add(m))]
-
-    url = f"{settings.NVIDIA_BASE_URL.rstrip('/')}/chat/completions"
 
     payload_base = {
         "messages": [
@@ -452,10 +448,49 @@ def analyze_image_multimodal(
             }
         ],
         "max_tokens": 1024,
-        "temperature": 0.4
+        "temperature": 0.3
     }
 
+    # 1. Try MeiyonGate first when live (benefits from centralized circuit breaker & metrics)
+    if is_meiyongate_available():
+        gw_base = settings.MEIYONGATE_URL.rstrip("/")
+        gw_url = f"{gw_base}/chat/completions" if gw_base.endswith("/v1") else f"{gw_base}/v1/chat/completions"
+        gw_payload = dict(payload_base)
+        gw_payload["model"] = "meiyon-vision"
+        gw_headers = {
+            "Authorization": f"Bearer {getattr(settings, 'MEIYONGATE_API_KEY', 'meiyon-local-key')}",
+            "Content-Type": "application/json",
+            "Cache-Control": "no-cache"
+        }
+        try:
+            with httpx.Client(timeout=25.0) as gw_client:
+                resp = gw_client.post(gw_url, headers=gw_headers, json=gw_payload)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    choices = data.get("choices", [])
+                    if choices:
+                        msg = choices[0].get("message", {})
+                        content = msg.get("content") or ""
+                        reasoning = msg.get("reasoning_content") or ""
+                        text_out = content.strip() if content else reasoning.strip()
+                        if text_out:
+                            return {
+                                "status": "SUCCESS",
+                                "model": data.get("model", "meiyon-vision"),
+                                "analysis": text_out,
+                                "reasoning_content": reasoning,
+                                "format": image_format,
+                                "provider": "meiyongate"
+                            }
+        except Exception as e:
+            logger.debug("MeiyonGate vision call fallback: %s", str(e))
+
+    # 2. Try direct NVIDIA NIM multimodal vision pool
+    key_pool = get_api_key_pool(task_type="vision")
+    url = f"{settings.NVIDIA_BASE_URL.rstrip('/')}/chat/completions"
     for model_name in models_to_try:
+        if not key_pool:
+            break
         payload = dict(payload_base)
         payload["model"] = model_name
         for api_key in key_pool[:2]:
@@ -464,7 +499,7 @@ def analyze_image_multimodal(
                 "Content-Type": "application/json"
             }
             try:
-                with httpx.Client(timeout=20.0) as client:
+                with httpx.Client(timeout=22.0) as client:
                     resp = client.post(url, headers=headers, json=payload)
                     if resp.status_code == 200:
                         data = resp.json()
@@ -480,13 +515,54 @@ def analyze_image_multimodal(
                                     "model": model_name,
                                     "analysis": text_out,
                                     "reasoning_content": reasoning,
-                                    "format": image_format
+                                    "format": image_format,
+                                    "provider": "nvidia_nim"
                                 }
             except Exception as e:
                 logger.debug("Multimodal call to %s failed: %s", model_name, str(e))
                 continue
 
-    # Fallback to OCR text extraction + textual analysis if direct multimodal call failed
+    # 3. Try Google Gemini multimodal vision fallback
+    if settings.GEMINI_API_KEY:
+        gem_models = [
+            getattr(settings, "GEMINI_VISION_MODEL", "gemini-3.8-flash"),
+            "gemini-flash-latest",
+            "gemini-omni-1.1-flash",
+            "gemini-3.5-flash",
+        ]
+        for gm in dict.fromkeys(gem_models):
+            try:
+                r_gem = httpx.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent",
+                    params={"key": settings.GEMINI_API_KEY},
+                    json={
+                        "contents": [{
+                            "parts": [
+                                {"text": prompt},
+                                {"inline_data": {"mime_type": mime, "data": b64}}
+                            ]
+                        }]
+                    },
+                    timeout=18.0,
+                )
+                if r_gem.status_code == 200:
+                    cands = r_gem.json().get("candidates", [])
+                    if cands:
+                        parts = cands[0].get("content", {}).get("parts", [])
+                        txt = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")).strip()
+                        if txt:
+                            return {
+                                "status": "SUCCESS",
+                                "model": gm,
+                                "analysis": txt,
+                                "reasoning_content": "",
+                                "format": image_format,
+                                "provider": "gemini"
+                            }
+            except Exception as e:
+                logger.debug("Gemini vision fallback %s failed: %s", gm, str(e))
+
+    # 4. Fallback to OCR text extraction + textual analysis if direct multimodal call failed
     logger.info("Direct multimodal vision timed out or failed; falling back to Nemotron OCR pipeline.")
     return analyze_document_with_ocr(image_bytes, prompt=prompt, image_format=image_format, candidate_name=candidate_name)
 

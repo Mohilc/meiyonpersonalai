@@ -184,7 +184,22 @@ const elements = {
   btnSaveMcpConfig: document.getElementById('btn-save-mcp-config'),
   cfgGmailAddr: document.getElementById('cfg-gmail-addr'),
   cfgGmailPwd: document.getElementById('cfg-gmail-pwd'),
-  cfgLinkedinCookie: document.getElementById('cfg-linkedin-cookie')
+  cfgLinkedinCookie: document.getElementById('cfg-linkedin-cookie'),
+
+  // Multimodal Vision & Voice Assistant
+  mmStatusBadge: document.getElementById('mm-status-badge'),
+  mmChatLog: document.getElementById('mm-chat-log'),
+  mmAttachmentBar: document.getElementById('mm-attachment-bar'),
+  mmImagePreview: document.getElementById('mm-image-preview'),
+  mmAttachmentLabel: document.getElementById('mm-attachment-label'),
+  btnMmClearMedia: document.getElementById('btn-mm-clear-media'),
+  mmImageInput: document.getElementById('mm-image-input'),
+  mmAudioInput: document.getElementById('mm-audio-input'),
+  btnMmPickImage: document.getElementById('btn-mm-pick-image'),
+  btnMmRecordVoice: document.getElementById('btn-mm-record-voice'),
+  btnMmPickAudio: document.getElementById('btn-mm-pick-audio'),
+  mmChatInput: document.getElementById('mm-chat-input'),
+  btnMmSend: document.getElementById('btn-mm-send')
 };
 
 
@@ -1619,6 +1634,145 @@ async function saveMcpCredentialsFromModal() {
   }
 }
 
+let _mmImageFile = null;
+let _mmAudioFile = null;
+let _mmRecorder = null;
+let _mmChunks = [];
+
+function _appendMmBubble(role, text, metaNote = '') {
+  if (!elements.mmChatLog) return;
+  const wrap = document.createElement('div');
+  wrap.style.padding = '0.55rem 0.75rem';
+  wrap.style.borderRadius = '8px';
+  wrap.style.fontSize = '0.86rem';
+  wrap.style.lineHeight = '1.5';
+  wrap.style.whiteSpace = 'pre-wrap';
+  wrap.style.alignSelf = role === 'user' ? 'flex-end' : 'flex-start';
+  wrap.style.maxWidth = '88%';
+  wrap.style.background = role === 'user' ? 'rgba(56, 189, 248, 0.16)' : 'rgba(255, 255, 255, 0.05)';
+  wrap.style.border = '1px solid ' + (role === 'user' ? 'rgba(56, 189, 248, 0.3)' : 'var(--border-color)');
+
+  if (metaNote) {
+    const meta = document.createElement('div');
+    meta.style.fontSize = '0.75rem';
+    meta.style.color = 'var(--accent-cyan)';
+    meta.style.marginBottom = '0.25rem';
+    meta.textContent = metaNote;
+    wrap.appendChild(meta);
+  }
+  const body = document.createElement('div');
+  body.textContent = text;
+  wrap.appendChild(body);
+  elements.mmChatLog.appendChild(wrap);
+  elements.mmChatLog.scrollTop = elements.mmChatLog.scrollHeight;
+}
+
+function _clearMmMedia() {
+  _mmImageFile = null;
+  _mmAudioFile = null;
+  if (elements.mmImageInput) elements.mmImageInput.value = '';
+  if (elements.mmAudioInput) elements.mmAudioInput.value = '';
+  if (elements.mmAttachmentBar) elements.mmAttachmentBar.style.display = 'none';
+  if (elements.mmImagePreview) {
+    elements.mmImagePreview.style.display = 'none';
+    elements.mmImagePreview.removeAttribute('src');
+  }
+}
+
+function _updateMmAttachmentBar() {
+  if (!elements.mmAttachmentBar) return;
+  const parts = [];
+  if (_mmImageFile) parts.push(`🖼️ ${_mmImageFile.name || 'image'}`);
+  if (_mmAudioFile) parts.push(`🎤 ${_mmAudioFile.name || 'voice clip'}`);
+  if (parts.length === 0) {
+    elements.mmAttachmentBar.style.display = 'none';
+    return;
+  }
+  elements.mmAttachmentLabel.textContent = parts.join('   +   ');
+  elements.mmAttachmentBar.style.display = 'flex';
+}
+
+async function sendMultimodalChat() {
+  if (!elements.mmChatInput) return;
+  const msg = elements.mmChatInput.value.trim();
+  if (!msg && !_mmImageFile && !_mmAudioFile) return;
+
+  const metaParts = [];
+  if (_mmImageFile) metaParts.push('🖼️ Image attached');
+  if (_mmAudioFile) metaParts.push('🎤 Audio attached');
+  _appendMmBubble('user', msg || '(Media input)', metaParts.join(' • '));
+
+  const form = new FormData();
+  form.append('message', msg);
+  form.append('session_id', 'web-dashboard');
+  if (_mmImageFile) form.append('image', _mmImageFile, _mmImageFile.name || 'image.png');
+  if (_mmAudioFile) form.append('audio', _mmAudioFile, _mmAudioFile.name || 'voice.webm');
+
+  elements.mmChatInput.value = '';
+  _clearMmMedia();
+  if (elements.mmStatusBadge) elements.mmStatusBadge.textContent = 'Analyzing...';
+  if (elements.btnMmSend) elements.btnMmSend.disabled = true;
+
+  try {
+    const res = await fetch('/api/communication/agent/chat/multimodal', { method: 'POST', body: form });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const notes = [];
+    if (data.transcript) notes.push(`🎤 Heard: "${data.transcript}"`);
+    if (data.vision_summary) notes.push('👁️ Vision Recognized');
+    _appendMmBubble('assistant', data.reply || 'Done.', notes.join(' • '));
+    loadAllData();
+  } catch (err) {
+    _appendMmBubble('assistant', `⚠️ Error: ${err.message}`);
+  } finally {
+    if (elements.mmStatusBadge) elements.mmStatusBadge.textContent = 'Ready (Image + Voice)';
+    if (elements.btnMmSend) elements.btnMmSend.disabled = false;
+  }
+}
+
+async function toggleVoiceRecording() {
+  if (_mmRecorder && _mmRecorder.state === 'recording') {
+    _mmRecorder.stop();
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    alert('Live microphone capture is unavailable in this browser; use "🔊 Audio File" to upload a clip.');
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    _mmChunks = [];
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
+    _mmRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    _mmRecorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) _mmChunks.push(e.data); };
+    _mmRecorder.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop());
+      if (elements.btnMmRecordVoice) {
+        elements.btnMmRecordVoice.textContent = '🎤 Speak';
+        elements.btnMmRecordVoice.classList.remove('btn-primary');
+        elements.btnMmRecordVoice.classList.add('btn-secondary');
+      }
+      const blobType = _mmRecorder.mimeType || 'audio/webm';
+      const ext = blobType.includes('ogg') ? 'ogg' : 'webm';
+      _mmAudioFile = new File(_mmChunks, `voice_recording.${ext}`, { type: blobType });
+      _updateMmAttachmentBar();
+      await sendMultimodalChat();
+    };
+    _mmRecorder.start();
+    if (elements.btnMmRecordVoice) {
+      elements.btnMmRecordVoice.textContent = '⏹️ Stop';
+      elements.btnMmRecordVoice.classList.remove('btn-secondary');
+      elements.btnMmRecordVoice.classList.add('btn-primary');
+    }
+    if (elements.mmStatusBadge) elements.mmStatusBadge.textContent = 'Listening...';
+  } catch (err) {
+    alert('Microphone permission denied or unavailable: ' + err.message);
+  }
+}
+
 // Event Listeners
 function setupEventListeners() {
   elements.btnOpenTaskModal.addEventListener('click', () => openTaskModal());
@@ -1712,6 +1866,45 @@ function setupEventListeners() {
   elements.btnSaveProfile.addEventListener('click', saveProfile);
   elements.btnCreateBackup.addEventListener('click', createBackup);
   elements.modeSelect.addEventListener('change', changeAutonomyMode);
+
+  // Multimodal Vision & Voice Assistant listeners
+  if (elements.btnMmPickImage && elements.mmImageInput) {
+    elements.btnMmPickImage.addEventListener('click', () => elements.mmImageInput.click());
+    elements.mmImageInput.addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      _mmImageFile = f;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (elements.mmImagePreview) {
+          elements.mmImagePreview.src = reader.result;
+          elements.mmImagePreview.style.display = 'block';
+        }
+      };
+      reader.readAsDataURL(f);
+      _updateMmAttachmentBar();
+    });
+  }
+  if (elements.btnMmPickAudio && elements.mmAudioInput) {
+    elements.btnMmPickAudio.addEventListener('click', () => elements.mmAudioInput.click());
+    elements.mmAudioInput.addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      _mmAudioFile = f;
+      _updateMmAttachmentBar();
+    });
+  }
+  if (elements.btnMmRecordVoice) elements.btnMmRecordVoice.addEventListener('click', toggleVoiceRecording);
+  if (elements.btnMmClearMedia) elements.btnMmClearMedia.addEventListener('click', _clearMmMedia);
+  if (elements.btnMmSend) elements.btnMmSend.addEventListener('click', sendMultimodalChat);
+  if (elements.mmChatInput) {
+    elements.mmChatInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendMultimodalChat();
+      }
+    });
+  }
 }
 
 

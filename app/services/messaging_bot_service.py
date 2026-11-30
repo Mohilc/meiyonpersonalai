@@ -4,7 +4,8 @@ import re
 import json
 import asyncio
 import logging
-from typing import Optional, Dict, Any, List
+from pathlib import Path
+from typing import Optional, Dict, Any, List, Tuple
 import httpx
 
 from app.config import settings
@@ -67,6 +68,17 @@ LINKEDIN_POST_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+def _is_authorized_sender(sender_id: str, platform: str) -> bool:
+    """Checks sender authorization against configured Telegram/WhatsApp owner locks."""
+    if platform == "telegram" and settings.TELEGRAM_ALLOWED_CHAT_ID:
+        return str(sender_id) == str(settings.TELEGRAM_ALLOWED_CHAT_ID)
+    if platform == "whatsapp" and settings.WHATSAPP_ALLOWED_NUMBER:
+        clean_sender = sender_id.replace("whatsapp:", "").strip().lstrip("+")
+        clean_allowed = settings.WHATSAPP_ALLOWED_NUMBER.replace("whatsapp:", "").strip().lstrip("+")
+        return clean_sender == clean_allowed
+    return True
+
+
 def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
     """
     Unified entry point for both Telegram and WhatsApp incoming messages.
@@ -76,15 +88,8 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
     cmd = clean_text.lower()
 
     # 1. Security Authorization Gate
-    if platform == "telegram" and settings.TELEGRAM_ALLOWED_CHAT_ID:
-        if str(sender_id) != str(settings.TELEGRAM_ALLOWED_CHAT_ID):
-            return "🔒 Unauthorized: This Personal AI Manager is strictly locked to its executive owner."
-            
-    if platform == "whatsapp" and settings.WHATSAPP_ALLOWED_NUMBER:
-        clean_sender = sender_id.replace("whatsapp:", "").strip().lstrip("+")
-        clean_allowed = settings.WHATSAPP_ALLOWED_NUMBER.replace("whatsapp:", "").strip().lstrip("+")
-        if clean_sender != clean_allowed:
-            return "🔒 Unauthorized: This Personal AI Manager is strictly locked to its executive owner."
+    if not _is_authorized_sender(sender_id, platform):
+        return "🔒 Unauthorized: This Personal AI Manager is strictly locked to its executive owner."
 
     profile = profile_service.get_profile()
 
@@ -1389,6 +1394,184 @@ def send_telegram_document(chat_id: str, file_path: str, caption: Optional[str] 
         return False
 
 
+def download_telegram_file(file_id: str, max_bytes: int = 15 * 1024 * 1024) -> Optional[Tuple[bytes, str]]:
+    """Downloads a photo, image document, voice note, or audio file from Telegram Bot API safely."""
+    if not (settings.TELEGRAM_ENABLED and settings.TELEGRAM_BOT_TOKEN and file_id):
+        return None
+    token = settings.TELEGRAM_BOT_TOKEN
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            meta_resp = client.get(f"https://api.telegram.org/bot{token}/getFile", params={"file_id": file_id})
+            if meta_resp.status_code != 200:
+                return None
+            file_info = meta_resp.json().get("result", {})
+            file_path = str(file_info.get("file_path", "")).lstrip("/")
+            file_size = int(file_info.get("file_size", 0) or 0)
+            if not file_path or ".." in file_path or file_size > max_bytes:
+                return None
+
+            dl_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+            chunks: List[bytes] = []
+            total = 0
+            with client.stream("GET", dl_url) as dl_resp:
+                if dl_resp.status_code != 200:
+                    return None
+                for chunk in dl_resp.iter_bytes(chunk_size=65536):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return None
+                    chunks.append(chunk)
+            return b"".join(chunks), file_path
+    except Exception as e:
+        logger.warning("Failed downloading Telegram media (%s): %s", file_id, str(e))
+        return None
+
+
+def handle_telegram_message_payload(message: Dict[str, Any]) -> Optional[str]:
+    """
+    Processes any incoming Telegram message update (text, voice note, audio file, photo, or image document),
+    enforcing TELEGRAM_ALLOWED_CHAT_ID owner authorization before fetching media.
+    """
+    chat = message.get("chat", {}) if isinstance(message, dict) else {}
+    chat_id = str(chat.get("id", ""))
+    if not chat_id:
+        return None
+
+    if not _is_authorized_sender(chat_id, "telegram"):
+        unauth = "🔒 Unauthorized: This Personal AI Manager is strictly locked to its executive owner."
+        send_telegram_message(chat_id=chat_id, text=unauth)
+        return unauth
+
+    caption = (message.get("caption") or "").strip()
+
+    # 1. Voice note or Audio upload
+    voice_obj = message.get("voice") or message.get("audio")
+    if isinstance(voice_obj, dict) and voice_obj.get("file_id"):
+        send_telegram_chat_action(chat_id=chat_id, action="typing")
+        dl = download_telegram_file(voice_obj["file_id"])
+        if not dl:
+            err = "⚠️ Couldn't download your voice note from Telegram. Please try again."
+            send_telegram_message(chat_id=chat_id, text=err)
+            return err
+        raw_bytes, file_path = dl
+        from app.services import multimodal_service
+
+        res = multimodal_service.run_agent_with_voice(
+            audio_bytes=raw_bytes,
+            mime_type=voice_obj.get("mime_type"),
+            filename=Path(file_path).name if file_path else "voice.ogg",
+            extra_text=caption,
+            platform="telegram",
+            sender_id=chat_id,
+            session_id=f"tg_{chat_id}",
+            execute_agent=True,
+        )
+        reply = (
+            f"🎤 *Heard:* \"{res['transcript']}\"\n\n{res['reply']}"
+            if res.get("status") == "SUCCESS" and res.get("transcript")
+            else str(res.get("reply") or "Could not process voice clip.")
+        )
+        send_telegram_message(chat_id=chat_id, text=reply)
+        return reply
+
+    # 2. Photo array or Image Document
+    photos = message.get("photo")
+    doc = message.get("document")
+    image_file_id: Optional[str] = None
+    image_name = "photo.jpg"
+    if isinstance(photos, list) and photos:
+        image_file_id = photos[-1].get("file_id")
+    elif isinstance(doc, dict) and str(doc.get("mime_type", "")).startswith("image/"):
+        image_file_id = doc.get("file_id")
+        image_name = doc.get("file_name") or "image.png"
+
+    if image_file_id:
+        send_telegram_chat_action(chat_id=chat_id, action="typing")
+        dl = download_telegram_file(image_file_id, max_bytes=10 * 1024 * 1024)
+        if not dl:
+            err = "⚠️ Couldn't download your image from Telegram (max 10 MB)."
+            send_telegram_message(chat_id=chat_id, text=err)
+            return err
+        raw_bytes, file_path = dl
+        fmt = Path(file_path or image_name).suffix.lstrip(".").lower() or None
+        from app.services import multimodal_service
+
+        res = multimodal_service.run_agent_with_image(
+            image_bytes=raw_bytes,
+            user_prompt=caption,
+            image_format=fmt,
+            platform="telegram",
+            session_id=f"tg_{chat_id}",
+        )
+        reply = str(res.get("reply") or "Analyzed your image.")
+        send_telegram_message(chat_id=chat_id, text=reply)
+        return reply
+
+    # 3. Standard text command or conversational prompt
+    text = message.get("text", "")
+    if text:
+        send_telegram_chat_action(chat_id=chat_id, action="typing")
+        reply = handle_incoming_text(sender_id=chat_id, platform="telegram", text=text)
+        send_telegram_message(chat_id=chat_id, text=reply)
+        return reply
+    return None
+
+
+def handle_whatsapp_media_or_text(
+    sender: str,
+    body: str = "",
+    media_url: Optional[str] = None,
+    media_content_type: Optional[str] = None,
+) -> str:
+    """Processes incoming WhatsApp text, images, or voice audio from Twilio webhooks safely."""
+    if not _is_authorized_sender(sender, "whatsapp"):
+        return "🔒 Unauthorized: This Personal AI Manager is strictly locked to its executive owner."
+
+    if media_url:
+        from urllib.parse import urlparse
+        from app.services import multimodal_service
+
+        host = (urlparse(media_url).hostname or "").lower()
+        twilio_auth = (
+            (settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN)
+            if (settings.TWILIO_ACCOUNT_SID and settings.TWILIO_AUTH_TOKEN and (host == "twilio.com" or host.endswith(".twilio.com")))
+            else None
+        )
+        try:
+            max_cap = multimodal_service.MAX_AUDIO_BYTES if (media_content_type or "").startswith("audio/") else multimodal_service.MAX_IMAGE_BYTES
+            media_bytes, resp_ct = multimodal_service._fetch_safe_remote_bytes(media_url, max_bytes=max_cap, auth=twilio_auth)
+            effective_ct = (media_content_type or resp_ct or "").split(";", 1)[0].strip().lower()
+            if effective_ct.startswith("audio/"):
+                res = multimodal_service.run_agent_with_voice(
+                    audio_bytes=media_bytes,
+                    mime_type=effective_ct,
+                    extra_text=body,
+                    platform="whatsapp",
+                    sender_id=sender,
+                    session_id=f"wa_{sender}",
+                    execute_agent=True,
+                )
+                return (
+                    f"🎤 *Heard:* \"{res['transcript']}\"\n\n{res['reply']}"
+                    if res.get("status") == "SUCCESS" and res.get("transcript")
+                    else str(res.get("reply") or "Could not process voice clip.")
+                )
+            if effective_ct.startswith("image/"):
+                fmt = effective_ct.split("/")[-1]
+                res = multimodal_service.run_agent_with_image(
+                    image_bytes=media_bytes,
+                    user_prompt=body,
+                    image_format=fmt,
+                    platform="whatsapp",
+                    session_id=f"wa_{sender}",
+                )
+                return str(res.get("reply") or "Analyzed your image.")
+        except Exception as e:
+            return f"⚠️ Could not process WhatsApp media: {str(e)}"
+
+    return handle_incoming_text(sender_id=sender, platform="whatsapp", text=body)
+
+
 def poll_telegram_updates_once():
     """
     Pulls recent Telegram updates via long polling so no public URL or ngrok is required.
@@ -1410,16 +1593,9 @@ def poll_telegram_updates_once():
             for update in updates:
                 update_id = update.get("update_id", 0)
                 _LAST_TELEGRAM_OFFSET = max(_LAST_TELEGRAM_OFFSET, update_id + 1)
-                
                 message = update.get("message", {})
-                chat = message.get("chat", {})
-                chat_id = str(chat.get("id", ""))
-                text = message.get("text", "")
-                
-                if chat_id and text:
-                    send_telegram_chat_action(chat_id, "typing")
-                    reply_text = handle_incoming_text(sender_id=chat_id, platform="telegram", text=text)
-                    send_telegram_message(chat_id=chat_id, text=reply_text)
+                if isinstance(message, dict) and message:
+                    handle_telegram_message_payload(message)
     except Exception as e:
         logger.debug("Telegram polling tick: %s", str(e))
 
@@ -1450,16 +1626,9 @@ async def run_continuous_telegram_poller():
                     for update in updates:
                         update_id = update.get("update_id", 0)
                         _LAST_TELEGRAM_OFFSET = max(_LAST_TELEGRAM_OFFSET, update_id + 1)
-                        
                         message = update.get("message", {})
-                        chat = message.get("chat", {})
-                        chat_id = str(chat.get("id", ""))
-                        text = message.get("text", "")
-                        
-                        if chat_id and text:
-                            await asyncio.to_thread(send_telegram_chat_action, chat_id, "typing")
-                            reply_text = await asyncio.to_thread(handle_incoming_text, chat_id, "telegram", text)
-                            await asyncio.to_thread(send_telegram_message, chat_id, reply_text)
+                        if isinstance(message, dict) and message:
+                            await asyncio.to_thread(handle_telegram_message_payload, message)
                 await asyncio.sleep(0.05)
             except asyncio.CancelledError:
                 logger.info("Telegram poller task cancelled.")

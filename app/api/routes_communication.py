@@ -109,10 +109,11 @@ def execute_approved_mcp_action(approval_id: str):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-from fastapi import File, UploadFile
-from app.services import llm_service
+from fastapi import File, Form, UploadFile
+from app.services import llm_service, multimodal_service
 
 MAX_OCR_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB safety cap
+
 
 @router.post("/ocr/extract")
 async def extract_text_ocr(file: UploadFile = File(...)):
@@ -137,6 +138,172 @@ async def analyze_document_ocr(
     fmt = file.filename.split(".")[-1] if file.filename and "." in file.filename else "png"
     result = llm_service.analyze_document_with_ocr(image_bytes=contents, prompt=prompt, image_format=fmt)
     return result
+
+
+@router.post("/vision/recognize")
+async def recognize_uploaded_image(
+    file: Optional[UploadFile] = File(None),
+    image_url: Optional[str] = Form(None),
+    prompt: Optional[str] = Form(None),
+    include_ocr: bool = Form(True),
+):
+    """Sees and recognizes objects, scenes, diagrams, and text in an uploaded image or safe external URL."""
+    try:
+        if file is not None:
+            contents = await file.read(multimodal_service.MAX_IMAGE_BYTES + 1)
+            if len(contents) > multimodal_service.MAX_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded image exceeds 10 MB size limit.")
+            fmt = file.filename.split(".")[-1] if file.filename and "." in file.filename else None
+        elif image_url and image_url.strip():
+            contents, ctype = multimodal_service.resolve_media_source(image_url.strip(), kind="image")
+            fmt = ctype.split("/")[-1] if "/" in ctype else None
+        else:
+            raise HTTPException(status_code=400, detail="Provide either an image file upload or image_url.")
+
+        ask = (prompt or "").strip() or (
+            "Identify and describe everything visible in this image: objects, scenes, UI elements, diagrams, and readable text."
+        )
+        return multimodal_service.recognize_image(
+            image_bytes=contents,
+            prompt=ask,
+            image_format=fmt,
+            include_ocr=include_ocr,
+        )
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/voice/recognize")
+async def recognize_uploaded_voice(
+    file: Optional[UploadFile] = File(None),
+    audio_url: Optional[str] = Form(None),
+    language_hint: Optional[str] = Form(None),
+    execute_agent: bool = Form(True),
+    session_id: str = Form("web-voice"),
+):
+    """Recognizes spoken speech from an uploaded audio clip or safe URL and optionally executes the Meiyon agent."""
+    try:
+        if file is not None:
+            contents = await file.read(multimodal_service.MAX_AUDIO_BYTES + 1)
+            if len(contents) > multimodal_service.MAX_AUDIO_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded audio exceeds 15 MB size limit.")
+            fname = file.filename or "voice.webm"
+            mime = file.content_type
+        elif audio_url and audio_url.strip():
+            contents, mime = multimodal_service.resolve_media_source(audio_url.strip(), kind="audio")
+            fname = "voice_remote"
+        else:
+            raise HTTPException(status_code=400, detail="Provide either an audio file upload or audio_url.")
+
+        if execute_agent:
+            return multimodal_service.run_agent_with_voice(
+                audio_bytes=contents,
+                mime_type=mime,
+                filename=fname,
+                platform="web",
+                session_id=session_id,
+                execute_agent=True,
+            )
+        asr = multimodal_service.transcribe_audio(
+            audio_bytes=contents,
+            mime_type=mime,
+            filename=fname,
+            language_hint=language_hint,
+        )
+        return {"status": asr["status"], "voice": asr, "transcript": asr.get("transcript", ""), "reply": None, "executed": False}
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/agent/chat/multimodal")
+async def chat_with_multimodal_agent(
+    message: str = Form(""),
+    session_id: str = Form("web-agent"),
+    image: Optional[UploadFile] = File(None),
+    audio: Optional[UploadFile] = File(None),
+):
+    """Unified Text + Image Vision + Voice Recognition endpoint for Meiyon's Web Assistant."""
+    from app.services import agent_service
+
+    text_part = (message or "").strip()
+    transcript = ""
+    media_used = []
+
+    try:
+        if audio is not None:
+            audio_bytes = await audio.read(multimodal_service.MAX_AUDIO_BYTES + 1)
+            if len(audio_bytes) > multimodal_service.MAX_AUDIO_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded audio exceeds 15 MB size limit.")
+            if audio_bytes:
+                asr = multimodal_service.transcribe_audio(
+                    audio_bytes=audio_bytes,
+                    mime_type=audio.content_type,
+                    filename=audio.filename or "voice.webm",
+                )
+                media_used.append("voice")
+                if asr["status"] != "SUCCESS" and not text_part:
+                    return {
+                        "reply": (
+                            "🎤 I couldn't catch clear speech in that recording. Please speak closer or type your prompt."
+                            if asr["status"] == "NO_SPEECH"
+                            else f"⚠️ Voice recognition failed: {asr.get('error', 'unknown error')}"
+                        ),
+                        "transcript": "",
+                        "vision_summary": None,
+                        "detected_text": None,
+                        "media_used": media_used,
+                        "session_id": session_id,
+                    }
+                transcript = asr.get("transcript", "").strip()
+                if transcript:
+                    text_part = f"{transcript} {text_part}".strip() if text_part else transcript
+
+        if image is not None:
+            img_bytes = await image.read(multimodal_service.MAX_IMAGE_BYTES + 1)
+            if len(img_bytes) > multimodal_service.MAX_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded image exceeds 10 MB size limit.")
+            if img_bytes:
+                fmt = image.filename.split(".")[-1] if image.filename and "." in image.filename else None
+                media_used.append("image")
+                res = multimodal_service.run_agent_with_image(
+                    image_bytes=img_bytes,
+                    user_prompt=text_part,
+                    image_format=fmt,
+                    platform="web",
+                    session_id=session_id,
+                )
+                vision = res.get("vision", {})
+                return {
+                    "reply": res.get("reply"),
+                    "transcript": transcript or None,
+                    "vision_summary": vision.get("analysis"),
+                    "detected_text": vision.get("detected_text") or None,
+                    "media_used": media_used,
+                    "session_id": session_id,
+                }
+
+        if not text_part:
+            raise HTTPException(status_code=400, detail="Provide a message, image, or voice recording.")
+
+        reply = None
+        if agent_service.is_agent_available():
+            reply = agent_service.run_agent(text_part, platform="web", session_id=session_id)
+        return {
+            "reply": reply or llm_service.generate_contextual_fallback(text_part),
+            "transcript": transcript or None,
+            "vision_summary": None,
+            "detected_text": None,
+            "media_used": media_used or ["text"],
+            "session_id": session_id,
+        }
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 class AgentChatRequest(BaseModel):

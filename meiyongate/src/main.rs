@@ -144,6 +144,7 @@ async fn list_models_handler(State(state): State<Arc<AppState>>) -> impl IntoRes
             })
         })
         .collect();
+    data.push(json!({"id": "nvidia/nemotron-3.5-super-vl-120b-a12b", "object": "model", "owned_by": "nvidia_nim"}));
     data.push(json!({"id": "nvidia/nemotron-3.5-bolt-e4b", "object": "model", "owned_by": "nvidia_nim"}));
     data.push(json!({"id": "mistralai/mistral-large-4-1t-a52b", "object": "model", "owned_by": "nvidia_nim"}));
     data.push(json!({"id": "meiyon:latest", "object": "model", "owned_by": "ollama_local"}));
@@ -184,6 +185,22 @@ fn extract_api_key(headers: &HeaderMap) -> String {
         }
     }
     "default".to_string()
+}
+
+fn has_media_part(messages: &[Value]) -> bool {
+    messages.iter().any(|msg| {
+        msg.get("content")
+            .and_then(|v| v.as_array())
+            .map(|parts| {
+                parts.iter().any(|p| {
+                    let typ = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    typ != "text"
+                        || p.get("image_url").is_some()
+                        || p.get("input_audio").is_some()
+                })
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn extract_message_text(msg: &Value) -> Option<String> {
@@ -298,6 +315,7 @@ async fn chat_completions_handler(
         .map(|s| s.to_lowercase().contains("no-cache"))
         .unwrap_or(false);
     let has_tools = req.extra.contains_key("tools") || req.extra.contains_key("tool_choice");
+    let has_media = has_media_part(&req.messages);
     let canonical = json!({
         "model": &req.model,
         "messages": &req.messages,
@@ -312,7 +330,7 @@ async fn chat_completions_handler(
         .rev()
         .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
         .and_then(extract_message_text);
-    let sem_query = if has_tools { None } else { last_user_text.as_deref() };
+    let sem_query = if has_tools || has_media { None } else { last_user_text.as_deref() };
 
     if !no_cache {
         if let Some((cached_json, hit_prov, hit_model, hit_kind)) =

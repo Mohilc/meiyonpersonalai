@@ -185,6 +185,35 @@
               </div>
             </div>
           </div>
+
+          <!-- Multimodal Vision & Voice AI Assistant -->
+          <div class="panel" style="margin-top: 1.5rem;">
+            <div class="panel-header">
+              <h2 class="panel-title">👁️🎤 Meiyon Vision &amp; Voice Assistant</h2>
+              <span class="tag tag-confirmed" id="mm-status-badge">Ready (Image + Voice)</span>
+            </div>
+            <div id="mm-chat-log" style="max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 0.65rem; padding: 0.75rem; background: rgba(0,0,0,0.22); border: 1px solid var(--border-color); border-radius: var(--radius-sm); margin-bottom: 0.85rem;">
+              <div style="font-size: 0.85rem; color: var(--text-muted);">
+                Upload an image for visual &amp; OCR recognition, click <strong>🎤 Speak</strong> to send a voice command, or type any task/reminder/question below.
+              </div>
+            </div>
+
+            <div id="mm-attachment-bar" style="display: none; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; padding: 0.5rem 0.75rem; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: var(--radius-sm); font-size: 0.82rem;">
+              <img id="mm-image-preview" alt="Preview" style="display: none; width: 44px; height: 44px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border-color);">
+              <span id="mm-attachment-label" style="flex: 1; color: var(--text-main);"></span>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-mm-clear-media">Clear</button>
+            </div>
+
+            <div style="display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
+              <input type="file" id="mm-image-input" accept="image/*" style="display: none;">
+              <input type="file" id="mm-audio-input" accept="audio/*" style="display: none;">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-mm-pick-image" title="Attach image or screenshot">🖼️ Image</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-mm-record-voice" title="Record live voice command">🎤 Speak</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-mm-pick-audio" title="Upload audio file">🔊 Audio File</button>
+              <input type="text" id="mm-chat-input" class="form-input" style="flex: 1; min-width: 220px;" placeholder="Ask about an image, or speak a voice command...">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-mm-send">Send</button>
+            </div>
+          </div>
         </section>
 
         <!-- TAB 2: TASKS & COMMITMENTS -->

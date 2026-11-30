@@ -69,14 +69,22 @@ class Settings(BaseSettings):
     NVIDIA_REASONING_MODEL: str = "mistralai/mistral-large-4-1t-a52b"
     NVIDIA_MUSE_MODEL: str = "meta/muse-glimmer-30b"
     NVIDIA_MISTRAL_MODEL: str = "mistralai/mistral-large-4-1t-a52b"
-    NVIDIA_VISION_MODEL: str = "mistralai/mistral-large-4-1t-a52b"
+    NVIDIA_VISION_MODEL: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    NVIDIA_VL_FALLBACK_MODEL: str = "mistralai/mistral-large-4-1t-a52b"
 
     # OCR & Multilingual Text Recognition
     NVIDIA_OCR_KEY: str = ""
     NVIDIA_OCR_MODEL: str = "nvidia/nemotron-ocr-v2"
     NVIDIA_OCR_URL: str = "https://ai.api.nvidia.com/v1/cv/nvidia/nemotron-ocr-v2"
 
+    # Multimodal Vision & Speech Recognition (Gemini Native Audio/Vision + Optional Whisper ASR)
     GEMINI_API_KEY: str = ""
+    GEMINI_VISION_MODEL: str = "gemini-3.8-flash"
+    GEMINI_AUDIO_MODEL: str = "gemini-3.5-transcribe"
+    GEMINI_AUDIO_FALLBACK_MODELS: str = "gemini-omni-1.1-flash,gemini-omni-1.2-flash,gemini-3.5-flash,gemini-3.8-flash"
+    WHISPER_API_URL: str = ""
+    WHISPER_API_KEY: str = ""
+    WHISPER_MODEL: str = "whisper-large-v3"
 
     # Live Google Web Search & Intelligence (SerpApi)
     SERPAPI_API_KEY: str = ""

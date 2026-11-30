@@ -557,13 +557,70 @@ if LANGCHAIN_AVAILABLE:
         except Exception as e:
             return f"Error dismissing reminder: {str(e)}"
 
+    @tool
+    def see_and_recognize_image(
+        image_source: str,
+        question: str = "Describe everything visible in this image including objects, scenes, UI, diagrams, and any text.",
+    ) -> str:
+        """Sees and recognizes objects, scenes, screenshots, and text inside an image URL, base64 data URI, or local data file.
+        Args:
+            image_source: Public HTTPS image URL, data:image/...;base64 URI, or safe filename inside data directory
+            question: Specific visual question or detail to inspect in the image
+        """
+        try:
+            from app.services import multimodal_service
+
+            raw_bytes, fmt_or_mime = multimodal_service.resolve_media_source(image_source, kind="image")
+            fmt = fmt_or_mime.split("/")[-1] if "/" in fmt_or_mime else fmt_or_mime
+            res = multimodal_service.recognize_image(
+                image_bytes=raw_bytes,
+                prompt=question,
+                image_format=fmt,
+                include_ocr=True,
+            )
+            if res.get("status") != "SUCCESS":
+                return f"Could not recognize image: {res.get('analysis')}"
+            ocr_note = f"\nDetected OCR Text:\n{res['detected_text'][:800]}" if res.get("detected_text") else ""
+            return (
+                f"Vision Model: {res.get('model')} ({res.get('width')}x{res.get('height')} {res.get('format')})\n"
+                f"Visual Recognition:\n{res.get('analysis')}{ocr_note}"
+            )
+        except Exception as e:
+            return f"Error recognizing image: {str(e)}"
+
+    @tool
+    def recognize_voice_message(audio_source: str, language_hint: str = "") -> str:
+        """Recognizes spoken speech from an audio URL, base64 audio data URI, or file inside the data directory.
+        Args:
+            audio_source: Public HTTPS audio URL, data:audio/...;base64 URI, or safe audio filename inside data directory
+            language_hint: Optional spoken language hint (e.g. 'en', 'hi', 'ml')
+        """
+        try:
+            from app.services import multimodal_service
+
+            raw_bytes, mime = multimodal_service.resolve_media_source(audio_source, kind="audio")
+            res = multimodal_service.transcribe_audio(
+                audio_bytes=raw_bytes,
+                mime_type=mime,
+                language_hint=language_hint or None,
+            )
+            if res.get("status") == "NO_SPEECH":
+                return "Audio analyzed cleanly, but no spoken words were detected."
+            if res.get("status") != "SUCCESS":
+                return f"Could not recognize voice audio: {res.get('error', 'unknown error')}"
+            return f"Transcript ({res.get('model')}): {res.get('transcript')}"
+        except Exception as e:
+            return f"Error recognizing voice audio: {str(e)}"
+
     ALL_AGENT_TOOLS.extend([
         schedule_reminder,
         list_upcoming_reminders,
         snooze_active_reminder,
         dismiss_active_reminder,
         list_reminders_and_memories,
-        reflect_and_improve_self
+        reflect_and_improve_self,
+        see_and_recognize_image,
+        recognize_voice_message
     ])
 else:
     ALL_AGENT_TOOLS = []
@@ -715,7 +772,10 @@ def get_agent_instance(use_reasoning_model: bool = False):
             f"   - 'reminder' / 'remind' = time-based alert task -> use `schedule_reminder`, `list_upcoming_reminders`, `snooze_active_reminder`, `dismiss_active_reminder`.\n"
             f"   - 'remember' = long-term self-learning memory/rule/fact -> use `remember_user_rule` or `get_learned_memories`.\n"
             f"   - When Mohil gives BOTH 'reminder' and 'remember' (or asks for lists one-by-one), execute BOTH or call `list_reminders_and_memories` and format items cleanly 1-by-1.\n"
-            f"   - When asked to optimize/clean/improve memory, call `reflect_and_improve_self`.\n\n"
+            f"   - When asked to optimize/clean/improve memory, call `reflect_and_improve_self`.\n"
+            f"6. VISION & VOICE RECOGNITION:\n"
+            f"   - When Mohil provides an image URL, image path, or asks to see/inspect/recognize an image, call `see_and_recognize_image`.\n"
+            f"   - When Mohil provides an audio/voice URL, audio path, or asks to transcribe/recognize voice, call `recognize_voice_message`.\n\n"
             f"{TWO_WAY_CONVERSATION_INSTRUCTIONS}\n\n"
             f"{RESPONSE_INSTRUCTIONS}"
         )
@@ -764,7 +824,8 @@ def _needs_mandatory_tool_call(prompt: str) -> bool:
         "search", "google", "company", "valid", "legit", "scam", "verify",
         "email", "mail", "gmail", "linkedin", "post", "publish",
         "remind", "reminder", "remember", "memory", "reflect", "improve",
-        "attendance", "assignment", "task", "autofill", "briefing"
+        "attendance", "assignment", "task", "autofill", "briefing",
+        "transcribe", "recognize image", "see this image", "analyze image", "data:image/", "data:audio/"
     ))
 
 

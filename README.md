@@ -632,7 +632,8 @@ agenticai/
 │   │   ├── learning_service.py       # Dynamic memory bank & tone adaptation
 │   │   ├── llm_service.py            # NVIDIA multi-model orchestrator & fallback
 │   │   ├── mcp_service.py            # MCP Client orchestrator & sync
-│   │   ├── messaging_bot_service.py  # High-speed Telegram & WhatsApp dispatcher
+│   │   ├── messaging_bot_service.py  # High-speed Telegram & WhatsApp photo, voice & text dispatcher
+│   │   ├── multimodal_service.py     # Vision (VL + OCR) & Voice (Speech-to-Text) perception engine
 │   │   ├── profile_service.py        # Profile persistence
 │   │   ├── reminder_service.py       # Background scheduler & alert delivery
 │   │   ├── resume_service.py         # ATS tailoring & application tracking
@@ -702,7 +703,7 @@ agenticai/
 │       └── train_unsloth.py          # Standalone Unsloth training script
 ├── sql/                              # Database Schemas & Migrations
 │   └── create_verification_vectors.sql # Standalone Supabase pgvector table DDL
-├── tests/                            # Automated Pytest Suite (124/124 Python + 5/5 Rust Cargo Tests)
+├── tests/                            # Automated Pytest Suite (131/131 Python + 5/5 Rust Cargo Tests)
 │   ├── test_academic.py              # Attendance, absence, assignment & PDF tests (5 tests)
 │   ├── test_agent.py                 # LangChain reasoning, company verify, mail, LinkedIn, reminders & memory tests (12 tests)
 │   ├── test_api.py                   # REST endpoint, security & backdoor tests (6 tests)
@@ -717,6 +718,7 @@ agenticai/
 │   ├── test_mcp.py                   # Gmail & LinkedIn MCP server & tool tests (7 tests)
 │   ├── test_messaging.py             # Telegram & WhatsApp webhook tests (9 tests)
 │   ├── test_model_training.py        # Unsloth dataset, quality & auth tests (11 tests)
+│   ├── test_multimodal.py            # Vision recognition, Voice speech-to-text & media webhooks (7 tests)
 │   ├── test_prompts.py               # Executive prompts & HITL protocol tests (10 tests)
 │   ├── test_reminders.py             # Reminder delivery & snooze tests (1 test)
 │   ├── test_search.py                # Live web search & research tests (6 tests)
@@ -736,7 +738,10 @@ agenticai/
 
 | Method | Endpoint | Description | Security Guardrail |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/communication/agent/chat` | Multi-step autonomous reasoning across 25 tools | Persistent Memory & Context |
+| `POST` | `/api/communication/agent/chat` | Multi-step autonomous reasoning across tools | Persistent Memory & Context |
+| `POST` | `/api/communication/vision/recognize` | Visual object/scene + Nemotron OCR image recognition | Pillow Verify, 10 MB Cap & Injection Guard |
+| `POST` | `/api/communication/voice/recognize` | Voice audio speech recognition + optional agent execution | 15 MB Cap & Injection Guard |
+| `POST` | `/api/communication/agent/chat/multimodal` | Unified Text + Image + Voice agent chat endpoint | SSRF, Size & Injection Guards |
 | `POST` | `/api/communication/emails/send` | Direct Gmail SMTP outbound mail dispatch | CRLF & Injection Guard |
 | `POST` | `/api/communication/linkedin/publish` | Direct LinkedIn feed publishing (`li_at` Chrome/Zapier) | Session Auth Verified |
 | `POST` | `/api/autofill/fill` | End-to-end form autofill, answer synthesis & bookmarklet | Staged for Review |
@@ -803,9 +808,9 @@ uv run python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - **Web Dashboard**: [http://localhost:8000](http://localhost:8000)
 - **Interactive Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-### C. Running the Complete Automated Test Suite (124/124 Python + 5/5 Rust Cargo Tests)
+### C. Running the Complete Automated Test Suite (131/131 Python + 5/5 Rust Cargo Tests)
 
-The test suite thoroughly validates academic tracking, self-learning adaptation, Supabase cloud persistence, prompt injection defense (both Python and Rust DFA RegexSet), MeiyonGate routing/fallback/circuit-breakers/caching/budgets, SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
+The test suite thoroughly validates academic tracking, self-learning adaptation, Supabase cloud persistence, prompt injection defense (both Python and Rust DFA RegexSet), MeiyonGate routing/fallback/circuit-breakers/caching/budgets, multimodal Vision & Voice recognition (NVIDIA NIM Super-VL/Mistral/OCR + Gemini Speech-to-Text + Telegram/WhatsApp/Web mic), SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
 
 ```powershell
 $env:PYTHONIOENCODING="utf-8"
@@ -817,9 +822,9 @@ cd meiyongate && cargo test
 
 ```
 ============================= test session starts =============================
-collected 124 items
+collected 131 items
 tests/test_academic.py ... test_verification_rag.py  [100%]
-================================= 124 passed ==================================
+================================= 131 passed ==================================
 test result: ok. 5 passed; 0 failed (meiyongate cargo test)
 ```
 
