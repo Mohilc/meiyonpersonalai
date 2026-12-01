@@ -1,12 +1,13 @@
 """API endpoints for Self-Learning Engine, Memory Management, and Adaptive Persona."""
 from typing import Optional, List
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
 from app.models.learning import (
     LearnedMemory,
     LearnedMemoryCreate,
     LearningFeedbackCreate
 )
-from app.services import learning_service
+from app.services import learning_service, rl_service
 
 router = APIRouter(prefix="/api/learning", tags=["Self-Learning & Adaptive Persona"])
 
@@ -38,9 +39,17 @@ def delete_learned_memory(memory_id: str):
     return {"message": f"Memory '{memory_id}' successfully deactivated."}
 
 
+class RLRewardRequest(BaseModel):
+    reward: float = Field(..., ge=-1.0, le=1.0)
+    reward_source: str = Field(default="USER_EXPLICIT", max_length=64)
+    episode_id: Optional[str] = None
+    session_id: Optional[str] = None
+    context_bucket: Optional[str] = None
+
+
 @router.post("/feedback")
 def submit_tone_feedback(payload: LearningFeedbackCreate):
-    """Submits feedback on conversational style and adapts tone immediately."""
+    """Submits feedback on conversational style, adapts tone, and applies RL reward."""
     import hashlib
     feedback_text = payload.user_feedback
     if payload.desired_tone:
@@ -53,9 +62,20 @@ def submit_tone_feedback(payload: LearningFeedbackCreate):
         content=feedback_text,
         source="FEEDBACK_ADJUSTMENT"
     )
+    rl_reward = ((payload.rating - 3) / 2.0) if payload.rating is not None else (
+        rl_service.infer_implicit_reward(payload.user_feedback)[0]
+        if rl_service.infer_implicit_reward(payload.user_feedback)
+        else 0.35
+    )
+    rl_update = rl_service.apply_delayed_reward(
+        reward=rl_reward,
+        reward_source="API_FEEDBACK",
+        context_bucket="conversational",
+    )
     return {
         "message": "Feedback recorded! Persona and response tone adapted successfully.",
-        "memory": mem
+        "memory": mem,
+        "rl_update": rl_update,
     }
 
 
@@ -80,6 +100,33 @@ def get_combined_reminder_and_memory_list():
 
 @router.post("/reflect")
 def trigger_self_improvement():
-    """Runs Meiyon's self-improvement cycle: deduplication, conflict resolution & memory reflection."""
+    """Runs Meiyon's self-improvement cycle: deduplication, conflict resolution, memory reflection & RL consolidation."""
     return learning_service.run_self_improvement_cycle()
+
+
+@router.get("/rl/status")
+def get_rl_policy_status():
+    """Returns Contextual Bandit Q-values, Beta priors, episode win rate, and mean reward."""
+    return rl_service.get_rl_status()
+
+
+@router.post("/rl/reward")
+def record_rl_reward(payload: RLRewardRequest):
+    """Records an explicit reinforcement reward (+1/-1) to update Bandit Q-values and episode advantage."""
+    res = rl_service.apply_delayed_reward(
+        reward=payload.reward,
+        reward_source=payload.reward_source,
+        episode_id=payload.episode_id,
+        session_id=payload.session_id,
+        context_bucket=payload.context_bucket or "conversational",
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail="No matching RL episode or bucket found.")
+    return res
+
+
+@router.get("/rl/episodes")
+def list_rl_episodes(limit: int = Query(20, ge=1, le=100)):
+    """Returns recent RL Experience Replay Buffer trajectories with computed advantage scores."""
+    return {"episodes": rl_service.list_recent_episodes(limit=limit)}
 

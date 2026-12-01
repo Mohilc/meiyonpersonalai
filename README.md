@@ -277,6 +277,11 @@ flowchart TD
   - `/forget <id or key>` — Soft-deactivates an outdated memory rule.
 - **Warm Human-Like Fallbacks**: Even when running without LLM API keys, the fallback engine reads your learned preferences to respond warmly and naturally.
 
+### Two-Tier Reinforcement Learning (Online Bandit + Offline GRPO / DPO)
+- **Online Contextual Bandit (`UCB1` + Beta-Bernoulli Thompson Sampling + TD `EMA Q-Updates`)**: Tracks behavioral policy arms (`concise_direct`, `proactive_tool_first`, `clarify_and_confirm`, `detailed_structured`) per context bucket (`tool_verification`, `outbound_comms`, `task_reminder_memory`, `multimodal_perception`, `conversational`), ranking learned memories by live RL Q-score (`rl_memory_scores`).
+- **Multi-Signal Delayed Reward Backpropagation & Experience Replay (`rl_episodes`)**: Computes group-baseline relative advantage (`advantage = reward - baseline`) from explicit 👍/👎 feedback (`/good`, `/bad`, Web UI buttons), HITL approval accept/reject outcomes (`+0.85` / `-0.85`), implicit follow-up corrections/praise, and mandatory tool-execution compliance.
+- **Offline Model Reinforcement Fine-Tuning (`--mode grpo` / `--mode dpo`)**: Exports preference pairs (`meiyon_rl_dpo.jsonl`) and verifiable GRPO prompts (`meiyon_rl_grpo.jsonl`) scored by four Python reward functions (`grpo_reward_tool_grounding`, `grpo_reward_concise_human`, `grpo_reward_safety_guard`, `grpo_reward_format_accuracy`) in `scripts/training/train_unsloth.py`.
+
 ---
 
 ## 7. Supabase Cloud Storage & Database Persistence
@@ -637,12 +642,14 @@ agenticai/
 │   │   ├── profile_service.py        # Profile persistence
 │   │   ├── reminder_service.py       # Background scheduler & alert delivery
 │   │   ├── resume_service.py         # ATS tailoring & application tracking
+│   │   ├── rl_service.py             # Contextual Bandit (UCB1/Thompson), delayed reward & RL replay
 │   │   ├── supabase_service.py       # Supabase Cloud Storage & database persistence
 │   │   ├── task_service.py           # Task lifecycle persistence
-│   │   ├── training/                 # Unsloth AI Training & Dataset Engine
+│   │   ├── training/                 # Unsloth AI Training & RL Fine-Tuning Engine
 │   │   │   ├── __init__.py           # Training package coordinator & exports
 │   │   │   ├── dataset_generator.py  # Alpaca, ShareGPT & Llama-3 dataset generator
-│   │   │   └── training_config.py    # Hyperparameters & base model specifications
+│   │   │   ├── rl_trainer.py         # GRPO verifiable reward funcs & DPO preference builder
+│   │   │   └── training_config.py    # Hyperparameters & SFT/RL specifications
 │   │   └── verification_rag/         # EmailAI Verification RAG Module
 │   │       ├── __init__.py           # Package coordinator & public exports
 │   │       ├── drive_sync.py         # LlamaIndex GoogleDriveReader ingestion
@@ -703,7 +710,7 @@ agenticai/
 │       └── train_unsloth.py          # Standalone Unsloth training script
 ├── sql/                              # Database Schemas & Migrations
 │   └── create_verification_vectors.sql # Standalone Supabase pgvector table DDL
-├── tests/                            # Automated Pytest Suite (131/131 Python + 5/5 Rust Cargo Tests)
+├── tests/                            # Automated Pytest Suite (137/137 Python + 5/5 Rust Cargo Tests)
 │   ├── test_academic.py              # Attendance, absence, assignment & PDF tests (5 tests)
 │   ├── test_agent.py                 # LangChain reasoning, company verify, mail, LinkedIn, reminders & memory tests (12 tests)
 │   ├── test_api.py                   # REST endpoint, security & backdoor tests (6 tests)
@@ -721,6 +728,7 @@ agenticai/
 │   ├── test_multimodal.py            # Vision recognition, Voice speech-to-text & media webhooks (7 tests)
 │   ├── test_prompts.py               # Executive prompts & HITL protocol tests (10 tests)
 │   ├── test_reminders.py             # Reminder delivery & snooze tests (1 test)
+│   ├── test_rl.py                    # Contextual Bandit, delayed rewards, GRPO/DPO & RL API tests (6 tests)
 │   ├── test_search.py                # Live web search & research tests (6 tests)
 │   ├── test_supabase.py              # Supabase storage, backup & restore tests (6 tests)
 │   ├── test_tasks.py                 # Task CRUD, FastMCP tools & bot commands (3 tests)
@@ -764,7 +772,12 @@ agenticai/
 | `GET` | `/api/academic/report/pdf` | Generates and streams official ReportLab PDF report | Dynamic Generator |
 | `GET` | `/api/learning/memories` | Lists active learned memories and tone preferences | Read-only |
 | `GET` | `/api/learning/combined-list` | Returns numbered 1-by-1 Reminders + Remembered items | Read-only |
-| `POST` | `/api/learning/reflect` | Triggers self-improvement reflection & conflict cleanup | Self-Adaptation |
+| `POST` | `/api/learning/reflect` | Triggers self-improvement reflection & RL consolidation | Self-Adaptation |
+| `GET` | `/api/learning/rl/status` | Contextual Bandit Q-values, Beta priors & win rate | Read-only |
+| `POST` | `/api/learning/rl/reward` | Records explicit RL reward (+1/-1) & updates Bandit Q-values | Feedback Loop |
+| `GET` | `/api/learning/rl/episodes` | Lists recent RL Experience Replay Buffer trajectories | Read-only |
+| `POST` | `/api/training/export-rl` | Exports DPO preference pairs & GRPO prompts for Unsloth RL | `VERIFICATION_SYNC_SECRET` |
+| `GET` | `/api/training/rl-dataset` | Streams DPO or GRPO RL dataset (`format=dpo\|grpo`) | Privacy Guard |
 | `POST` | `/api/learning/memories` | Teaches AI a new preference, fact, or style rule | Memory Store |
 | `DELETE`| `/api/learning/memories/{id}`| Deactivates an outdated memory rule | Soft Delete |
 | `POST` | `/api/learning/feedback` | Submits conversational feedback for instant adaptation | Feedback Loop |
@@ -808,9 +821,9 @@ uv run python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - **Web Dashboard**: [http://localhost:8000](http://localhost:8000)
 - **Interactive Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-### C. Running the Complete Automated Test Suite (131/131 Python + 5/5 Rust Cargo Tests)
+### C. Running the Complete Automated Test Suite (137/137 Python + 5/5 Rust Cargo Tests)
 
-The test suite thoroughly validates academic tracking, self-learning adaptation, Supabase cloud persistence, prompt injection defense (both Python and Rust DFA RegexSet), MeiyonGate routing/fallback/circuit-breakers/caching/budgets, multimodal Vision & Voice recognition (NVIDIA NIM Super-VL/Mistral/OCR + Gemini Speech-to-Text + Telegram/WhatsApp/Web mic), SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
+The test suite thoroughly validates academic tracking, self-learning adaptation, Two-Tier Reinforcement Learning (Contextual Bandit UCB1/Thompson Sampling, delayed rewards, GRPO/DPO training exports), Supabase cloud persistence, prompt injection defense (both Python and Rust DFA RegexSet), MeiyonGate routing/fallback/circuit-breakers/caching/budgets, multimodal Vision & Voice recognition (NVIDIA NIM Super-VL/Mistral/OCR + Gemini Speech-to-Text + Telegram/WhatsApp/Web mic), SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
 
 ```powershell
 $env:PYTHONIOENCODING="utf-8"
@@ -822,9 +835,9 @@ cd meiyongate && cargo test
 
 ```
 ============================= test session starts =============================
-collected 131 items
+collected 137 items
 tests/test_academic.py ... test_verification_rag.py  [100%]
-================================= 131 passed ==================================
+================================= 137 passed ==================================
 test result: ok. 5 passed; 0 failed (meiyongate cargo test)
 ```
 

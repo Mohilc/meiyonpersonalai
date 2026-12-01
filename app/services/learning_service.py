@@ -408,7 +408,7 @@ def _is_noisy_memory(m: LearnedMemory) -> bool:
 
 
 def get_clean_active_memories(limit: Optional[int] = None) -> List[LearnedMemory]:
-    """Returns deduplicated, high-signal active memories in priority order."""
+    """Returns deduplicated, high-signal active memories ranked by RL Q-score, confidence, and recency."""
     memories = list_active_memories()
     cleaned: List[LearnedMemory] = []
     seen = set()
@@ -420,9 +420,19 @@ def get_clean_active_memories(limit: Optional[int] = None) -> List[LearnedMemory
             continue
         seen.add(norm)
         cleaned.append(m)
-        if limit and len(cleaned) >= limit:
-            break
-    return cleaned
+
+    try:
+        from app.services import rl_service
+        q_map = rl_service.get_memory_q_scores()
+        if q_map:
+            cleaned.sort(
+                key=lambda m: (round(q_map.get(m.id, 0.5), 3), m.confidence_score, m.updated_at),
+                reverse=True,
+            )
+    except Exception:
+        pass
+
+    return cleaned[:limit] if limit else cleaned
 
 
 def compile_learned_prompt_instructions(max_rules: int = 12) -> str:
@@ -684,6 +694,13 @@ def run_self_improvement_cycle() -> Dict[str, Any]:
     _notify_agent_memory_changed()
     active_after = len(get_clean_active_memories())
 
+    rl_summary: Dict[str, Any] = {}
+    try:
+        from app.services import rl_service
+        rl_summary = rl_service.consolidate_rl_learnings()
+    except Exception:
+        pass
+
     try:
         from app.services import audit_service
         audit_service.log_audit(
@@ -696,6 +713,7 @@ def run_self_improvement_cycle() -> Dict[str, Any]:
                 "conflicts_resolved": conflicts_resolved,
                 "new_insights": new_insights,
                 "active_rules_count": active_after,
+                "rl_consolidation": rl_summary,
             },
             status="SUCCESS",
         )
@@ -710,6 +728,7 @@ def run_self_improvement_cycle() -> Dict[str, Any]:
         "conflicts_resolved": conflicts_resolved,
         "new_insights_learned": new_insights,
         "active_rules_count": active_after,
+        "rl_consolidation": rl_summary,
     }
 
 

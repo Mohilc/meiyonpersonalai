@@ -14,6 +14,9 @@ from app.services.training import (
     convert_to_alpaca,
     convert_to_sharegpt,
     convert_to_llama3_text,
+    export_rl_datasets,
+    build_dpo_preference_dataset,
+    build_grpo_dataset,
     SUPPORTED_BASE_MODELS,
     DEFAULT_BASE_MODEL
 )
@@ -114,3 +117,32 @@ def download_dataset(
     elif format == "sharegpt":
         return JSONResponse(content=convert_to_sharegpt(samples))
     return JSONResponse(content=convert_to_llama3_text(samples))
+
+
+@router.post("/export-rl")
+def trigger_rl_dataset_export(
+    include_live_db: bool = Query(True, description="Include sanitized SQLite RL replay episodes"),
+    x_sync_secret: Optional[str] = Header(None),
+):
+    """Exports DPO preference pairs and GRPO verifiable prompts for Unsloth reinforcement fine-tuning."""
+    _verify_training_secret(x_sync_secret)
+    try:
+        res = export_rl_datasets(include_live_db=include_live_db)
+        return {"success": True, **res}
+    except Exception as e:
+        logger.error("RL dataset export error: %s", str(e))
+        raise HTTPException(status_code=500, detail="Failed to export RL datasets.")
+
+
+@router.get("/rl-dataset")
+def download_rl_dataset(
+    format: str = Query("dpo", enum=["dpo", "grpo"]),
+    include_live_db: bool = Query(False, description="Include SQLite RL trajectories (requires x-sync-secret)"),
+    x_sync_secret: Optional[str] = Header(None),
+):
+    """Downloads DPO preference pairs or GRPO verifiable RL prompts."""
+    if include_live_db:
+        _verify_training_secret(x_sync_secret)
+    if format == "grpo":
+        return JSONResponse(content=build_grpo_dataset(include_live_db=include_live_db, sanitize_pii=True))
+    return JSONResponse(content=build_dpo_preference_dataset(include_live_db=include_live_db, sanitize_pii=True))

@@ -89,3 +89,40 @@ class UnslothTrainingConfig:
             "export_gguf_quantization": self.export_gguf_quantization,
             "hub_model_id": self.hub_model_id
         }
+
+
+@dataclass
+class RLTrainingConfig:
+    """Hyperparameters for Unsloth + TRL Reinforcement Learning (GRPO / DPO)."""
+    method: str = "grpo"  # "grpo" (Group Relative Policy Optimization) or "dpo"
+    base_model_name: str = DEFAULT_BASE_MODEL
+    max_seq_length: int = 2048
+    max_prompt_length: int = 512
+    max_completion_length: int = 384
+    load_in_4bit: bool = True
+    lora_r: int = 16
+    lora_alpha: int = 16
+    beta: float = 0.08             # KL penalty preventing policy drift/collapse
+    num_generations: int = 4       # GRPO rollouts sampled per prompt
+    learning_rate: float = 5e-6
+    per_device_train_batch_size: int = 1
+    gradient_accumulation_steps: int = 4
+    max_steps: int = 80
+    warmup_ratio: float = 0.1
+    weight_decay: float = 0.02
+    optim: str = "adamw_8bit"
+    seed: int = 3407
+    output_dir: str = "outputs/meiyon_rl"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "method": self.method,
+            "base_model_name": self.base_model_name,
+            "beta": self.beta,
+            "num_generations": self.num_generations,
+            "learning_rate": self.learning_rate,
+            "max_steps": self.max_steps,
+            "max_prompt_length": self.max_prompt_length,
+            "max_completion_length": self.max_completion_length,
+            "output_dir": self.output_dir,
+        }

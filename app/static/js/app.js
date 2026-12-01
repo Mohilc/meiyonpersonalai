@@ -187,6 +187,7 @@ const elements = {
   cfgLinkedinCookie: document.getElementById('cfg-linkedin-cookie'),
 
   // Multimodal Vision & Voice Assistant
+  mmRlBadge: document.getElementById('mm-rl-badge'),
   mmStatusBadge: document.getElementById('mm-status-badge'),
   mmChatLog: document.getElementById('mm-chat-log'),
   mmAttachmentBar: document.getElementById('mm-attachment-bar'),
@@ -331,11 +332,22 @@ async function initApp() {
       loadCommunications(),
       loadReminders(),
       loadApprovals(),
-      loadSystemInfo()
+      loadSystemInfo(),
+      loadRlStatusBadge()
     ]);
 
   } catch (err) {
     console.error("Initialization error:", err);
+  }
+}
+
+async function loadRlStatusBadge() {
+  if (!elements.mmRlBadge) return;
+  try {
+    const st = await api.get('/api/learning/rl/status');
+    elements.mmRlBadge.textContent = `🧠 RL: ${st.total_episodes || 0} ep • ${st.positive_win_rate_pct || 0}% win`;
+  } catch {
+    elements.mmRlBadge.textContent = '🧠 RL: Ready';
   }
 }
 
@@ -1663,6 +1675,43 @@ function _appendMmBubble(role, text, metaNote = '') {
   const body = document.createElement('div');
   body.textContent = text;
   wrap.appendChild(body);
+
+  if (role === 'assistant') {
+    const rlRow = document.createElement('div');
+    rlRow.style.display = 'flex';
+    rlRow.style.gap = '0.4rem';
+    rlRow.style.marginTop = '0.4rem';
+    rlRow.style.alignItems = 'center';
+
+    const makeRewardBtn = (label, val) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary btn-sm';
+      btn.style.padding = '0.15rem 0.45rem';
+      btn.style.fontSize = '0.72rem';
+      btn.textContent = label;
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          await api.post('/api/learning/rl/reward', {
+            reward: val,
+            reward_source: val > 0 ? 'WEB_UI_THUMBS_UP' : 'WEB_UI_THUMBS_DOWN',
+            session_id: 'web-dashboard'
+          });
+          btn.textContent = val > 0 ? '🧠 +1 Learned' : '🧠 Adjusted';
+          loadRlStatusBadge();
+        } catch {
+          btn.disabled = false;
+        }
+      });
+      return btn;
+    };
+
+    rlRow.appendChild(makeRewardBtn('👍 Good', 0.9));
+    rlRow.appendChild(makeRewardBtn('👎 Fix', -0.9));
+    wrap.appendChild(rlRow);
+  }
+
   elements.mmChatLog.appendChild(wrap);
   elements.mmChatLog.scrollTop = elements.mmChatLog.scrollHeight;
 }
@@ -1725,6 +1774,7 @@ async function sendMultimodalChat() {
     if (data.vision_summary) notes.push('👁️ Vision Recognized');
     _appendMmBubble('assistant', data.reply || 'Done.', notes.join(' • '));
     loadAllData();
+    loadRlStatusBadge();
   } catch (err) {
     _appendMmBubble('assistant', `⚠️ Error: ${err.message}`);
   } finally {

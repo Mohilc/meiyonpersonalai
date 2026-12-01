@@ -846,6 +846,16 @@ def run_agent(
     if not clean_prompt:
         return None
 
+    from app.services import rl_service
+
+    # 0. Backpropagate implicit delayed reward from follow-up turn ("thanks" / "wrong") to previous episode
+    try:
+        imp = rl_service.infer_implicit_reward(clean_prompt)
+        if imp:
+            rl_service.apply_delayed_reward(reward=imp[0], reward_source=imp[1], session_id=session_id)
+    except Exception as e:
+        logger.debug("RL implicit reward hook notice: %s", str(e))
+
     # 1. Automatically persist any shared preferences/facts/schedules cleanly
     try:
         learned = learning_service.extract_learnings_from_user_text(clean_prompt)
@@ -854,7 +864,7 @@ def run_agent(
     except Exception as e:
         logger.debug("Agent auto-learning extraction notice: %s", str(e))
 
-    # 2. Resolve multi-turn history (persistent DB fallback if caller didn't supply one)
+    # 2. Resolve multi-turn history and select Contextual Bandit behavioral policy
     effective_history = (
         conversation_history
         if conversation_history is not None
@@ -863,6 +873,9 @@ def run_agent(
 
     runtime_ctx = _build_dynamic_runtime_context()
     requires_tool = _needs_mandatory_tool_call(clean_prompt)
+    bucket = rl_service.classify_context_bucket(clean_prompt, platform=platform)
+    policy = rl_service.select_policy_action(bucket, explore=True)
+    rl_directive = rl_service.format_rl_policy_directive(policy)
 
     for use_reasoning in (False, True):
         agent = get_agent_instance(use_reasoning_model=use_reasoning)
@@ -871,7 +884,7 @@ def run_agent(
 
         try:
             messages: List[Any] = [
-                ("system", f"Channel: {platform.upper()}\n\n{runtime_ctx}")
+                ("system", f"Channel: {platform.upper()}\n\n{runtime_ctx}\n\n{rl_directive}")
             ]
             for turn in effective_history[-6:]:
                 role = turn.get("role", "user")
@@ -887,17 +900,54 @@ def run_agent(
 
             result = agent.invoke({"messages": messages})
             reply = _extract_agent_reply(result)
-            if not use_reasoning and requires_tool and not _used_tool_calls(result):
+            used_tools = _used_tool_calls(result)
+            if not use_reasoning and requires_tool and not used_tools:
                 logger.info("Fast model skipped mandatory tool call; escalating to reasoning model.")
                 continue
             if reply:
                 if conversation_history is None:
                     save_agent_conversation_turn(session_id, clean_prompt, reply)
+                try:
+                    exec_r = rl_service.shape_execution_reward(
+                        requires_tool=requires_tool,
+                        used_tools=used_tools,
+                        escalated=use_reasoning,
+                        reply_len=len(reply),
+                    )
+                    rl_service.record_episode(
+                        session_id=session_id,
+                        platform=platform,
+                        context_bucket=bucket,
+                        action_name=policy["action_name"],
+                        prompt_text=clean_prompt,
+                        response_text=reply,
+                        initial_reward=exec_r,
+                        model_used="meiyon-reasoning" if use_reasoning else "meiyon-auto",
+                        used_tools=used_tools,
+                        reward_source="EXECUTION",
+                    )
+                except Exception as rl_err:
+                    logger.debug("RL episode log skip: %s", str(rl_err))
                 return reply
         except Exception as e:
             logger.warning("LangChain agent attempt (reasoning=%s) notice: %s", use_reasoning, str(e))
             continue
 
+    try:
+        rl_service.record_episode(
+            session_id=session_id,
+            platform=platform,
+            context_bucket=bucket,
+            action_name=policy["action_name"],
+            prompt_text=clean_prompt,
+            response_text="",
+            initial_reward=-0.6,
+            model_used="failed",
+            used_tools=False,
+            reward_source="EXECUTION_FAILURE",
+        )
+    except Exception:
+        pass
     return None
 
 

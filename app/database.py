@@ -258,6 +258,44 @@ def init_db():
             content TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS rl_policy_arms (
+            context_bucket TEXT NOT NULL,
+            action_name TEXT NOT NULL,
+            alpha REAL NOT NULL DEFAULT 1.0,
+            beta REAL NOT NULL DEFAULT 1.0,
+            pulls INTEGER NOT NULL DEFAULT 0,
+            total_reward REAL NOT NULL DEFAULT 0.0,
+            mean_reward REAL NOT NULL DEFAULT 0.0,
+            ema_q REAL NOT NULL DEFAULT 0.0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (context_bucket, action_name)
+        );
+
+        CREATE TABLE IF NOT EXISTS rl_episodes (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            context_bucket TEXT NOT NULL,
+            action_name TEXT NOT NULL,
+            model_used TEXT NOT NULL DEFAULT '',
+            used_tools INTEGER NOT NULL DEFAULT 0,
+            prompt_text TEXT NOT NULL,
+            response_text TEXT NOT NULL,
+            reward REAL NOT NULL DEFAULT 0.0,
+            reward_source TEXT NOT NULL DEFAULT 'EXECUTION',
+            advantage REAL NOT NULL DEFAULT 0.0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS rl_memory_scores (
+            memory_id TEXT PRIMARY KEY,
+            pulls INTEGER NOT NULL DEFAULT 0,
+            positive_rewards REAL NOT NULL DEFAULT 0.0,
+            negative_rewards REAL NOT NULL DEFAULT 0.0,
+            q_score REAL NOT NULL DEFAULT 0.5,
+            updated_at TEXT NOT NULL
+        );
         """)
 
         # Migration: Add external_id to email_messages if upgrading existing db

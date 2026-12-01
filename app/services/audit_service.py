@@ -122,9 +122,21 @@ def decide_approval(approval_id: str, decision: ApprovalDecision) -> Optional[Ap
                 settings.AUTONOMY_MODE,
                 now_iso
             ))
-        return get_approval(approval_id)
+        updated = get_approval(approval_id)
     finally:
         conn.close()
+
+    try:
+        from app.services import rl_service
+        reward_val = 0.85 if decision.decision == ApprovalStatusEnum.APPROVED else -0.85
+        rl_service.apply_delayed_reward(
+            reward=reward_val,
+            reward_source=f"HITL_{decision.decision.value}",
+            context_bucket="outbound_comms",
+        )
+    except Exception:
+        pass
+    return updated
 
 def list_approvals(status: Optional[str] = None) -> List[ApprovalRequest]:
     """Lists approval requests."""

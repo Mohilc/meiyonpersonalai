@@ -17,10 +17,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from app.services.training.training_config import (
     UnslothTrainingConfig,
+    RLTrainingConfig,
     SUPPORTED_BASE_MODELS,
     DEFAULT_BASE_MODEL,
 )
 from app.services.training.dataset_generator import export_dataset_files, get_dataset_statistics
+from app.services.training.rl_trainer import (
+    export_rl_datasets,
+    grpo_reward_tool_grounding,
+    grpo_reward_concise_human,
+    grpo_reward_safety_guard,
+    grpo_reward_format_accuracy,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("UnslothTrainer")
@@ -265,15 +273,133 @@ def run_training_pipeline(
     }
 
 
+def run_rl_training_pipeline(
+    rl_config: RLTrainingConfig = None,
+    output_dataset_dir: Path = None,
+    include_live_db: bool = True,
+):
+    """Executes Unsloth Reinforcement Learning fine-tuning (`dpo` or `grpo`) with verifiable rewards."""
+    cfg = rl_config or RLTrainingConfig()
+    env = check_gpu_environment()
+    method = cfg.method.lower().strip()
+
+    rl_files = export_rl_datasets(target_dir=output_dataset_dir, include_live_db=include_live_db)
+    print("=" * 70)
+    print(f"🧠 MEIYON REINFORCEMENT LEARNING PIPELINE ({method.upper()} + Unsloth/TRL)")
+    print("=" * 70)
+    print(f"Base Model: {cfg.base_model_name} | Beta (KL): {cfg.beta} | LR: {cfg.learning_rate}")
+    print(f"Exported RL Data: {rl_files['dpo_pairs_count']} DPO pairs | {rl_files['grpo_prompts_count']} GRPO prompts")
+
+    if not env["cuda_available"] or not env["unsloth_installed"]:
+        sample_rewards = grpo_reward_tool_grounding(
+            ["Action: `verify_company_details(company_name=\"Acme\")`", "Maybe it is fine"],
+            expected_tool=["verify_company_details", "verify_company_details"],
+        )
+        print(f"✅ CPU RL Dry-Run Passed (sample GRPO tool rewards={sample_rewards}). Run on GPU/Colab to train LoRA weights.")
+        return {
+            "status": "dry_run_passed",
+            "method": method,
+            "rl_files": rl_files,
+            "sample_grpo_rewards": sample_rewards,
+        }
+
+    from unsloth import FastLanguageModel, PatchDPOTrainer
+    from datasets import load_dataset
+
+    if method == "dpo":
+        PatchDPOTrainer()
+    model, tokenizer = FastLanguageModel.from_pretrained(
+        model_name=cfg.base_model_name,
+        max_seq_length=cfg.max_seq_length,
+        dtype=None,
+        load_in_4bit=cfg.load_in_4bit,
+    )
+    model = FastLanguageModel.get_peft_model(
+        model,
+        r=cfg.lora_r,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        lora_alpha=cfg.lora_alpha,
+        lora_dropout=0.0,
+        bias="none",
+        use_gradient_checkpointing="unsloth",
+        random_state=cfg.seed,
+    )
+
+    if method == "dpo":
+        from trl import DPOConfig, DPOTrainer
+        ds = load_dataset("json", data_files=rl_files["dpo_file"], split="train")
+        trainer = DPOTrainer(
+            model=model,
+            ref_model=None,
+            tokenizer=tokenizer,
+            train_dataset=ds,
+            beta=cfg.beta,
+            max_length=cfg.max_seq_length,
+            max_prompt_length=cfg.max_prompt_length,
+            args=DPOConfig(
+                per_device_train_batch_size=cfg.per_device_train_batch_size,
+                gradient_accumulation_steps=cfg.gradient_accumulation_steps,
+                learning_rate=cfg.learning_rate,
+                max_steps=cfg.max_steps,
+                optim=cfg.optim,
+                output_dir=cfg.output_dir,
+            ),
+        )
+    else:
+        from trl import GRPOConfig, GRPOTrainer
+        ds = load_dataset("json", data_files=rl_files["grpo_file"], split="train")
+        trainer = GRPOTrainer(
+            model=model,
+            processing_class=tokenizer,
+            reward_funcs=[
+                grpo_reward_tool_grounding,
+                grpo_reward_concise_human,
+                grpo_reward_safety_guard,
+                grpo_reward_format_accuracy,
+            ],
+            train_dataset=ds,
+            args=GRPOConfig(
+                learning_rate=cfg.learning_rate,
+                num_generations=cfg.num_generations,
+                max_prompt_length=cfg.max_prompt_length,
+                max_completion_length=cfg.max_completion_length,
+                beta=cfg.beta,
+                per_device_train_batch_size=cfg.per_device_train_batch_size,
+                gradient_accumulation_steps=cfg.gradient_accumulation_steps,
+                max_steps=cfg.max_steps,
+                optim=cfg.optim,
+                output_dir=cfg.output_dir,
+            ),
+        )
+
+    trainer.train()
+    eval_report = evaluate_heldout_accuracy(model, tokenizer, FastLanguageModel)
+    out_path = Path(cfg.output_dir) / f"meiyon_{method}_lora"
+    model.save_pretrained(str(out_path))
+    tokenizer.save_pretrained(str(out_path))
+    return {"status": "success", "method": method, "lora_path": str(out_path), "eval_report": eval_report}
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Meiyon Unsloth AI Fine-Tuning Pipeline")
+    parser = argparse.ArgumentParser(description="Meiyon Unsloth AI Fine-Tuning & RL Pipeline")
+    parser.add_argument("--mode", choices=["sft", "dpo", "grpo"], default="sft")
     parser.add_argument("--model", choices=list(SUPPORTED_BASE_MODELS.keys()), default="llama-3.2-3b")
     parser.add_argument("--max-steps", type=int, default=60)
     parser.add_argument("--include-live-db", action="store_true")
     args = parser.parse_args()
 
+    model_id = SUPPORTED_BASE_MODELS.get(args.model, DEFAULT_BASE_MODEL)
+    if args.mode in ("dpo", "grpo"):
+        rl_cfg = RLTrainingConfig(
+            method=args.mode,
+            base_model_name=model_id,
+            max_steps=max(10, args.max_steps),
+        )
+        run_rl_training_pipeline(rl_cfg, include_live_db=args.include_live_db)
+        return
+
     cfg = UnslothTrainingConfig(
-        base_model_name=SUPPORTED_BASE_MODELS.get(args.model, DEFAULT_BASE_MODEL),
+        base_model_name=model_id,
         max_steps=max(10, args.max_steps)
     )
     run_training_pipeline(cfg, include_live_db=args.include_live_db)

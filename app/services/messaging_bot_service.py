@@ -94,6 +94,37 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
     profile = profile_service.get_profile()
 
     # 2. Executive Commands Routing
+    if cmd in ("/good", "/thumbsup", "👍"):
+        from app.services import rl_service
+        sess = f"{platform}_{sender_id}"
+        res = rl_service.apply_delayed_reward(reward=0.9, reward_source=f"{platform.upper()}_THUMBS_UP", session_id=sess)
+        if not res:
+            res = rl_service.apply_delayed_reward(reward=0.9, reward_source=f"{platform.upper()}_THUMBS_UP", context_bucket="conversational")
+        return f"🧠👍 Positive reinforcement (+0.90) recorded for `{res.get('action_name', 'concise_direct')}` in `{res.get('context_bucket', 'conversational')}`! I'll keep leaning into this style."
+
+    if cmd in ("/bad", "/thumbsdown", "👎"):
+        from app.services import rl_service
+        sess = f"{platform}_{sender_id}"
+        res = rl_service.apply_delayed_reward(reward=-0.9, reward_source=f"{platform.upper()}_THUMBS_DOWN", session_id=sess)
+        if not res:
+            res = rl_service.apply_delayed_reward(reward=-0.9, reward_source=f"{platform.upper()}_THUMBS_DOWN", context_bucket="conversational")
+        return f"🧠👎 Negative reinforcement (-0.90) logged for `{res.get('action_name', 'concise_direct')}` — shifting exploration toward better strategies next turn."
+
+    if cmd in ("/rl", "/rl_stats", "rl status"):
+        from app.services import rl_service
+        st = rl_service.get_rl_status()
+        lines = [
+            "🧠 *Meiyon Reinforcement Learning Status:*",
+            f"• *Algorithm:* `{st['algorithm']}`",
+            f"• *Replay Episodes:* `{st['total_episodes']}` | *Positive Win Rate:* `{st['positive_win_rate_pct']}%` | *Mean Reward:* `{st['mean_reward']}`",
+            "\n*Leading Strategy per Context:*",
+        ]
+        for bucket, arms in st["context_policies"].items():
+            top = arms[0] if arms else {}
+            if top:
+                lines.append(f"  • `{bucket}` → `{top['action_name']}` (EMA Q=`{top['ema_q']}`, pulls=`{top['pulls']}`)")
+        return "\n".join(lines)
+
     if cmd in ("/status", "/diag", "/health", "status", "health"):
         import threading
         threads = [t.name for t in threading.enumerate()]
@@ -1209,7 +1240,8 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             ai_response = agent_service.run_agent(
                 prompt=clean_text,
                 conversation_history=history,
-                platform=platform
+                platform=platform,
+                session_id=f"{platform}_{sender_id}",
             )
     except Exception as e:
         logger.warning("LangChain agent execution fell back to LLM completion: %s", str(e))
