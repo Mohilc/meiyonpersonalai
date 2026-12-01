@@ -20,7 +20,7 @@ license: mit
 
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![LangChain](https://img.shields.io/badge/LangChain-Agentic%20AI%20%7C%2012%20Tools-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white)](https://langchain.com)
+[![LangChain](https://img.shields.io/badge/LangChain-Agentic%20AI%20%7C%2031%20Tools-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white)](https://langchain.com)
 [![Zapier MCP](https://img.shields.io/badge/Zapier%20MCP-Gmail%20%7C%20LinkedIn%20%7C%20Tasks-FF4F00?style=for-the-badge&logo=zapier&logoColor=white)](https://zapier.com)
 [![FastMCP](https://img.shields.io/badge/FastMCP-2.3.0-6366F1?style=for-the-badge&logo=anthropic&logoColor=white)](https://modelcontextprotocol.io)
 [![Supabase](https://img.shields.io/badge/Supabase-Cloud%20Storage%20%26%20Persistence-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white)](https://supabase.com)
@@ -28,7 +28,7 @@ license: mit
 [![Academic Tracker](https://img.shields.io/badge/Academic%20Tracker-Attendance%20%7C%20Absences%20%7C%20PDF-EC4899?style=for-the-badge&logo=adobeacrobatreader&logoColor=white)](https://github.com/Mohilc/meiyonpersonalai)
 [![NVIDIA NIM](https://img.shields.io/badge/NVIDIA%20NIM-DiffusionGemma%20%7C%20Nemotron%20OCR%20v2-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://build.nvidia.com)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Mode-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://sqlite.org)
-[![Tests Passing](https://img.shields.io/badge/Tests-79%20Passed%20(100%25)-10B981?style=for-the-badge&logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests Passing](https://img.shields.io/badge/Tests-143%20Python%20%2B%205%20Rust-10B981?style=for-the-badge&logo=pytest&logoColor=white)](https://pytest.org)
 [![Telegram Bot](https://img.shields.io/badge/Telegram-@Meiyon__ai__bot-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/Meiyon_ai_bot)
 [![WhatsApp Chat](https://img.shields.io/badge/WhatsApp-Twilio%20API-25D366?style=for-the-badge&logo=whatsapp&logoColor=white)](https://twilio.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
@@ -72,7 +72,7 @@ The Personal AI Manager features a high-performance Dark Glassmorphism interface
    - [A. Interactive Command Matrix](#a-interactive-command-matrix)
    - [B. Two-Way Multi-Turn Dialogue & Persona Continuity](#b-two-way-multi-turn-dialogue--persona-continuity)
 11. [Cybersecurity & Threat Defense System](#11-cybersecurity--threat-defense-system)
-12. [EmailAI Verification RAG (Google Drive & Supabase pgvector)](#12-emailai-verification-rag-google-drive--supabase-pgvector)
+12. [EmailAI Verification RAG & Hybrid RAG + JEV](#12-emailai-verification-rag--hybrid-rag--jev)
 13. [Custom Model Fine-Tuning with Unsloth AI](#13-custom-model-fine-tuning-with-unsloth-ai)
 14. [Autonomous Link & Form Autofill Engine](#14-autonomous-link--form-autofill-engine)
 15. [Complete Repository Structure](#15-complete-repository-structure)
@@ -337,7 +337,7 @@ flowchart TD
     AgentOrchestrator -->|"Multi-Step Synthesis"| FinalResponse["Empathetic, Actionable Human Response"]
 ```
 
-### The 12 Agentic Tools:
+### The 31 Agentic Tools (Highlights):
 | Tool Name | Domain | Capability |
 | :--- | :--- | :--- |
 | `get_college_attendance` | Academic | Overall %, subject breakdown, 75% alerts & classes needed |
@@ -347,11 +347,22 @@ flowchart TD
 | `list_scheduled_tasks`   | Tasks    | Retrieve active commitments with priority tags (`P1`–`P4`) |
 | `add_task_commitment`    | Tasks    | Add task (synced with SQLite WAL & Zapier Tasks MCP) |
 | `complete_task_commitment`| Tasks   | Mark task completed by ID or 8-char prefix |
-| `search_google_web`      | Intel    | Live Google search via SerpApi for facts, news, and research |
-| `get_recent_inbox_emails`| Comms    | Live Gmail triage via Zapier Mail MCP & high-speed IMAP |
+| `search_google_web` / `verify_company_details` | Intel | Live Google search & company legitimacy checks via SerpApi + DNS |
+| `get_recent_inbox_emails`| Comms    | Live Gmail triage (`sync_live=True`) via IMAP/Zapier MCP with UTC sorting & JEV risk tags |
+| `read_specific_email`    | Comms    | Fetch full inbox email body & sender metadata by ID, index, or subject with JEV check |
+| `send_email_message` / `stage_incoming_email_reply` | Comms | Direct Gmail SMTP mail send & HITL reply staging |
+| `check_linkedin_inbox` / `get_linkedin_profile_info` | LinkedIn | Scrape live LinkedIn inbox & connection invitations with honest `AUTH_REQUIRED` status |
+| `publish_linkedin_post` / `send_linkedin_connection_invite` | LinkedIn | Publish feed updates & stage connection invites |
+| `rag_jev_knowledge_search` | RAG+JEV | Hybrid Dense+Lexical RRF search + 3-Axis Joint Evidence Verification across Inbox, LinkedIn, Memories, Tasks & Jobs |
+| `verify_sender_security_context` | Security | Fast allowlist/scam check via Verification RAG vector index |
 | `get_executive_briefing` | Strategy | Fetch daily top 3 priorities, overdue items & advice |
 | `remember_user_rule`     | Memory   | Persist habits, tone preferences, or rules permanently |
 | `get_learned_memories`   | Memory   | Query all active self-learned rules from SQLite WAL |
+| `list_reminders_and_memories` | Memory | Unified numbered 1-by-1 list of active reminders and learned rules |
+| `reflect_and_improve_self` | RL/Self | Run reflection consolidation & RL memory ranking cleanup |
+| `schedule_reminder` / `list_upcoming_reminders` / `snooze_active_reminder` / `dismiss_active_reminder` | Reminders | Natural-time proactive reminders & controls |
+| `autofill_link_or_form`  | Career   | Parse & autofill ATS/Google Forms with bookmarklet & Playwright export |
+| `see_and_recognize_image` / `recognize_voice_message` | Multimodal | NVIDIA Super-VL + Nemotron OCR vision & Gemini/Whisper speech recognition |
 
 ---
 
@@ -460,7 +471,21 @@ When you speak to Meiyon without slash commands, the system activates a warm, co
 
 ---
 
-## 12. EmailAI Verification RAG (Google Drive & Supabase pgvector)
+## 12. EmailAI Verification RAG & Hybrid RAG + JEV
+
+Meiyon combines **EmailAI Verification RAG** (Google Drive + Supabase pgvector allowlists/scam patterns) with a multi-source **Hybrid RAG + Joint Evidence Verification (`RAG + JEV`)** engine (`app/services/rag_jev_service.py`) that grounds every agent reply, email inbox read, LinkedIn check, and Telegram/WhatsApp `/rag` or `/jev` lookup in verifiable evidence.
+
+### Hybrid RAG + JEV Architecture (`app/services/rag_jev_service.py`):
+- **6-Source Corpus Collection (`collect_rag_corpus`)**: Indexes **live synced Gmail Inbox**, **LinkedIn interactions**, **active Tasks**, **Reminders**, **tracked Jobs**, and **learned Memories** alongside **Verification RAG (`verification_rag`)**.
+- **Hybrid Reciprocal Rank Fusion (`retrieve_rag_context`)**: Combines 128-dim normalized word-unigram + char-trigram cosine similarity with weighted lexical overlap via **Reciprocal Rank Fusion (RRF)** (`rrf = 1/(60+vec_rank) + 1/(60+lex_rank)`).
+- **3-Axis Joint Evidence Verification (`joint_evidence_verify`)**:
+  1. **Axis 1 (RAG Grounding)**: Cross-source citation overlap score (`rag_grounding_score`).
+  2. **Axis 2 (Security & Trust)**: Prompt-injection sanitizer + Verification RAG sender/domain allowlist & scam-trigger check (`security_trust_score`).
+  3. **Axis 3 (Optional Live Google/DNS Verify)**: External domain legitimacy verification when `verify_external=True`.
+  - Produces structured verdicts (`VERIFIED`, `GROUNDED_HIGH`, `CAUTIOUS_UNVERIFIED`, `SUSPICIOUS_OR_RISK`, `NO_EVIDENCE`) with score capping (`<= 0.30`) on injection or high-risk phishing flags.
+- **Live Mail Inbox & LinkedIn Session Reliability**:
+  - `mcp_servers/gmail_server.py` & `app/services/communication_service.py` normalize mixed-timezone RFC-2822 & ISO dates to **UTC** and sort chronologically newest-first, while `agent_service.get_recent_inbox_emails` & `messaging_bot_service` sync live (`sync_live=True`) before answering inbox queries.
+  - `mcp_servers/linkedin_server.py` scrapes live `/messaging/` & `/mynetwork/invitation-manager/received/` via Playwright when configured, surfaces explicit `AUTH_REQUIRED` errors instead of silent fake sandbox messages if the `li_at` cookie expires, and supports 1-click **Interactive Browser Login** (`POST /api/communication/linkedin/refresh-session`) to capture and persist a fresh `li_at` cookie.
 
 Meiyon includes a non-destructive, high-speed document verification engine connecting **Google Drive** (knowledge repository) with **Supabase pgvector** (sub-millisecond vector index) to verify incoming emails, evaluate recruiter credibility, and detect employment fraud.
 
@@ -640,6 +665,7 @@ agenticai/
 │   │   ├── messaging_bot_service.py  # High-speed Telegram & WhatsApp photo, voice & text dispatcher
 │   │   ├── multimodal_service.py     # Vision (VL + OCR) & Voice (Speech-to-Text) perception engine
 │   │   ├── profile_service.py        # Profile persistence
+│   │   ├── rag_jev_service.py        # Hybrid Dense+Lexical RRF RAG & 3-Axis JEV engine
 │   │   ├── reminder_service.py       # Background scheduler & alert delivery
 │   │   ├── resume_service.py         # ATS tailoring & application tracking
 │   │   ├── rl_service.py             # Contextual Bandit (UCB1/Thompson), delayed reward & RL replay
@@ -710,7 +736,7 @@ agenticai/
 │       └── train_unsloth.py          # Standalone Unsloth training script
 ├── sql/                              # Database Schemas & Migrations
 │   └── create_verification_vectors.sql # Standalone Supabase pgvector table DDL
-├── tests/                            # Automated Pytest Suite (137/137 Python + 5/5 Rust Cargo Tests)
+├── tests/                            # Automated Pytest Suite (143/143 Python + 5/5 Rust Cargo Tests)
 │   ├── test_academic.py              # Attendance, absence, assignment & PDF tests (5 tests)
 │   ├── test_agent.py                 # LangChain reasoning, company verify, mail, LinkedIn, reminders & memory tests (12 tests)
 │   ├── test_api.py                   # REST endpoint, security & backdoor tests (6 tests)
@@ -727,6 +753,7 @@ agenticai/
 │   ├── test_model_training.py        # Unsloth dataset, quality & auth tests (11 tests)
 │   ├── test_multimodal.py            # Vision recognition, Voice speech-to-text & media webhooks (7 tests)
 │   ├── test_prompts.py               # Executive prompts & HITL protocol tests (10 tests)
+│   ├── test_rag_jev_and_comms.py     # Hybrid RAG+JEV, live Gmail UTC sort & LinkedIn auth/scraper tests (6 tests)
 │   ├── test_reminders.py             # Reminder delivery & snooze tests (1 test)
 │   ├── test_rl.py                    # Contextual Bandit, delayed rewards, GRPO/DPO & RL API tests (6 tests)
 │   ├── test_search.py                # Live web search & research tests (6 tests)
@@ -752,6 +779,8 @@ agenticai/
 | `POST` | `/api/communication/agent/chat/multimodal` | Unified Text + Image + Voice agent chat endpoint | SSRF, Size & Injection Guards |
 | `POST` | `/api/communication/emails/send` | Direct Gmail SMTP outbound mail dispatch | CRLF & Injection Guard |
 | `POST` | `/api/communication/linkedin/publish` | Direct LinkedIn feed publishing (`li_at` Chrome/Zapier) | Session Auth Verified |
+| `POST` | `/api/communication/mcp/config` | Runtime & `.env`-persisted Gmail/LinkedIn/Zapier MCP credential updater | `li_at` Cookie Normalization |
+| `POST` | `/api/communication/linkedin/refresh-session` | Interactive desktop browser login to capture a fresh LinkedIn `li_at` cookie | Audit Logged |
 | `POST` | `/api/autofill/fill` | End-to-end form autofill, answer synthesis & bookmarklet | Staged for Review |
 | `POST` | `/api/autofill/parse` | Inspects form URL / HTML and extracts interactive fields | Read-only |
 | `POST` | `/api/autofill/execute` | Executes SSRF-guarded Playwright fill with screenshot verification | Browser Automation |
@@ -763,6 +792,8 @@ agenticai/
 | `POST` | `/api/verification/sync-drive` | Triggers Google Drive sync into Supabase pgvector | `VERIFICATION_SYNC_SECRET` |
 | `POST` | `/api/verification/verify` | Live message verification against Supabase pgvector | Fast Sub-Millisecond |
 | `GET` | `/api/verification/status` | Verification RAG vector store health and stats | Read-only |
+| `POST` | `/api/verification/rag-jev` | Hybrid RRF RAG retrieval + 3-Axis Joint Evidence Verification | Injection & Scam Capped |
+| `GET` | `/api/verification/rag-jev/stats` | Indexed cross-source RAG+JEV document counts | Read-only |
 | `GET` | `/api/academic/attendance/summary` | Overall and subject-wise attendance percentages | Read-only |
 | `POST` | `/api/academic/attendance/mark` | Logs class attendance (PRESENT / ABSENT) with notes | Ledger Write |
 | `GET` | `/api/academic/attendance/absences` | Detailed absence history with notes and timestamps | Read-only |
@@ -821,9 +852,9 @@ uv run python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - **Web Dashboard**: [http://localhost:8000](http://localhost:8000)
 - **Interactive Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-### C. Running the Complete Automated Test Suite (137/137 Python + 5/5 Rust Cargo Tests)
+### C. Running the Complete Automated Test Suite (143/143 Python + 5/5 Rust Cargo Tests)
 
-The test suite thoroughly validates academic tracking, self-learning adaptation, Two-Tier Reinforcement Learning (Contextual Bandit UCB1/Thompson Sampling, delayed rewards, GRPO/DPO training exports), Supabase cloud persistence, prompt injection defense (both Python and Rust DFA RegexSet), MeiyonGate routing/fallback/circuit-breakers/caching/budgets, multimodal Vision & Voice recognition (NVIDIA NIM Super-VL/Mistral/OCR + Gemini Speech-to-Text + Telegram/WhatsApp/Web mic), SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
+The test suite thoroughly validates academic tracking, self-learning adaptation, Two-Tier Reinforcement Learning (Contextual Bandit UCB1/Thompson Sampling, delayed rewards, GRPO/DPO training exports), Hybrid RAG + Joint Evidence Verification (`RAG + JEV`), live Gmail IMAP UTC chronological sorting & `sync_live=True` inbox checking, LinkedIn Playwright live scraping & honest `AUTH_REQUIRED` detection, Supabase cloud persistence, prompt injection defense (both Python and Rust DFA RegexSet), MeiyonGate routing/fallback/circuit-breakers/caching/budgets, multimodal Vision & Voice recognition (NVIDIA NIM Super-VL/Mistral/OCR + Gemini Speech-to-Text + Telegram/WhatsApp/Web mic), SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
 
 ```powershell
 $env:PYTHONIOENCODING="utf-8"
@@ -835,9 +866,9 @@ cd meiyongate && cargo test
 
 ```
 ============================= test session starts =============================
-collected 137 items
+collected 143 items
 tests/test_academic.py ... test_verification_rag.py  [100%]
-================================= 137 passed ==================================
+================================= 143 passed ==================================
 test result: ok. 5 passed; 0 failed (meiyongate cargo test)
 ```
 

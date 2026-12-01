@@ -203,13 +203,41 @@ def get_email_message(msg_id: str) -> Optional[EmailMessageResponse]:
     finally:
         conn.close()
 
-def list_email_messages(limit: int = 50) -> List[EmailMessageResponse]:
-    """Lists email messages."""
+def _parse_sortable_dt(iso_str: str) -> float:
+    raw = (iso_str or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def list_email_messages(limit: int = 50, query: str = "") -> List[EmailMessageResponse]:
+    """Lists email messages sorted strictly newest-first by parsed UTC timestamp."""
     conn = get_db_connection()
     try:
-        cur = conn.execute("SELECT * FROM email_messages ORDER BY received_at DESC LIMIT ?;", (limit,))
-        rows = cur.fetchall()
-        return [_row_to_email(r) for r in rows]
+        rows = conn.execute("SELECT * FROM email_messages;").fetchall()
+        emails = [_row_to_email(r) for r in rows]
+        if query and query.strip():
+            ql = query.strip().lower()
+            emails = [
+                e for e in emails
+                if ql in (e.sender or "").lower() or ql in (e.subject or "").lower() or ql in (e.body or "").lower()
+            ]
+        emails.sort(key=lambda e: _parse_sortable_dt(e.received_at), reverse=True)
+        return emails[:limit]
     finally:
         conn.close()
 

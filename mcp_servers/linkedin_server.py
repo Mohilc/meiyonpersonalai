@@ -69,14 +69,22 @@ class LinkedInAuthError(RuntimeError):
     pass
 
 
+def _normalize_li_at(raw_val: str) -> str:
+    """Strips quotes, whitespace, and optional 'li_at=' prefix cleanly."""
+    clean = (raw_val or "").strip().strip('"').strip("'").strip()
+    if clean.lower().startswith("li_at="):
+        clean = clean[6:].strip()
+    return clean if len(clean) >= 20 else ""
+
+
 def _get_live_li_at_cookie() -> str:
     """Resolves valid live LinkedIn li_at session cookie dynamically."""
     try:
         from app.config import settings as _app_settings
-        raw = (LINKEDIN_LI_AT_COOKIE or _app_settings.LINKEDIN_LI_AT_COOKIE or os.getenv("LINKEDIN_LI_AT_COOKIE", "")).strip()
+        raw = LINKEDIN_LI_AT_COOKIE or _app_settings.LINKEDIN_LI_AT_COOKIE or os.getenv("LINKEDIN_LI_AT_COOKIE", "")
     except Exception:
-        raw = (LINKEDIN_LI_AT_COOKIE or os.getenv("LINKEDIN_LI_AT_COOKIE", "")).strip()
-    return raw if len(raw) >= 20 else ""
+        raw = LINKEDIN_LI_AT_COOKIE or os.getenv("LINKEDIN_LI_AT_COOKIE", "")
+    return _normalize_li_at(raw)
 
 
 # ── Zapier MCP HTTP Client ───────────────────────────────────────────────────
@@ -272,7 +280,7 @@ def _run_playwright_action(action_fn):
 def get_linkedin_profile(profile_url: Optional[str] = None) -> str:
     """
     Retrieves candidate or target user LinkedIn profile summary, headline, education, and skills.
-    Priority: Zapier MCP → Playwright live → Sandbox simulation.
+    Priority: Zapier MCP → Playwright live → Sandbox simulation (when unconfigured).
     """
     # 1. Try Zapier MCP first
     zapier_result = _zapier_mcp_call("get_linkedin_profile", {"profile_url": profile_url or ""})
@@ -287,22 +295,42 @@ def get_linkedin_profile(profile_url: Optional[str] = None) -> str:
                 target = profile_url or "https://www.linkedin.com/in/me/"
                 _goto_linkedin_authenticated(page, target)
                 title = page.title()
-                return {"page_title": title, "url": page.url, "status": "LIVE_EXTRACTED"}
+                headline = ""
+                for sel in ("div.text-body-medium.break-words", "h1"):
+                    loc = page.locator(sel).first
+                    if loc.count() > 0:
+                        headline = loc.inner_text(timeout=2000).strip()
+                        if headline:
+                            break
+                return {
+                    "page_title": title,
+                    "headline": headline,
+                    "url": page.url,
+                    "status": "LIVE_EXTRACTED",
+                }
             data = _run_playwright_action(_scrape)
             return json.dumps({"status": "SUCCESS", "mode": "LIVE_BROWSER", "profile": data})
         except LinkedInAuthError as auth_err:
-            return json.dumps({"status": "FALLBACK_SANDBOX", "warning": str(auth_err), "profile": SANDBOX_PROFILE})
+            return json.dumps({
+                "status": "AUTH_REQUIRED",
+                "mode": "LIVE_BROWSER_AUTH_ERROR",
+                "error": str(auth_err),
+            })
         except Exception as e:
-            return json.dumps({"status": "FALLBACK_SANDBOX", "warning": str(e), "profile": SANDBOX_PROFILE})
+            return json.dumps({
+                "status": "ERROR",
+                "mode": "LIVE_BROWSER",
+                "error": f"LinkedIn profile fetch error: {str(e)}",
+            })
 
-    # 3. Sandbox fallback
+    # 3. Sandbox fallback (when no live session cookie is configured)
     return json.dumps({"status": "SUCCESS", "mode": "SIMULATION_SANDBOX", "profile": SANDBOX_PROFILE})
 
 @server.tool()
 def list_recent_messages(limit: int = 10) -> str:
     """
-    Lists recent LinkedIn direct messages and conversations from recruiters.
-    Priority: Zapier MCP → Sandbox simulation.
+    Lists recent LinkedIn direct messages and conversations.
+    Priority: Zapier MCP → Live Playwright messaging inbox (li_at) → Sandbox simulation (if unconfigured).
     """
     # 1. Try Zapier MCP
     zapier_result = _zapier_mcp_call("list_recent_messages", {"limit": limit})
@@ -312,7 +340,65 @@ def list_recent_messages(limit: int = 10) -> str:
             return json.dumps({"status": "SUCCESS", "mode": "ZAPIER_MCP", "count": len(messages), "messages": messages})
         return json.dumps({"status": "SUCCESS", "mode": "ZAPIER_MCP", "data": zapier_result})
 
-    # 2. Sandbox fallback
+    # 2. Try Live Playwright Browser with li_at cookie
+    if _get_live_li_at_cookie():
+        try:
+            def _scrape_messages(ctx):
+                page = ctx.new_page()
+                _goto_linkedin_authenticated(page, "https://www.linkedin.com/messaging/")
+                page.wait_for_timeout(1800)
+                rows = page.evaluate(
+                    """(maxN) => {
+                        const cards = Array.from(document.querySelectorAll('li.msg-conversation-listitem, div.msg-conversation-card'));
+                        const out = [];
+                        for (const card of cards.slice(0, maxN)) {
+                            const nameEl = card.querySelector('h3, .msg-conversation-listitem__participant-names');
+                            const snipEl = card.querySelector('.msg-conversation-card__message-snippet, p');
+                            const timeEl = card.querySelector('time');
+                            const sender = nameEl ? nameEl.innerText.trim() : '';
+                            const content = snipEl ? snipEl.innerText.trim() : '';
+                            if (sender || content) {
+                                out.push({
+                                    id: 'li_live_msg_' + out.length + '_' + (sender || '').slice(0, 16).replace(/\\W+/g, '_'),
+                                    sender_name: sender || 'LinkedIn Contact',
+                                    sender_title: 'LinkedIn Messaging',
+                                    company: '',
+                                    content: content || '(No preview)',
+                                    profile_url: 'https://www.linkedin.com/messaging/',
+                                    received_at: timeEl ? timeEl.innerText.trim() : new Date().toISOString(),
+                                    is_recruiter: /hiring|recruit|intern|job|role|interview/i.test(content)
+                                });
+                            }
+                        }
+                        return out;
+                    }""",
+                    limit,
+                )
+                return rows or []
+
+            live_msgs = _run_playwright_action(_scrape_messages)
+            return json.dumps({
+                "status": "SUCCESS",
+                "mode": "LIVE_BROWSER",
+                "count": len(live_msgs),
+                "messages": live_msgs,
+            })
+        except LinkedInAuthError as auth_err:
+            return json.dumps({
+                "status": "AUTH_REQUIRED",
+                "mode": "LIVE_BROWSER_AUTH_ERROR",
+                "error": str(auth_err),
+                "messages": [],
+            })
+        except Exception as e:
+            return json.dumps({
+                "status": "ERROR",
+                "mode": "LIVE_BROWSER",
+                "error": f"Failed reading LinkedIn messages: {str(e)}",
+                "messages": [],
+            })
+
+    # 3. Sandbox fallback (only when unconfigured)
     return json.dumps({
         "status": "SUCCESS",
         "mode": "SIMULATION_SANDBOX",
@@ -324,7 +410,7 @@ def list_recent_messages(limit: int = 10) -> str:
 def list_connection_requests(limit: int = 10) -> str:
     """
     Lists pending inbound connection requests, mutual connections, and invitation notes.
-    Priority: Zapier MCP → Sandbox simulation.
+    Priority: Zapier MCP → Live Playwright invitation manager (li_at) → Sandbox simulation (if unconfigured).
     """
     # 1. Try Zapier MCP
     zapier_result = _zapier_mcp_call("list_connection_requests", {"limit": limit})
@@ -334,7 +420,65 @@ def list_connection_requests(limit: int = 10) -> str:
             return json.dumps({"status": "SUCCESS", "mode": "ZAPIER_MCP", "count": len(connections), "connections": connections})
         return json.dumps({"status": "SUCCESS", "mode": "ZAPIER_MCP", "data": zapier_result})
 
-    # 2. Sandbox fallback
+    # 2. Try Live Playwright Browser with li_at cookie
+    if _get_live_li_at_cookie():
+        try:
+            def _scrape_invites(ctx):
+                page = ctx.new_page()
+                _goto_linkedin_authenticated(page, "https://www.linkedin.com/mynetwork/invitation-manager/received/")
+                page.wait_for_timeout(1800)
+                rows = page.evaluate(
+                    """(maxN) => {
+                        const cards = Array.from(document.querySelectorAll('li.invitation-card, section.mn-invitation-list li'));
+                        const out = [];
+                        for (const card of cards.slice(0, maxN)) {
+                            const nameEl = card.querySelector('.invitation-card__title, strong, a span[aria-hidden="true"]');
+                            const roleEl = card.querySelector('.invitation-card__subtitle');
+                            const noteEl = card.querySelector('.invitation-card__custom-message, blockquote');
+                            const linkEl = card.querySelector('a[href*="/in/"]');
+                            const sender = nameEl ? nameEl.innerText.trim() : '';
+                            if (sender) {
+                                out.push({
+                                    id: 'li_live_conn_' + out.length + '_' + sender.slice(0, 16).replace(/\\W+/g, '_'),
+                                    sender_name: sender,
+                                    sender_title: roleEl ? roleEl.innerText.trim() : 'LinkedIn Member',
+                                    company: '',
+                                    invitation_note: noteEl ? noteEl.innerText.trim() : '',
+                                    profile_url: linkEl ? linkEl.href.split('?')[0] : 'https://www.linkedin.com/mynetwork/invitation-manager/received/',
+                                    mutual_connections: 0,
+                                    received_at: new Date().toISOString()
+                                });
+                            }
+                        }
+                        return out;
+                    }""",
+                    limit,
+                )
+                return rows or []
+
+            live_conns = _run_playwright_action(_scrape_invites)
+            return json.dumps({
+                "status": "SUCCESS",
+                "mode": "LIVE_BROWSER",
+                "count": len(live_conns),
+                "connections": live_conns,
+            })
+        except LinkedInAuthError as auth_err:
+            return json.dumps({
+                "status": "AUTH_REQUIRED",
+                "mode": "LIVE_BROWSER_AUTH_ERROR",
+                "error": str(auth_err),
+                "connections": [],
+            })
+        except Exception as e:
+            return json.dumps({
+                "status": "ERROR",
+                "mode": "LIVE_BROWSER",
+                "error": f"Failed reading LinkedIn connection requests: {str(e)}",
+                "connections": [],
+            })
+
+    # 3. Sandbox fallback (only when unconfigured)
     return json.dumps({
         "status": "SUCCESS",
         "mode": "SIMULATION_SANDBOX",
@@ -694,6 +838,66 @@ def comment_on_post(post_url: str, comment_text: str, approved: bool = False) ->
         "comment_preview": clean_comment[:120],
         "commented_at": datetime.now(timezone.utc).isoformat()
     })
+
+def capture_linkedin_cookie_interactively(timeout_seconds: int = 120) -> Dict[str, Any]:
+    """
+    Opens a visible browser window to https://www.linkedin.com/login so the user can sign in once,
+    then automatically captures the fresh 'li_at' session cookie, updates runtime settings, and writes it to .env.
+    """
+    global LINKEDIN_LI_AT_COOKIE
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return {"status": "ERROR", "error": "Playwright is not installed."}
+
+    captured = ""
+    try:
+        with sync_playwright() as p:
+            browser = None
+            for kwargs in (
+                {"headless": False, "channel": "chrome"},
+                {"headless": False, "channel": "msedge"},
+                {"headless": False},
+            ):
+                try:
+                    browser = p.chromium.launch(**kwargs)
+                    break
+                except Exception:
+                    continue
+            if not browser:
+                return {"status": "ERROR", "error": "Unable to launch interactive desktop browser."}
+            ctx = browser.new_context()
+            page = ctx.new_page()
+            page.goto("https://www.linkedin.com/login", timeout=25000)
+
+            import time
+            deadline = time.time() + max(20, timeout_seconds)
+            while time.time() < deadline:
+                for ck in ctx.cookies("https://www.linkedin.com"):
+                    if ck.get("name") == "li_at" and len(ck.get("value", "")) >= 20:
+                        cur_url = (page.url or "").lower()
+                        if "/login" not in cur_url and "/checkpoint" not in cur_url:
+                            captured = ck["value"]
+                            break
+                if captured:
+                    break
+                page.wait_for_timeout(1000)
+            browser.close()
+    except Exception as e:
+        return {"status": "ERROR", "error": str(e)}
+
+    if not captured:
+        return {"status": "TIMEOUT", "error": "LinkedIn login window timed out before 'li_at' session cookie was obtained."}
+
+    LINKEDIN_LI_AT_COOKIE = captured
+    try:
+        from app.config import settings as _app_settings, persist_env_vars
+        _app_settings.LINKEDIN_LI_AT_COOKIE = captured
+        persist_env_vars({"LINKEDIN_LI_AT_COOKIE": captured})
+    except Exception:
+        os.environ["LINKEDIN_LI_AT_COOKIE"] = captured
+    return {"status": "SUCCESS", "message": "Captured fresh live LinkedIn 'li_at' cookie successfully.", "cookie_len": len(captured)}
+
 
 @server.tool()
 def get_linkedin_status() -> str:

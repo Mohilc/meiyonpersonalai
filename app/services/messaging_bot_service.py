@@ -182,8 +182,9 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             "• `/supabase` - View Supabase cloud connection & stored files\n"
             "• `/supabase backup` - Trigger instant cloud database backup to Supabase\n"
             "• `/supabase restore` - Restore latest cloud database snapshot\n\n"
-            "🔍 *Google Search & Live Web Intelligence (SerpApi):*\n"
+            "🔍 *Google Search, RAG + JEV & Live Web Intelligence:*\n"
             "• `/search <query>` - Real-time Google search (e.g. `/search latest edge AI drone models`)\n"
+            "• `/rag <query>` / `/jev <query>` - Hybrid RAG + Joint Evidence Verification cross-source check\n"
             "• `/learnweb <topic>` - Research topic on Google & record facts to memory\n\n"
             "💬 *Or just chat naturally!* E.g. 'Be more friendly', 'Remember I have test on Friday', 'What emails do I have?', or 'Send my attendance pdf'."
             + (f"\n\n🔐 *Security Guard:* Your Telegram Chat ID is `{sender_id}`. Set `TELEGRAM_ALLOWED_CHAT_ID={sender_id}` in your environment to lock access exclusively to your account." if platform == "telegram" and not settings.TELEGRAM_ALLOWED_CHAT_ID else "")
@@ -395,8 +396,11 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             f"• *Account:* `{settings.GMAIL_ADDRESS}`",
             f"• *Found:* {len(emails)} active inquiries in inbox\n"
         ]
+        from app.services import rag_jev_service
         for idx, e in enumerate(emails, 1):
+            jev = rag_jev_service.evaluate_email_with_jev(e.sender, e.subject, e.body)
             risk_badge = f"[{e.phishing_risk.value}]" if e.phishing_risk.value != "LOW" else "✅ Verified"
+            jev_badge = f"{jev['jev_verdict']} ({jev['jev_score']:.2f})"
             clean_snippet = re.sub(r"[\r\n\t]+", " ", e.body).strip()
             if len(clean_snippet) > 110:
                 clean_snippet = clean_snippet[:107] + "..."
@@ -419,7 +423,7 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             lines.append(
                 f"*{idx}.* *From:* `{clean_sender}`{date_display}\n"
                 f"   *Subject:* {clean_subject}\n"
-                f"   *Status:* {risk_badge} ({e.detected_intent.value})\n"
+                f"   *Status:* {risk_badge} ({e.detected_intent.value}) | *JEV:* `{jev_badge}`\n"
                 f"   *Snippet:* _{clean_snippet}_\n"
                 f"   👉 Read: `/email {idx}` | Reply: `/reply {idx}`\n"
             )
@@ -516,15 +520,23 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
         )
 
     if cmd in ("/linkedin", "linkedin", "sync linkedin", "linkedin link", "linkedin links", "check linkedin", "linkedin status", "linkedin updates", "/li") or any(p in cmd for p in ("check my linkedin", "show linkedin", "any linkedin message", "connection request", "my linkedin")):
-        res = mcp_service.sync_linkedin_activity_via_mcp(limit=3)
-        if not res.interactions:
+        res = mcp_service.sync_linkedin_activity_via_mcp(limit=5)
+        if res.status in ("AUTH_REQUIRED", "ERROR"):
+            return (
+                f"🔐 *LinkedIn Sync Paused ({res.status}):*\n"
+                f"{res.message}\n\n"
+                "👉 Open **Web Dashboard -> Communications & MCP -> Configure** to update your `li_at` cookie, "
+                "or call `POST /api/communication/linkedin/refresh-session` to log in interactively."
+            )
+        interactions = res.interactions or mcp_service.list_linkedin_interactions(limit=5)
+        if not interactions:
             return (
                 "💼 *LinkedIn MCP Status:*\n"
                 "Zero new recruiter messages or pending connection requests right now. All caught up!\n\n"
                 "💡 *Pro-tip:* Send any LinkedIn profile link (e.g. `https://www.linkedin.com/in/username` or `linkedin.com/in/username`) to automatically stage a personalized connection invite!"
             )
-        lines = [f"💼 *Synced {len(res.interactions)} LinkedIn Interactions via MCP:*"]
-        for item in res.interactions:
+        lines = [f"💼 *LinkedIn Activity ({len(interactions)} items):*"]
+        for item in interactions:
             title_str = f" ({item.sender_title})" if item.sender_title else ""
             co_str = f" at {item.company}" if item.company else ""
             content_snippet = item.content.replace("\n", " ").strip()
@@ -534,6 +546,22 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             if item.profile_url:
                 lines.append(f"  🔗 Profile: {item.profile_url}")
         lines.append("\nType `/approvals` to review any staged responses, or paste any LinkedIn profile link to stage a connection invite.")
+        return "\n".join(lines)
+
+    if cmd.startswith("/rag ") or cmd.startswith("/jev "):
+        from app.services import rag_jev_service
+        q = clean_text.split(" ", 1)[1].strip()
+        if not q:
+            return "Usage: `/rag <query or company/email check>`"
+        res = rag_jev_service.joint_evidence_verify(query=q, verify_external=True, top_k=5)
+        lines = [
+            f"🔎 *RAG + JEV Verdict:* `{res['jev_verdict']}` (Score `{res['jev_score']}`)",
+            f"• RAG Grounding: `{res['rag_grounding_score']}` | Security Trust: `{res['security_trust_score']}`",
+        ]
+        for idx, c in enumerate(res.get("citations", []), 1):
+            lines.append(f"{idx}. *[{c['source_type'].upper()}]* {c['title']} _(rrf={c['rrf_score']})_")
+        if res.get("risk_flags"):
+            lines.append(f"\n⚠️ *Risk Flags:* {'; '.join(res['risk_flags'][:3])}")
         return "\n".join(lines)
 
     # Diagnostic & Troubleshooting Trigger for LinkedIn / MCP
@@ -546,12 +574,16 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             "━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"💼 *LinkedIn MCP:* {'🟢 Connected' if li_stat.get('connected') else '🔴 Disconnected'}\n"
             f"  • *Mode:* `{li_stat.get('mode')}`\n"
-            f"  • *Session Cookie:* {'✅ Active' if li_stat.get('session_cookie_configured') else '⚠️ Not Set (Using Simulation)'}\n"
+            f"  • *Zapier MCP Active:* `{'Yes' if li_stat.get('zapier_mcp_active') else 'No (Unavailable / Unauthorized)'}`\n"
+            f"  • *Session Cookie:* {'✅ Configured (Run /linkedin to verify live auth)' if li_stat.get('session_cookie_configured') else '⚠️ Not Set (Using Sandbox)'}\n"
             f"  • *Headless Browser:* `{li_stat.get('headless')}`\n\n"
             f"📬 *Gmail MCP:* {'🟢 Connected' if gm_stat.get('connected') else '🔴 Disconnected'}\n"
             f"  • *Mode:* `{gm_stat.get('mode')}`\n"
             f"  • *Address:* `{gm_stat.get('configured_address')}`\n\n"
+            "🔑 *If LinkedIn Shows AUTH_REQUIRED:*\n"
+            "Open Web Dashboard -> Communications & MCP -> ⚙️ Config -> *Interactive Browser Login* (captures a fresh `li_at` cookie automatically).\n\n"
             "💡 *How to Use LinkedIn in Chat:*\n"
+            "• *Check Inbox/Requests:* `/linkedin`\n"
             "• *Send Profile Link:* Paste any profile URL (e.g. `https://www.linkedin.com/in/username` or `linkedin.com/in/username`) to automatically stage a connection invite.\n"
             "• *Add Custom Note:* `connect linkedin.com/in/username note: Looking forward to discussing ML roles`\n"
             "• *Inspect Profile:* `view profile linkedin.com/in/username`"
@@ -1191,17 +1223,33 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
     )
 
     # Context Augmentation: Dynamically inject relevant live domain data
-    # A. Live Email Context if user mentions email, mail, inbox, or communications
-    if any(k in cmd for k in ("email", "mail", "gmail", "inbox", "message", "recruiter", "apple", "unstop", "interview", "application")):
+    # A. Live Email Context (synced live from IMAP/Zapier + JEV evidence score)
+    if any(k in cmd for k in ("email", "mail", "gmail", "inbox", "unread", "message", "recruiter", "apple", "unstop", "interview", "application")):
         try:
-            live_emails = mcp_service.get_active_inbox_emails(limit=4, sync_live=False)
+            from app.services import rag_jev_service
+            live_emails = mcp_service.get_active_inbox_emails(limit=5, sync_live=True)
             if live_emails:
-                email_grounding = "\n\n=== RECENT LIVE EMAILS IN MOHIL'S INBOX ===\n"
+                email_grounding = "\n\n=== RECENT LIVE EMAILS IN MOHIL'S INBOX (LIVE SYNCED + JEV) ===\n"
                 for i, em in enumerate(live_emails, 1):
-                    email_grounding += f"Email {i}: From: {em.sender} | Subject: {em.subject} | Date: {em.received_at[:10]}\nContent Snippet: {em.body[:220].strip()}\n"
+                    jev = rag_jev_service.evaluate_email_with_jev(em.sender, em.subject, em.body)
+                    email_grounding += (
+                        f"Email {i}: [ID:{em.external_id or em.id}] From: {em.sender} | Subject: {em.subject} "
+                        f"| Date: {str(em.received_at)[:19]} | Intent: {em.detected_intent.value} "
+                        f"| Risk: {em.phishing_risk.value} | JEV: {jev['jev_verdict']} ({jev['jev_score']:.2f})\n"
+                        f"Content Snippet: {(em.body or '')[:220].strip()}\n"
+                    )
                 system_prompt += email_grounding
         except Exception:
             pass
+
+    # B. Hybrid RAG + JEV Cross-Source Context
+    try:
+        from app.services import rag_jev_service
+        rag_block = rag_jev_service.format_rag_jev_context(clean_text or "", max_docs=4)
+        if rag_block:
+            system_prompt += f"\n\n{rag_block}\n"
+    except Exception:
+        pass
 
     # B. Live Attendance & Academic Context if user mentions college, attendance, absent, classes, or assignments
     if any(k in cmd for k in ("attendance", "absent", "present", "class", "college", "subject", "assignment", "homework", "marks")):

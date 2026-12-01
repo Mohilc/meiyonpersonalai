@@ -182,6 +182,7 @@ const elements = {
   btnSendDirectEmail: document.getElementById('btn-send-direct-email'),
   btnPublishLinkedinPost: document.getElementById('btn-publish-linkedin-post'),
   btnSaveMcpConfig: document.getElementById('btn-save-mcp-config'),
+  btnRefreshLinkedinBrowser: document.getElementById('btn-refresh-linkedin-browser'),
   cfgGmailAddr: document.getElementById('cfg-gmail-addr'),
   cfgGmailPwd: document.getElementById('cfg-gmail-pwd'),
   cfgLinkedinCookie: document.getElementById('cfg-linkedin-cookie'),
@@ -1506,7 +1507,18 @@ async function syncLinkedInMCP() {
       elements.btnSyncLinkedin.textContent = '↻ Syncing...';
     }
     const res = await api.post('/api/communication/mcp/sync-linkedin', { limit: 10 });
-    alert(`LinkedIn MCP Sync Complete!\n${res.message}`);
+    if (res.status === 'AUTH_REQUIRED' || res.status === 'ERROR') {
+      if (elements.mcpLinkedinStatusBadge) {
+        elements.mcpLinkedinStatusBadge.textContent = 'Auth Required';
+        elements.mcpLinkedinStatusBadge.className = 'tag tag-high-risk';
+      }
+      if (elements.mcpLinkedinSession) {
+        elements.mcpLinkedinSession.textContent = res.message || 'Session expired — refresh li_at cookie';
+      }
+      alert(`LinkedIn ${res.status}:\n${res.message}\n\nOpen ⚙️ Config -> Interactive Browser Login to capture a fresh li_at cookie.`);
+    } else {
+      alert(`LinkedIn MCP Sync Complete (${res.status})!\n${res.message}`);
+    }
     await loadCommunications();
     await loadBriefing();
   } catch (err) {
@@ -1643,6 +1655,26 @@ async function saveMcpCredentialsFromModal() {
     await loadCommunications();
   } catch (err) {
     alert("Failed saving MCP config: " + err.message);
+  }
+}
+
+async function refreshLinkedinBrowserSession() {
+  try {
+    if (elements.btnRefreshLinkedinBrowser) {
+      elements.btnRefreshLinkedinBrowser.disabled = true;
+      elements.btnRefreshLinkedinBrowser.textContent = 'Opening browser login window...';
+    }
+    const res = await api.post('/api/communication/linkedin/refresh-session?timeout_seconds=120');
+    alert(`✅ ${res.message || 'LinkedIn session refreshed!'}`);
+    if (elements.mcpConfigModal) elements.mcpConfigModal.classList.remove('active');
+    await loadCommunications();
+  } catch (err) {
+    alert("LinkedIn interactive login failed: " + err.message);
+  } finally {
+    if (elements.btnRefreshLinkedinBrowser) {
+      elements.btnRefreshLinkedinBrowser.disabled = false;
+      elements.btnRefreshLinkedinBrowser.textContent = '🔑 Interactive Browser Login (Capture Fresh li_at)';
+    }
   }
 }
 
@@ -1877,6 +1909,7 @@ function setupEventListeners() {
   if (elements.btnPublishLinkedinPost) elements.btnPublishLinkedinPost.addEventListener('click', publishLinkedInPostDirect);
   if (elements.btnSendDirectEmail) elements.btnSendDirectEmail.addEventListener('click', sendDirectEmailFromUI);
   if (elements.btnSaveMcpConfig) elements.btnSaveMcpConfig.addEventListener('click', saveMcpCredentialsFromModal);
+  if (elements.btnRefreshLinkedinBrowser) elements.btnRefreshLinkedinBrowser.addEventListener('click', refreshLinkedinBrowserSession);
   if (elements.btnGenerateNote) elements.btnGenerateNote.addEventListener('click', generateLinkedInConnectionNote);
 
   // Sub-tabs for LinkedIn

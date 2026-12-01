@@ -295,49 +295,54 @@ def _clean_header(header_value: Optional[str]) -> str:
     return clean.strip()
 
 def _parse_email_date(date_str: Optional[str]) -> str:
-    """Parses RFC 2822 / MIME date header into ISO 8601 format."""
+    """Parses RFC 2822 / MIME date header into normalized UTC ISO 8601 format for strict chronological sorting."""
     if date_str:
         try:
             dt = parsedate_to_datetime(date_str)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
-            return dt.isoformat()
+            return dt.astimezone(timezone.utc).isoformat()
         except Exception:
             pass
     return datetime.now(timezone.utc).isoformat()
 
-def _fetch_from_imap(max_results: int = 10, query: str = "") -> List[Dict[str, Any]]:
-    """Fetches real incoming/recent emails from Gmail via SSL IMAP."""
+def _fetch_from_imap(max_results: int = 10, query: str = "", unread_only: bool = False) -> List[Dict[str, Any]]:
+    """Fetches real incoming/recent emails from Gmail via SSL IMAP (supports query & UNSEEN filter)."""
     results = []
     gmail_addr, gmail_pwd = _get_live_gmail_credentials()
     clean_password = gmail_pwd.replace(" ", "")
-    
-    mail = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=5.0)
+    safe_q = re.sub(r'["\r\n\\]+', " ", (query or "")).strip()
+
+    mail = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=12.0)
     try:
         mail.login(gmail_addr, clean_password)
-        mail.select("INBOX")
-        
-        if query:
-            search_criterion = f'(TEXT "{query}")'
-            status, response = mail.search(None, search_criterion)
-            if status != "OK" or not response[0]:
-                return []
-            found_ids = response[0].split()
-            email_ids = found_ids[-max_results:]
-            email_ids.reverse()
+        mail.select("INBOX", readonly=True)
+
+        criteria_flag = "UNSEEN" if unread_only else "ALL"
+        used_client_filter = False
+        if safe_q:
+            try:
+                search_arg = f'({criteria_flag} TEXT "{safe_q}")'
+                status, response = mail.search(None, search_arg)
+                if status != "OK":
+                    raise imaplib.IMAP4.error("Search failed")
+                found_ids = response[0].split() if response and response[0] else []
+            except Exception:
+                used_client_filter = True
+                status, response = mail.search(None, criteria_flag)
+                found_ids = response[0].split()[-35:] if status == "OK" and response and response[0] else []
         else:
-            # In Gmail IMAP, message sequence numbers strictly ascend chronologically (highest = newest)
-            status_all, response_all = mail.search(None, "ALL")
+            status_all, response_all = mail.search(None, criteria_flag)
             if status_all != "OK" or not response_all[0]:
                 return []
-            all_ids = response_all[0].split()
-            # Highest sequence numbers are strictly the newest emails in Gmail
-            email_ids = all_ids[-max_results:]
-            email_ids.reverse()
-        
-        if not email_ids:
+            found_ids = response_all[0].split()
+
+        if not found_ids:
             return []
-            
+
+        email_ids = found_ids[-(max_results * 3 if used_client_filter else max_results):]
+        email_ids.reverse()
+
         for e_id in email_ids:
             res_status, data = mail.fetch(e_id, "(FLAGS BODY.PEEK[])")
             if res_status != "OK" or not data:
@@ -351,15 +356,19 @@ def _fetch_from_imap(max_results: int = 10, query: str = "") -> List[Dict[str, A
                     break
             if not msg:
                 continue
-                
+
             subject = _clean_header(msg.get("Subject", "(No Subject)"))
             sender = _clean_header(msg.get("From", "unknown"))
             date_str = msg.get("Date", "")
             iso_date = _parse_email_date(date_str)
             body = _extract_email_body(msg)
+            if used_client_filter and safe_q:
+                ql = safe_q.lower()
+                if ql not in subject.lower() and ql not in sender.lower() and ql not in body.lower():
+                    continue
             clean_snippet = re.sub(r"[\r\n\t]+", " ", body[:150]).strip()
             is_unread = "\\Seen" not in flags_str
-            
+
             results.append({
                 "id": f"imap_{e_id.decode('utf-8', errors='ignore')}",
                 "thread_id": f"thread_{e_id.decode('utf-8', errors='ignore')}",
@@ -371,6 +380,8 @@ def _fetch_from_imap(max_results: int = 10, query: str = "") -> List[Dict[str, A
                 "body": body.strip() or "(No readable text content)",
                 "is_unread": is_unread
             })
+            if len(results) >= max_results:
+                break
         return results
     finally:
         try:
@@ -380,15 +391,15 @@ def _fetch_from_imap(max_results: int = 10, query: str = "") -> List[Dict[str, A
             pass
 
 @server.tool()
-def list_unread_emails(max_results: int = 10, query: str = "") -> str:
+def list_unread_emails(max_results: int = 10, query: str = "", unread_only: bool = False) -> str:
     """
-    Lists unread incoming emails and recruiter messages from Gmail.
+    Lists incoming/unread emails from Gmail via live IMAP (or Zapier MCP / sandbox fallback).
     Returns JSON formatted list of messages with sender, subject, date, snippet, and body.
     """
     gmail_addr, gmail_pwd = _get_live_gmail_credentials()
     if gmail_addr and gmail_pwd:
         try:
-            emails = _fetch_from_imap(max_results=max_results, query=query)
+            emails = _fetch_from_imap(max_results=max_results, query=query, unread_only=unread_only)
             return json.dumps({"status": "SUCCESS", "mode": "LIVE_GMAIL_IMAP", "count": len(emails), "emails": emails})
         except Exception as e:
             if not MCP_SIMULATION_FALLBACK:

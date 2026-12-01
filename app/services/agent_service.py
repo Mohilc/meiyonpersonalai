@@ -222,22 +222,71 @@ if LANGCHAIN_AVAILABLE:
             return f"Company verification error: {str(e)}"
 
     @tool
-    def get_recent_inbox_emails(limit: int = 4) -> str:
-        """Fetches active unread/recent emails and recruiter communications from Gmail (via Zapier Mail MCP / IMAP).
+    def get_recent_inbox_emails(
+        limit: int = 6,
+        query: str = "",
+        unread_only: bool = False,
+    ) -> str:
+        """Syncs LIVE incoming/unread emails from Gmail IMAP/MCP and checks each with RAG + Joint Evidence Verification (JEV).
         Args:
-            limit: Number of emails to retrieve (1-5)
+            limit: Number of emails to retrieve (1-10)
+            query: Optional sender/subject/keyword filter
+            unread_only: Set true to return only unseen/unread emails
         """
         try:
-            emails = mcp_service.get_active_inbox_emails(limit=limit, sync_live=False)
+            from mcp_servers import gmail_server
+            from app.services import rag_jev_service
+
+            capped = max(1, min(limit, 10))
+            mb_status = json.loads(gmail_server.get_mailbox_status())
+            emails = mcp_service.get_active_inbox_emails(
+                limit=capped,
+                sync_live=True,
+                query=query or "",
+                unread_only=unread_only,
+            )
+            mode = mb_status.get("mode", "LIVE_GMAIL_SMTP_IMAP")
             if not emails:
-                return "Your inbox is clear! No active unread emails found."
-            lines = [f"Found {len(emails)} recent emails:"]
+                return f"Inbox is clear ({mode}): no matching {'unread ' if unread_only else ''}emails found."
+            lines = [f"Live Gmail Inbox ({mode}, {len(emails)} email(s)):"]
             for i, em in enumerate(emails, 1):
-                snip = em.body.replace("\n", " ")[:120].strip()
-                lines.append(f"{i}. From: {em.sender} | Subject: {em.subject}\n   Snippet: {snip}")
+                jev = rag_jev_service.evaluate_email_with_jev(em.sender, em.subject, em.body)
+                snip = em.body.replace("\n", " ")[:180].strip()
+                lines.append(
+                    f"{i}. [ID:{em.id[:8]}] From: {em.sender} | Subject: {em.subject} | Date: {em.received_at[:16]} | "
+                    f"JEV={jev['jev_verdict']}({jev['jev_score']})\n   Snippet: {snip}"
+                )
             return "\n".join(lines)
         except Exception as e:
-            return f"Error reading emails: {str(e)}"
+            return f"Error checking live mail inbox: {str(e)}"
+
+    @tool
+    def read_specific_email(email_identifier: str = "1") -> str:
+        """Reads the complete sanitized email body and JEV security verdict for an inbox email by index ('1', '2'...), ID prefix, or keyword.
+        Args:
+            email_identifier: 1-based inbox index ('1', '2'), ID prefix, or sender/subject keyword
+        """
+        try:
+            from app.services import rag_jev_service
+
+            matched = mcp_service.get_email_by_identifier(email_identifier)
+            if not matched:
+                mcp_service.get_active_inbox_emails(limit=8, sync_live=True)
+                matched = mcp_service.get_email_by_identifier(email_identifier)
+            if not matched:
+                return f"Could not find an inbox email matching '{email_identifier}'."
+            jev = rag_jev_service.evaluate_email_with_jev(matched.sender, matched.subject, matched.body)
+            flags = f"\nRisk Flags: {', '.join(jev['risk_flags'])}" if jev.get("risk_flags") else ""
+            return (
+                f"Email [ID:{matched.id[:8]}]\n"
+                f"From: {matched.sender}\n"
+                f"Subject: {matched.subject}\n"
+                f"Date: {matched.received_at[:19]}\n"
+                f"Intent: {matched.detected_intent.value} | JEV Verdict: {jev['jev_verdict']} ({jev['jev_score']}){flags}\n\n"
+                f"Full Body:\n{matched.body.strip()[:2000]}"
+            )
+        except Exception as e:
+            return f"Error reading full email: {str(e)}"
 
     @tool
     def get_executive_briefing() -> str:
@@ -426,11 +475,89 @@ if LANGCHAIN_AVAILABLE:
         except Exception as e:
             return f"Error sending LinkedIn invite: {str(e)}"
 
+    @tool
+    def check_linkedin_inbox(limit: int = 6) -> str:
+        """Checks LIVE LinkedIn direct messages and pending connection invitations via Zapier MCP or authenticated Playwright browser.
+        Args:
+            limit: Maximum number of messages/invitations to retrieve
+        """
+        try:
+            res = mcp_service.sync_linkedin_activity_via_mcp(limit=max(1, min(limit, 15)))
+            if res.status in ("AUTH_REQUIRED", "ERROR"):
+                return (
+                    f"LinkedIn {res.status}: {res.message}. "
+                    "Instruct Mohil to refresh his LinkedIn session cookie ('li_at') in Web Dashboard -> Communications & MCP -> Configure."
+                )
+            items = mcp_service.list_linkedin_interactions(limit=max(1, min(limit * 2, 20)))
+            if not items:
+                return f"LinkedIn connected ({res.status}): 0 messages or pending invitations."
+            lines = [f"LinkedIn Inbox & Invitations ({len(items)} items):"]
+            for idx, it in enumerate(items, 1):
+                lines.append(
+                    f"{idx}. [{it.interaction_type}] {it.sender_name or 'Member'}"
+                    + (f" ({it.company})" if it.company else "")
+                    + f": {(it.content or '')[:160]}"
+                )
+            return "\n".join(lines)
+        except Exception as e:
+            return f"Error checking LinkedIn inbox: {str(e)}"
+
+    @tool
+    def get_linkedin_profile_info(profile_url: Optional[str] = None) -> str:
+        """Fetches Mohil's or a target user's live LinkedIn profile summary and connection status.
+        Args:
+            profile_url: Optional LinkedIn profile URL (defaults to Mohil's own profile)
+        """
+        try:
+            from mcp_servers import linkedin_server
+            res = json.loads(linkedin_server.get_linkedin_profile(profile_url=profile_url))
+            st = res.get("status")
+            if st in ("AUTH_REQUIRED", "ERROR"):
+                return f"LinkedIn profile {st} ({res.get('mode')}): {res.get('error', 'Authentication expired.')}"
+            return json.dumps(res, indent=2)[:1500]
+        except Exception as e:
+            return f"Error reading LinkedIn profile: {str(e)}"
+
+    @tool
+    def rag_jev_knowledge_search(query: str, verify_external: bool = False) -> str:
+        """Searches across live Emails, LinkedIn interactions, learned memories, tasks, reminders, jobs, and Verification RAG
+        using Hybrid RRF retrieval + 3-axis Joint Evidence Verification (JEV).
+        Args:
+            query: Search query, company/sender check, or factual claim to verify
+            verify_external: Also run live Google + DNS cross-verification on external companies/domains
+        """
+        try:
+            from app.services import rag_jev_service
+            res = rag_jev_service.joint_evidence_verify(
+                query=query,
+                verify_external=verify_external,
+                top_k=5,
+            )
+            lines = [
+                f"RAG+JEV Verdict: {res['jev_verdict']} (Joint Score: {res['jev_score']} | RAG: {res['rag_grounding_score']} | Security: {res['security_trust_score']})"
+            ]
+            for idx, c in enumerate(res.get("citations", []), 1):
+                lines.append(f"{idx}. [{c['source_type'].upper()} | rrf={c['rrf_score']}] {c['title']}\n   {c['snippet'][:180]}")
+            if res.get("trust_signals"):
+                lines.append("Trust Signals: " + "; ".join(res["trust_signals"][:3]))
+            if res.get("risk_flags"):
+                lines.append("Risk Flags: " + "; ".join(res["risk_flags"][:4]))
+            if res.get("external_verification"):
+                ext = res["external_verification"]
+                lines.append(f"External Company Verification: {ext.get('verdict')} ({ext.get('recommendation', '')[:120]})")
+            return "\n".join(lines)
+        except Exception as e:
+            return f"RAG+JEV error: {str(e)}"
+
     ALL_AGENT_TOOLS.extend([
+        read_specific_email,
         send_email_message,
         stage_incoming_email_reply,
         publish_linkedin_post,
         send_linkedin_connection_invite,
+        check_linkedin_inbox,
+        get_linkedin_profile_info,
+        rag_jev_knowledge_search,
     ])
 
     # EmailAI Verification RAG tool (Supabase pgvector)
@@ -690,8 +817,8 @@ def save_agent_conversation_turn(session_id: str, user_text: str, assistant_text
         conn.close()
 
 
-def _build_dynamic_runtime_context() -> str:
-    """Compiles fresh timestamp, learned memories, and active reminders on every agent turn."""
+def _build_dynamic_runtime_context(user_prompt: Optional[str] = None) -> str:
+    """Compiles fresh timestamp, learned memories, active reminders, and Hybrid RAG+JEV evidence."""
     now_ist = datetime.now(reminder_service.IST_TZ).strftime("%A, %B %d, %Y at %I:%M %p IST")
     parts = [f"CURRENT LOCAL TIME (Asia/Kolkata): {now_ist}"]
 
@@ -711,6 +838,15 @@ def _build_dynamic_runtime_context() -> str:
             parts.append("\n".join(rem_lines))
     except Exception:
         pass
+
+    if user_prompt and len(user_prompt.strip()) >= 6:
+        try:
+            from app.services import rag_jev_service
+            rag_block = rag_jev_service.format_rag_jev_context(user_prompt, max_docs=4)
+            if rag_block:
+                parts.append(rag_block)
+        except Exception:
+            pass
 
     return "\n\n".join(parts)
 
@@ -775,7 +911,11 @@ def get_agent_instance(use_reasoning_model: bool = False):
             f"   - When asked to optimize/clean/improve memory, call `reflect_and_improve_self`.\n"
             f"6. VISION & VOICE RECOGNITION:\n"
             f"   - When Mohil provides an image URL, image path, or asks to see/inspect/recognize an image, call `see_and_recognize_image`.\n"
-            f"   - When Mohil provides an audio/voice URL, audio path, or asks to transcribe/recognize voice, call `recognize_voice_message`.\n\n"
+            f"   - When Mohil provides an audio/voice URL, audio path, or asks to transcribe/recognize voice, call `recognize_voice_message`.\n"
+            f"7. LIVE INBOX, LINKEDIN & HYBRID RAG+JEV EVIDENCE:\n"
+            f"   - When Mohil asks to check/read/see Gmail or inbox messages, ALWAYS call `get_recent_inbox_emails` (and `read_specific_email` for full content). Report exact sender, subject, UTC timestamp, and `[JEV]` verification status.\n"
+            f"   - When Mohil asks to check LinkedIn messages, invitations, or profile status, call `check_linkedin_inbox` or `get_linkedin_profile_info`. If status is `AUTH_REQUIRED` or `ERROR`, report the exact cause honestly and guide him to refresh the LinkedIn session (`li_at`); never invent fake messages.\n"
+            f"   - For cross-source questions or evidence-backed recall, call `rag_jev_knowledge_search` to retrieve Hybrid RAG + JEV verified facts.\n\n"
             f"{TWO_WAY_CONVERSATION_INSTRUCTIONS}\n\n"
             f"{RESPONSE_INSTRUCTIONS}"
         )
@@ -822,10 +962,12 @@ def _needs_mandatory_tool_call(prompt: str) -> bool:
     low = (prompt or "").lower()
     return any(k in low for k in (
         "search", "google", "company", "valid", "legit", "scam", "verify",
-        "email", "mail", "gmail", "linkedin", "post", "publish",
+        "email", "mail", "gmail", "inbox", "unread", "read email", "read mail",
+        "linkedin", "post", "publish", "messages", "connection",
         "remind", "reminder", "remember", "memory", "reflect", "improve",
         "attendance", "assignment", "task", "autofill", "briefing",
-        "transcribe", "recognize image", "see this image", "analyze image", "data:image/", "data:audio/"
+        "transcribe", "recognize image", "see this image", "analyze image", "data:image/", "data:audio/",
+        "rag", "jev", "evidence", "source"
     ))
 
 
@@ -871,7 +1013,7 @@ def run_agent(
         else load_agent_conversation_history(session_id=session_id, limit=6)
     )
 
-    runtime_ctx = _build_dynamic_runtime_context()
+    runtime_ctx = _build_dynamic_runtime_context(user_prompt=clean_prompt)
     requires_tool = _needs_mandatory_tool_call(clean_prompt)
     bucket = rl_service.classify_context_bucket(clean_prompt, platform=platform)
     policy = rl_service.select_policy_action(bucket, explore=True)

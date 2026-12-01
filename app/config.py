@@ -130,3 +130,47 @@ class Settings(BaseSettings):
 settings = Settings()
 settings.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 
+
+def persist_env_vars(updates: dict[str, str], env_path: Path | None = None) -> list[str]:
+    """Updates runtime os.environ, Settings instance, and persists keys safely into .env."""
+    cleaned: dict[str, str] = {
+        str(k).strip(): str(v).strip()
+        for k, v in (updates or {}).items()
+        if str(k).strip() and v is not None and str(v).strip()
+    }
+    if not cleaned:
+        return []
+
+    for key, val in cleaned.items():
+        os.environ[key] = val
+        if hasattr(settings, key):
+            setattr(settings, key, val)
+
+    # Guard against mutating the workspace .env during automated pytest runs unless explicitly targeted.
+    if env_path is None and os.environ.get("PYTEST_CURRENT_TEST"):
+        return sorted(cleaned.keys())
+
+    target = Path(env_path) if env_path is not None else (BASE_DIR / ".env")
+    existing_lines: list[str] = []
+    if target.exists():
+        existing_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    seen: set[str] = set()
+    new_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in line:
+            k = line.split("=", 1)[0].strip()
+            if k in cleaned:
+                new_lines.append(f"{k}={cleaned[k]}")
+                seen.add(k)
+                continue
+        new_lines.append(line)
+
+    for key, val in cleaned.items():
+        if key not in seen:
+            new_lines.append(f"{key}={val}")
+
+    target.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    return sorted(cleaned.keys())
+

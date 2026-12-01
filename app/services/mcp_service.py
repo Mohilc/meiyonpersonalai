@@ -46,12 +46,12 @@ def get_mcp_system_status() -> MCPStatusResponse:
         is_ready=is_ready
     )
 
-def sync_unread_emails_via_mcp(limit: int = 10, query: str = "") -> MCPEmailSyncResponse:
+def sync_unread_emails_via_mcp(limit: int = 10, query: str = "", unread_only: bool = False) -> MCPEmailSyncResponse:
     """
-    Pulls unread emails via the Gmail MCP server, runs them through the
+    Pulls incoming/unread emails via the Gmail MCP server, runs them through the
     prompt-injection sanitizer and phishing classifier, and stores new messages in SQLite.
     """
-    raw_res = gmail_server.list_unread_emails(max_results=limit, query=query)
+    raw_res = gmail_server.list_unread_emails(max_results=limit, query=query, unread_only=unread_only)
     data = json.loads(raw_res)
     
     if data.get("status") not in ("SUCCESS", "FALLBACK_SANDBOX"):
@@ -106,25 +106,30 @@ def sync_unread_emails_via_mcp(limit: int = 10, query: str = "") -> MCPEmailSync
     finally:
         conn.close()
         
+    mode = data.get("mode", "LIVE_GMAIL_IMAP")
     return MCPEmailSyncResponse(
         synced_count=len(synced_items),
         new_emails=synced_items,
         status="SUCCESS",
-        message=f"Successfully synced {len(synced_items)} new emails via Gmail MCP server."
+        message=f"Synced {len(synced_items)} new emails ({mode}; scanned {len(incoming_emails)} latest)."
     )
 
-def get_active_inbox_emails(limit: int = 5, sync_live: bool = True) -> List[EmailMessageResponse]:
+def get_active_inbox_emails(
+    limit: int = 5,
+    sync_live: bool = True,
+    query: str = "",
+    unread_only: bool = False,
+) -> List[EmailMessageResponse]:
     """
-    Syncs latest emails from Gmail MCP and returns the top active emails from SQLite.
-    Always provides live email data even if previously synced.
+    Syncs latest emails from Gmail MCP and returns the top active emails from SQLite sorted newest-first.
     """
     if sync_live:
         try:
-            sync_unread_emails_via_mcp(limit=limit)
+            sync_unread_emails_via_mcp(limit=max(limit, 8), query=query, unread_only=unread_only)
         except Exception as e:
             logger.warning("Live Gmail sync background note: %s", str(e))
 
-    return communication_service.list_email_messages(limit=limit)
+    return communication_service.list_email_messages(limit=limit, query=query)
 
 def get_email_by_identifier(query: str, limit: int = 25) -> Optional[EmailMessageResponse]:
     """
@@ -157,13 +162,26 @@ def get_email_by_identifier(query: str, limit: int = 25) -> Optional[EmailMessag
 def sync_linkedin_activity_via_mcp(limit: int = 10) -> MCPLinkedInSyncResponse:
     """
     Pulls recent LinkedIn recruiter messages and connection invitations via the
-    LinkedIn MCP server and stores them in SQLite.
+    LinkedIn MCP server and stores them in SQLite. Surfaces AUTH_REQUIRED cleanly if li_at expired.
     """
     messages_raw = linkedin_server.list_recent_messages(limit=limit)
     connections_raw = linkedin_server.list_connection_requests(limit=limit)
     
     messages_data = json.loads(messages_raw)
     connections_data = json.loads(connections_raw)
+
+    msg_st = messages_data.get("status", "SUCCESS")
+    conn_st = connections_data.get("status", "SUCCESS")
+    if msg_st in ("AUTH_REQUIRED", "ERROR") and conn_st in ("AUTH_REQUIRED", "ERROR"):
+        status_out = "AUTH_REQUIRED" if "AUTH_REQUIRED" in (msg_st, conn_st) else "ERROR"
+        err_msg = messages_data.get("error") or connections_data.get("error") or "LinkedIn session requires re-authentication."
+        return MCPLinkedInSyncResponse(
+            synced_messages_count=0,
+            pending_connections_count=0,
+            interactions=[],
+            status=status_out,
+            message=err_msg,
+        )
     
     new_interactions: List[LinkedInInteractionItem] = []
     now_iso = datetime.now(timezone.utc).isoformat()

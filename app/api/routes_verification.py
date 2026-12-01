@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Header, status
 from pydantic import BaseModel, Field
 
 from app.config import settings
-from app.services import verification_rag
+from app.services import rag_jev_service, verification_rag
 
 logger = logging.getLogger(__name__)
 
@@ -107,3 +107,38 @@ def verification_status():
         "status": "ONLINE",
         "telemetry": stats
     }
+
+
+class RagJevRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=1000)
+    sender_email: Optional[str] = None
+    domain: Optional[str] = None
+    message_text: Optional[str] = None
+    verify_external: bool = False
+    top_k: int = Field(default=5, ge=1, le=20)
+
+
+@router.post("/rag-jev", summary="Hybrid RAG + Joint Evidence Verification (JEV)")
+def run_rag_jev_verification(req: RagJevRequest):
+    """
+    Runs Hybrid Vector+Lexical RAG across Emails, LinkedIn, Memories, Tasks, Jobs & pgvector,
+    jointly cross-verifying claims across local grounding, security trust, and optional web/DNS.
+    """
+    return rag_jev_service.joint_evidence_verify(
+        query=req.query,
+        sender_email=req.sender_email,
+        domain=req.domain,
+        message_text=req.message_text,
+        verify_external=req.verify_external,
+        top_k=req.top_k,
+    )
+
+
+@router.get("/rag-jev/stats", summary="RAG + JEV Corpus Telemetry")
+def get_rag_jev_stats():
+    """Returns live counts of indexed documents available for Hybrid RAG retrieval."""
+    corpus = rag_jev_service.collect_rag_corpus(limit_per_source=50)
+    counts: Dict[str, int] = {}
+    for d in corpus:
+        counts[d["source_type"]] = counts.get(d["source_type"], 0) + 1
+    return {"status": "ONLINE", "total_documents": len(corpus), "by_source": counts}

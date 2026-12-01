@@ -327,6 +327,9 @@ class MCPConfigUpdateRequest(BaseModel):
     gmail_address: Optional[str] = None
     gmail_app_password: Optional[str] = None
     linkedin_li_at_cookie: Optional[str] = None
+    zapier_gmail_mcp_url: Optional[str] = None
+    zapier_linkedin_mcp_url: Optional[str] = None
+    persist_env: bool = True
 
 
 @router.post("/emails/send")
@@ -376,23 +379,69 @@ def publish_direct_linkedin_post(payload: DirectLinkedInPublishRequest):
 
 @router.post("/mcp/config")
 def update_mcp_runtime_config(payload: MCPConfigUpdateRequest):
-    """Updates runtime Gmail & LinkedIn MCP credentials in memory without restarting the server."""
-    from app.config import settings
+    """Updates runtime & persisted Gmail/LinkedIn MCP credentials without restarting the server."""
+    from app.config import settings, persist_env_vars
     from mcp_servers import gmail_server, linkedin_server
     updated_fields = []
+    env_updates = {}
     if payload.gmail_address is not None and payload.gmail_address.strip():
-        settings.GMAIL_ADDRESS = payload.gmail_address.strip()
-        gmail_server.GMAIL_ADDRESS = settings.GMAIL_ADDRESS
+        val = payload.gmail_address.strip()
+        settings.GMAIL_ADDRESS = val
+        gmail_server.GMAIL_ADDRESS = val
+        env_updates["GMAIL_ADDRESS"] = val
         updated_fields.append("gmail_address")
     if payload.gmail_app_password is not None and payload.gmail_app_password.strip():
-        settings.GMAIL_APP_PASSWORD = payload.gmail_app_password.strip()
-        gmail_server.GMAIL_APP_PASSWORD = settings.GMAIL_APP_PASSWORD
+        val = payload.gmail_app_password.strip()
+        settings.GMAIL_APP_PASSWORD = val
+        gmail_server.GMAIL_APP_PASSWORD = val
+        env_updates["GMAIL_APP_PASSWORD"] = val
         updated_fields.append("gmail_app_password")
     if payload.linkedin_li_at_cookie is not None and payload.linkedin_li_at_cookie.strip():
-        settings.LINKEDIN_LI_AT_COOKIE = payload.linkedin_li_at_cookie.strip()
-        linkedin_server.LINKEDIN_LI_AT_COOKIE = settings.LINKEDIN_LI_AT_COOKIE
+        val = linkedin_server._normalize_li_at(payload.linkedin_li_at_cookie)
+        settings.LINKEDIN_LI_AT_COOKIE = val
+        linkedin_server.LINKEDIN_LI_AT_COOKIE = val
+        env_updates["LINKEDIN_LI_AT_COOKIE"] = val
         updated_fields.append("linkedin_li_at_cookie")
-    return {"status": "UPDATED", "updated_fields": updated_fields}
+    if payload.zapier_gmail_mcp_url is not None and payload.zapier_gmail_mcp_url.strip():
+        val = payload.zapier_gmail_mcp_url.strip()
+        settings.ZAPIER_GMAIL_MCP_URL = val
+        gmail_server.ZAPIER_GMAIL_MCP_URL = val
+        gmail_server._ZAPIER_GMAIL_UNAVAILABLE = False
+        env_updates["ZAPIER_GMAIL_MCP_URL"] = val
+        updated_fields.append("zapier_gmail_mcp_url")
+    if payload.zapier_linkedin_mcp_url is not None and payload.zapier_linkedin_mcp_url.strip():
+        val = payload.zapier_linkedin_mcp_url.strip()
+        settings.ZAPIER_LINKEDIN_MCP_URL = val
+        linkedin_server.ZAPIER_LINKEDIN_MCP_URL = val
+        linkedin_server._ZAPIER_LINKEDIN_UNAVAILABLE = False
+        env_updates["ZAPIER_LINKEDIN_MCP_URL"] = val
+        updated_fields.append("zapier_linkedin_mcp_url")
+
+    persisted_keys = []
+    if payload.persist_env and env_updates:
+        persisted_keys = persist_env_vars(env_updates)
+
+    return {
+        "status": "UPDATED",
+        "updated_fields": updated_fields,
+        "persisted_to_env": bool(persisted_keys),
+    }
+
+
+@router.post("/linkedin/refresh-session")
+def refresh_linkedin_browser_session(timeout_seconds: int = Query(120, ge=20, le=300)):
+    """Opens a visible desktop browser login window to capture a fresh LinkedIn li_at cookie."""
+    from mcp_servers import linkedin_server
+    res = linkedin_server.capture_linkedin_cookie_interactively(timeout_seconds=timeout_seconds)
+    audit_service.log_audit(
+        action_type="LINKEDIN_SESSION_REFRESH",
+        target_entity="linkedin_mcp",
+        details={"status": res.get("status"), "cookie_len": res.get("cookie_len")},
+        status="SUCCESS" if res.get("status") == "SUCCESS" else "FAILED",
+    )
+    if res.get("status") != "SUCCESS":
+        raise HTTPException(status_code=400, detail=res.get("error", "LinkedIn interactive session capture failed."))
+    return res
 
 
 @router.post("/agent/chat")
