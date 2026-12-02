@@ -20,7 +20,7 @@ license: mit
 
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![LangChain](https://img.shields.io/badge/LangChain-Agentic%20AI%20%7C%2031%20Tools-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white)](https://langchain.com)
+[![LangChain](https://img.shields.io/badge/LangChain-8%20Agents%20%7C%2032%20Tools-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white)](https://langchain.com)
 [![Zapier MCP](https://img.shields.io/badge/Zapier%20MCP-Gmail%20%7C%20LinkedIn%20%7C%20Tasks-FF4F00?style=for-the-badge&logo=zapier&logoColor=white)](https://zapier.com)
 [![FastMCP](https://img.shields.io/badge/FastMCP-2.3.0-6366F1?style=for-the-badge&logo=anthropic&logoColor=white)](https://modelcontextprotocol.io)
 [![Supabase](https://img.shields.io/badge/Supabase-Cloud%20Storage%20%26%20Persistence-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white)](https://supabase.com)
@@ -28,7 +28,7 @@ license: mit
 [![Academic Tracker](https://img.shields.io/badge/Academic%20Tracker-Attendance%20%7C%20Absences%20%7C%20PDF-EC4899?style=for-the-badge&logo=adobeacrobatreader&logoColor=white)](https://github.com/Mohilc/meiyonpersonalai)
 [![NVIDIA NIM](https://img.shields.io/badge/NVIDIA%20NIM-DiffusionGemma%20%7C%20Nemotron%20OCR%20v2-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://build.nvidia.com)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Mode-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://sqlite.org)
-[![Tests Passing](https://img.shields.io/badge/Tests-143%20Python%20%2B%205%20Rust-10B981?style=for-the-badge&logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests Passing](https://img.shields.io/badge/Tests-148%20Python%20%2B%205%20Rust-10B981?style=for-the-badge&logo=pytest&logoColor=white)](https://pytest.org)
 [![Telegram Bot](https://img.shields.io/badge/Telegram-@Meiyon__ai__bot-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/Meiyon_ai_bot)
 [![WhatsApp Chat](https://img.shields.io/badge/WhatsApp-Twilio%20API-25D366?style=for-the-badge&logo=whatsapp&logoColor=white)](https://twilio.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
@@ -65,7 +65,7 @@ The Personal AI Manager features a high-performance Dark Glassmorphism interface
 5. [Academic Attendance, Absence Logging & PDF Reports](#5-academic-attendance-absence-logging--pdf-reports)
 6. [Self-Learning Engine & Adaptive Persona Memory](#6-self-learning-engine--adaptive-persona-memory)
 7. [Supabase Cloud Storage & Database Persistence](#7-supabase-cloud-storage--database-persistence)
-8. [LangChain Agentic AI Orchestration & Autonomous Tool Suite](#8-langchain-agentic-ai-orchestration--autonomous-tool-suite)
+8. [Collaborative Multi-Agent Orchestration & Autonomous Tool Suite](#8-collaborative-multi-agent-orchestration--autonomous-tool-suite)
 9. [Model Performance, Latency Benchmarks & MeiyonGate Rust Gateway](#9-model-performance-latency-benchmarks--task-improvement-tracking)
    - [MeiyonGate Rust LLM Gateway vs FastAPI Benchmarks](#meiyongate-rust-llm-gateway-vs-fastapi-benchmarks)
 10. [Mobile Messaging & Dual-Channel Executive AI (Telegram & WhatsApp)](#10-mobile-messaging--dual-channel-executive-ai-telegram--whatsapp)
@@ -309,35 +309,22 @@ flowchart LR
 
 ---
 
-## 8. LangChain Agentic AI Orchestration & Autonomous Tool Suite
+## 8. Collaborative Multi-Agent Orchestration & Autonomous Tool Suite
 
-Meiyon features an autonomous **LangChain Agent** (`app/services/agent_service.py`) integrated directly into the conversational pipeline and REST API. Rather than relying solely on static intent-matching, the agent uses **NVIDIA NIM** (`mistralai/mistral-large-4-1t-a52b`) with native tool-calling capabilities to reason, plan, and execute multi-step actions autonomously across 12 domain tools.
+Meiyon runs a **Collaborative 8-Agent Network** ([`app/services/multi_agent_service.py`](app/services/multi_agent_service.py) + [`app/services/agent_service.py`](app/services/agent_service.py)) backed by **32 callable `@tool` capabilities** and NVIDIA NIM / MeiyonGate dual-tier routing:
 
-```mermaid
-flowchart TD
-    UserQuery["User Message (e.g. 'Check my AI attendance, and if low, create an urgent study task')"] --> AgentOrchestrator["LangChain Agentic Orchestrator (NVIDIA NIM)"]
-    
-    subgraph ToolSuite ["Autonomous 12-Tool Suite (@tool)"]
-        T1["get_college_attendance"]
-        T2["mark_subject_attendance"]
-        T3["get_pending_assignments"]
-        T4["add_college_assignment"]
-        T5["list_scheduled_tasks"]
-        T6["add_task_commitment"]
-        T7["complete_task_commitment"]
-        T8["search_google_web (SerpApi)"]
-        T9["get_recent_inbox_emails (Zapier MCP)"]
-        T10["get_executive_briefing"]
-        T11["remember_user_rule"]
-        T12["get_learned_memories"]
-    end
-    
-    AgentOrchestrator -->|"Reasoning & Tool Selection"| ToolSuite
-    ToolSuite -->|"Observes Data & State"| AgentOrchestrator
-    AgentOrchestrator -->|"Multi-Step Synthesis"| FinalResponse["Empathetic, Actionable Human Response"]
-```
+- **Master Supervisor (`supervisor`)**: Analyzes every incoming request (`route_prompt_to_agent`), selects the optimal primary specialist, and recommends collaborating helpers when requests span multiple domains.
+- **7 Domain Specialists**:
+  1. **Communications & Inbox (`comms`)**: Gmail live IMAP/SMTP, email replies & LinkedIn inbox/profiles/posts.
+  2. **Academic Copilot (`academic`)**: Attendance, absences, 75% compliance & college assignments.
+  3. **Career & Autofill (`career`)**: ATS portals, Google Forms parsing, bookmarklets & job applications.
+  4. **Planner, Reminders & Memory (`planner`)**: Tasks, natural-time reminders, learned memories, 1-by-1 reviews & self-reflection.
+  5. **Web Research (`research`)**: Live Google Search (`SerpApi`) & company authenticity checks.
+  6. **Security & Hybrid RAG+JEV (`security_rag`)**: Prompt-injection scan, pgvector allowlists & 3-axis Joint Evidence Verification.
+  7. **Vision & Voice Multimodal (`perception`)**: Image visual recognition, Nemotron OCR & voice speech transcription.
+- **Peer-to-Peer Delegation (`ask_agent_for_help`)**: Any specialist can call any other teammate mid-workflow (`delegate_to_agent`) with circular-loop prevention, recursion depth bounds (`max_depth=3`, `max_handoffs=4`), and SQLite handoff tracing (`agent_handoffs`).
 
-### The 31 Agentic Tools (Highlights):
+### Highlights from the 32 Agentic Tools:
 | Tool Name | Domain | Capability |
 | :--- | :--- | :--- |
 | `get_college_attendance` | Academic | Overall %, subject breakdown, 75% alerts & classes needed |
@@ -363,6 +350,7 @@ flowchart TD
 | `schedule_reminder` / `list_upcoming_reminders` / `snooze_active_reminder` / `dismiss_active_reminder` | Reminders | Natural-time proactive reminders & controls |
 | `autofill_link_or_form`  | Career   | Parse & autofill ATS/Google Forms with bookmarklet & Playwright export |
 | `see_and_recognize_image` / `recognize_voice_message` | Multimodal | NVIDIA Super-VL + Nemotron OCR vision & Gemini/Whisper speech recognition |
+| `ask_agent_for_help`     | Multi-Agent | Enables any specialist agent to call another agent mid-workflow with loop guards |
 
 ---
 
@@ -648,7 +636,8 @@ agenticai/
 │   │   └── task.py                   # Task & reminder models
 │   ├── services/                     # Business Logic & Integrations
 │   │   ├── academic_service.py       # Attendance tracking, absences & ReportLab PDF
-│   │   ├── agent_service.py          # LangChain autonomous agent & 25-tool suite (company verify, Gmail SMTP, LinkedIn, 1-by-1 reminder/memory & self-reflection)
+│   │   ├── agent_service.py          # LangChain specialists & 32-tool suite (including ask_agent_for_help delegation)
+│   │   ├── multi_agent_service.py    # 8-agent Supervisor router, peer-to-peer handoffs & SQLite trace logging
 │   │   ├── audit_service.py          # Security audit trail & gate evaluation
 │   │   ├── autofill/                 # Autonomous Form & Link Autofill Engine
 │   │   │   ├── __init__.py           # Package coordinator & exports
@@ -736,7 +725,7 @@ agenticai/
 │       └── train_unsloth.py          # Standalone Unsloth training script
 ├── sql/                              # Database Schemas & Migrations
 │   └── create_verification_vectors.sql # Standalone Supabase pgvector table DDL
-├── tests/                            # Automated Pytest Suite (143/143 Python + 5/5 Rust Cargo Tests)
+├── tests/                            # Automated Pytest Suite (148/148 Python + 5/5 Rust Cargo Tests)
 │   ├── test_academic.py              # Attendance, absence, assignment & PDF tests (5 tests)
 │   ├── test_agent.py                 # LangChain reasoning, company verify, mail, LinkedIn, reminders & memory tests (12 tests)
 │   ├── test_api.py                   # REST endpoint, security & backdoor tests (6 tests)
@@ -751,6 +740,7 @@ agenticai/
 │   ├── test_mcp.py                   # Gmail & LinkedIn MCP server & tool tests (7 tests)
 │   ├── test_messaging.py             # Telegram & WhatsApp webhook tests (9 tests)
 │   ├── test_model_training.py        # Unsloth dataset, quality & auth tests (11 tests)
+│   ├── test_multi_agent.py           # 8-agent routing, peer delegation, loop guards & workflow API tests (5 tests)
 │   ├── test_multimodal.py            # Vision recognition, Voice speech-to-text & media webhooks (7 tests)
 │   ├── test_prompts.py               # Executive prompts & HITL protocol tests (10 tests)
 │   ├── test_rag_jev_and_comms.py     # Hybrid RAG+JEV, live Gmail UTC sort & LinkedIn auth/scraper tests (6 tests)
@@ -773,7 +763,9 @@ agenticai/
 
 | Method | Endpoint | Description | Security Guardrail |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/communication/agent/chat` | Multi-step autonomous reasoning across tools | Persistent Memory & Context |
+| `GET`  | `/api/communication/agents` | Lists 8-agent roster, tool assignments & recent handoffs | Read-only |
+| `POST` | `/api/communication/agent/workflow` | Executes Supervisor + specialist multi-agent collaboration workflow | Loop & Depth Guarded |
+| `POST` | `/api/communication/agent/chat` | Multi-step autonomous reasoning across specialist tools | Persistent Memory & Context |
 | `POST` | `/api/communication/vision/recognize` | Visual object/scene + Nemotron OCR image recognition | Pillow Verify, 10 MB Cap & Injection Guard |
 | `POST` | `/api/communication/voice/recognize` | Voice audio speech recognition + optional agent execution | 15 MB Cap & Injection Guard |
 | `POST` | `/api/communication/agent/chat/multimodal` | Unified Text + Image + Voice agent chat endpoint | SSRF, Size & Injection Guards |
@@ -852,9 +844,9 @@ uv run python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - **Web Dashboard**: [http://localhost:8000](http://localhost:8000)
 - **Interactive Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-### C. Running the Complete Automated Test Suite (143/143 Python + 5/5 Rust Cargo Tests)
+### C. Running the Complete Automated Test Suite (148/148 Python + 5/5 Rust Cargo Tests)
 
-The test suite thoroughly validates academic tracking, self-learning adaptation, Two-Tier Reinforcement Learning (Contextual Bandit UCB1/Thompson Sampling, delayed rewards, GRPO/DPO training exports), Hybrid RAG + Joint Evidence Verification (`RAG + JEV`), live Gmail IMAP UTC chronological sorting & `sync_live=True` inbox checking, LinkedIn Playwright live scraping & honest `AUTH_REQUIRED` detection, Supabase cloud persistence, prompt injection defense (both Python and Rust DFA RegexSet), MeiyonGate routing/fallback/circuit-breakers/caching/budgets, multimodal Vision & Voice recognition (NVIDIA NIM Super-VL/Mistral/OCR + Gemini Speech-to-Text + Telegram/WhatsApp/Web mic), SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
+The test suite thoroughly validates academic tracking, self-learning adaptation, Two-Tier Reinforcement Learning (Contextual Bandit UCB1/Thompson Sampling, delayed rewards, GRPO/DPO training exports), Collaborative Multi-Agent routing & peer delegation (`multi_agent_service.py` + `ask_agent_for_help` + loop guards), Hybrid RAG + Joint Evidence Verification (`RAG + JEV`), live Gmail IMAP UTC chronological sorting & `sync_live=True` inbox checking, LinkedIn Playwright live scraping & honest `AUTH_REQUIRED` detection, Supabase cloud persistence, prompt injection defense (both Python and Rust DFA RegexSet), MeiyonGate routing/fallback/circuit-breakers/caching/budgets, multimodal Vision & Voice recognition (NVIDIA NIM Super-VL/Mistral/OCR + Gemini Speech-to-Text + Telegram/WhatsApp/Web mic), SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
 
 ```powershell
 $env:PYTHONIOENCODING="utf-8"
@@ -866,9 +858,9 @@ cd meiyongate && cargo test
 
 ```
 ============================= test session starts =============================
-collected 143 items
+collected 148 items
 tests/test_academic.py ... test_verification_rag.py  [100%]
-================================= 143 passed ==================================
+================================= 148 passed ==================================
 test result: ok. 5 passed; 0 failed (meiyongate cargo test)
 ```
 

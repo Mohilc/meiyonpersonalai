@@ -208,7 +208,7 @@ def test_agent_tools_sync_live_inbox_and_read_email(monkeypatch):
     assert "ML Engineer Interview Confirmation" in inbox_text
     assert "JEV=" in inbox_text
 
-    full_text = agent_service.read_specific_email.invoke({"email_id": "agent_live_test_1"})
+    full_text = agent_service.read_specific_email.invoke({"email_identifier": "agent_live_test_1"})
     assert "take-home assignment details" in full_text
     assert "JEV Verdict:" in full_text
 

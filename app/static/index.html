@@ -186,15 +186,17 @@
             </div>
           </div>
 
-          <!-- Multimodal Vision & Voice AI Assistant -->
+          <!-- Multimodal Vision, Voice & Multi-Agent Assistant -->
           <div class="panel" style="margin-top: 1.5rem;">
             <div class="panel-header">
-              <h2 class="panel-title">👁️🎤 Meiyon Vision &amp; Voice Assistant</h2>
-              <div style="display: flex; gap: 0.5rem; align-items: center;">
+              <h2 class="panel-title">👁️🎤🤖 Meiyon Multi-Agent &amp; Multimodal Assistant</h2>
+              <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+                <span class="tag tag-inferred" id="mm-agents-badge">🤖 8 Agents</span>
                 <span class="tag tag-inferred" id="mm-rl-badge">🧠 RL: Loading...</span>
                 <span class="tag tag-confirmed" id="mm-status-badge">Ready (Image + Voice)</span>
               </div>
             </div>
+            <div id="mm-agents-strip" style="display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.75rem; font-size: 0.75rem; color: var(--text-muted);"></div>
             <div id="mm-chat-log" style="max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 0.65rem; padding: 0.75rem; background: rgba(0,0,0,0.22); border: 1px solid var(--border-color); border-radius: var(--radius-sm); margin-bottom: 0.85rem;">
               <div style="font-size: 0.85rem; color: var(--text-muted);">
                 Upload an image for visual &amp; OCR recognition, click <strong>🎤 Speak</strong> to send a voice command, or type any task/reminder/question below.

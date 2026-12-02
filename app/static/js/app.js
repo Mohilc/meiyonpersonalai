@@ -188,6 +188,8 @@ const elements = {
   cfgLinkedinCookie: document.getElementById('cfg-linkedin-cookie'),
 
   // Multimodal Vision & Voice Assistant
+  mmAgentsBadge: document.getElementById('mm-agents-badge'),
+  mmAgentsStrip: document.getElementById('mm-agents-strip'),
   mmRlBadge: document.getElementById('mm-rl-badge'),
   mmStatusBadge: document.getElementById('mm-status-badge'),
   mmChatLog: document.getElementById('mm-chat-log'),
@@ -334,11 +336,31 @@ async function initApp() {
       loadReminders(),
       loadApprovals(),
       loadSystemInfo(),
-      loadRlStatusBadge()
+      loadRlStatusBadge(),
+      loadMultiAgentBadge()
     ]);
 
   } catch (err) {
     console.error("Initialization error:", err);
+  }
+}
+
+async function loadMultiAgentBadge() {
+  if (!elements.mmAgentsBadge && !elements.mmAgentsStrip) return;
+  try {
+    const data = await api.get('/api/communication/agents');
+    const total = data.total_agents || 8;
+    const recentCount = (data.recent_handoffs || []).length;
+    if (elements.mmAgentsBadge) {
+      elements.mmAgentsBadge.textContent = `🤖 ${total} Agents • ${recentCount} handoffs`;
+    }
+    if (elements.mmAgentsStrip && Array.isArray(data.agents)) {
+      elements.mmAgentsStrip.innerHTML = data.agents
+        .map(a => `<span class="tag tag-inferred" title="${escapeHtml(a.description)}">${escapeHtml(a.short_role)} (${a.tool_count})</span>`)
+        .join('');
+    }
+  } catch {
+    if (elements.mmAgentsBadge) elements.mmAgentsBadge.textContent = '🤖 8 Agents';
   }
 }
 
@@ -1802,11 +1824,17 @@ async function sendMultimodalChat() {
     }
     const data = await res.json();
     const notes = [];
+    if (data.agents_involved && data.agents_involved.length) {
+      notes.push(`🤖 ${data.agents_involved.join(' → ')}`);
+    } else if (data.primary_agent) {
+      notes.push(`🤖 ${data.primary_agent}`);
+    }
     if (data.transcript) notes.push(`🎤 Heard: "${data.transcript}"`);
     if (data.vision_summary) notes.push('👁️ Vision Recognized');
     _appendMmBubble('assistant', data.reply || 'Done.', notes.join(' • '));
     loadAllData();
     loadRlStatusBadge();
+    loadMultiAgentBadge();
   } catch (err) {
     _appendMmBubble('assistant', `⚠️ Error: ${err.message}`);
   } finally {

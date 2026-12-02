@@ -186,6 +186,9 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             "• `/search <query>` - Real-time Google search (e.g. `/search latest edge AI drone models`)\n"
             "• `/rag <query>` / `/jev <query>` - Hybrid RAG + Joint Evidence Verification cross-source check\n"
             "• `/learnweb <topic>` - Research topic on Google & record facts to memory\n\n"
+            "🤖 *Multi-Agent Collaborative Team:*\n"
+            "• `/agents` - View all 8 specialized Meiyon agents & recent handoffs\n"
+            "• `/workflow <task>` - Run multi-agent delegation across specialists\n\n"
             "💬 *Or just chat naturally!* E.g. 'Be more friendly', 'Remember I have test on Friday', 'What emails do I have?', or 'Send my attendance pdf'."
             + (f"\n\n🔐 *Security Guard:* Your Telegram Chat ID is `{sender_id}`. Set `TELEGRAM_ALLOWED_CHAT_ID={sender_id}` in your environment to lock access exclusively to your account." if platform == "telegram" and not settings.TELEGRAM_ALLOWED_CHAT_ID else "")
         )
@@ -547,6 +550,38 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
                 lines.append(f"  🔗 Profile: {item.profile_url}")
         lines.append("\nType `/approvals` to review any staged responses, or paste any LinkedIn profile link to stage a connection invite.")
         return "\n".join(lines)
+
+    if cmd in ("/agents", "agents", "show agents", "how many agents", "agent team"):
+        from app.services import multi_agent_service
+        roster = multi_agent_service.get_multi_agent_roster()
+        lines = [
+            f"🤖 *MEIYON MULTI-AGENT TEAM ({roster['total_agents']} Active Agents)*",
+            "_Every task is routed to the best specialist, and agents call each other via `ask_agent_for_help` cleanly._\n",
+        ]
+        for idx, ag in enumerate(roster["agents"], 1):
+            lines.append(f"{idx}. *{ag['name']}* (`{ag['id']}` — {ag['tool_count']} tools)\n   _{ag['short_role']}_")
+        recent_h = roster.get("recent_handoffs", [])[:3]
+        if recent_h:
+            lines.append("\n🔄 *Recent Agent Collaborations:*")
+            for h in recent_h:
+                lines.append(f"• `{h['from_agent']}` -> `{h['to_agent']}` ({h['status']}, {int(h.get('elapsed_ms', 0))}ms)")
+        lines.append("\nRun `/workflow <task>` to orchestrate a multi-agent workflow.")
+        return "\n".join(lines)
+
+    if cmd.startswith("/workflow "):
+        from app.services import multi_agent_service
+        task_q = clean_text.split(" ", 1)[1].strip()
+        if not task_q:
+            return "Usage: `/workflow <task spanning one or more domains>`"
+        trace = multi_agent_service.run_multi_agent_workflow(
+            prompt=task_q,
+            platform=platform,
+            session_id=f"{platform}_{sender_id}",
+            allow_offline_tool_fallback=True,
+        )
+        chain = " -> ".join(trace.get("agents_involved") or [trace.get("primary_agent") or "supervisor"])
+        body_out = trace.get("reply") or llm_service.generate_contextual_fallback(task_q, candidate_name=profile.full_name)
+        return f"🤖 *Multi-Agent Workflow:* `{chain}`\n\n{body_out}"
 
     if cmd.startswith("/rag ") or cmd.startswith("/jev "):
         from app.services import rag_jev_service

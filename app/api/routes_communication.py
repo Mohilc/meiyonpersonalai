@@ -290,8 +290,11 @@ async def chat_with_multimodal_agent(
             raise HTTPException(status_code=400, detail="Provide a message, image, or voice recording.")
 
         reply = None
+        trace = None
         if agent_service.is_agent_available():
             reply = agent_service.run_agent(text_part, platform="web", session_id=session_id)
+            from app.services import multi_agent_service
+            trace = multi_agent_service.get_last_workflow_trace(session_id)
         return {
             "reply": reply or llm_service.generate_contextual_fallback(text_part),
             "transcript": transcript or None,
@@ -299,6 +302,9 @@ async def chat_with_multimodal_agent(
             "detected_text": None,
             "media_used": media_used or ["text"],
             "session_id": session_id,
+            "primary_agent": trace.get("primary_agent") if trace else None,
+            "agents_involved": trace.get("agents_involved", []) if trace else [],
+            "handoffs": trace.get("handoffs", []) if trace else [],
         }
     except HTTPException:
         raise
@@ -308,6 +314,13 @@ async def chat_with_multimodal_agent(
 
 class AgentChatRequest(BaseModel):
     message: str
+    conversation_history: Optional[List[dict]] = None
+    session_id: str = "default"
+
+
+class AgentWorkflowRequest(BaseModel):
+    message: str
+    preferred_agent: Optional[str] = None
     conversation_history: Optional[List[dict]] = None
     session_id: str = "default"
 
@@ -444,10 +457,34 @@ def refresh_linkedin_browser_session(timeout_seconds: int = Query(120, ge=20, le
     return res
 
 
+@router.get("/agents")
+def list_multi_agent_roster():
+    """Returns Meiyon's multi-agent specialist roster, tool assignments, and recent inter-agent handoffs."""
+    from app.services import multi_agent_service
+    return multi_agent_service.get_multi_agent_roster()
+
+
+@router.post("/agent/workflow")
+def run_collaborative_agent_workflow(payload: AgentWorkflowRequest):
+    """Routes work to the best specialist agent and allows inter-agent collaboration for multi-domain tasks."""
+    from app.services import llm_service, multi_agent_service
+    trace = multi_agent_service.run_multi_agent_workflow(
+        prompt=payload.message,
+        conversation_history=payload.conversation_history,
+        platform="web",
+        session_id=payload.session_id,
+        preferred_agent=payload.preferred_agent,
+        allow_offline_tool_fallback=True,
+    )
+    if not trace.get("reply"):
+        trace["reply"] = llm_service.generate_contextual_fallback(payload.message)
+    return trace
+
+
 @router.post("/agent/chat")
 def chat_with_langchain_agent(payload: AgentChatRequest):
-    """Executes message through LangChain autonomous agent with persistent memory & reminder tools."""
-    from app.services import agent_service, llm_service
+    """Executes message through LangChain collaborative multi-agent network with persistent memory & tools."""
+    from app.services import agent_service, llm_service, multi_agent_service
     if not agent_service.is_agent_available():
         raise HTTPException(status_code=503, detail="LangChain agent is not configured or available.")
     result = agent_service.run_agent(
@@ -455,11 +492,15 @@ def chat_with_langchain_agent(payload: AgentChatRequest):
         conversation_history=payload.conversation_history,
         session_id=payload.session_id
     )
+    trace = multi_agent_service.get_last_workflow_trace(payload.session_id)
     return {
         "reply": result or llm_service.generate_contextual_fallback(payload.message),
         "agent_available": True,
         "tools_count": len(agent_service.ALL_AGENT_TOOLS),
-        "session_id": payload.session_id
+        "session_id": payload.session_id,
+        "primary_agent": trace.get("primary_agent") if trace else None,
+        "agents_involved": trace.get("agents_involved", []) if trace else [],
+        "handoffs": trace.get("handoffs", []) if trace else [],
     }
 
 

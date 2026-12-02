@@ -296,6 +296,19 @@ def init_db():
             q_score REAL NOT NULL DEFAULT 0.5,
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS agent_handoffs (
+            id TEXT PRIMARY KEY,
+            workflow_id TEXT NOT NULL,
+            from_agent TEXT NOT NULL,
+            to_agent TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            task_summary TEXT NOT NULL,
+            result_preview TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'COMPLETED',
+            elapsed_ms REAL NOT NULL DEFAULT 0.0,
+            created_at TEXT NOT NULL
+        );
         """)
 
         # Migration: Add external_id to email_messages if upgrading existing db

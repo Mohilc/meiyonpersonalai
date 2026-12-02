@@ -131,7 +131,7 @@ def get_active_inbox_emails(
 
     return communication_service.list_email_messages(limit=limit, query=query)
 
-def get_email_by_identifier(query: str, limit: int = 25) -> Optional[EmailMessageResponse]:
+def get_email_by_identifier(query: str, limit: int = 100) -> Optional[EmailMessageResponse]:
     """
     Retrieves an email by 1-based index (e.g. '1', '2'), short ID prefix,
     or keyword search across subject and sender.

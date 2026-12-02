@@ -739,6 +739,25 @@ if LANGCHAIN_AVAILABLE:
         except Exception as e:
             return f"Error recognizing voice audio: {str(e)}"
 
+    @tool
+    def ask_agent_for_help(
+        target_agent: str,
+        task_or_question: str,
+        reason: str = "Cross-domain specialist help",
+    ) -> str:
+        """Calls another specialized Meiyon agent for help when part of the task belongs to their domain.
+        Args:
+            target_agent: Target specialist ID or alias ('comms', 'academic', 'career', 'planner', 'research', 'security_rag', 'perception', 'supervisor')
+            task_or_question: Clear sub-task or question for that specialist agent to handle
+            reason: Brief explanation of why their help is needed
+        """
+        from app.services import multi_agent_service
+        return multi_agent_service.delegate_to_agent(
+            target_agent=target_agent,
+            task_or_question=task_or_question,
+            reason=reason,
+        )
+
     ALL_AGENT_TOOLS.extend([
         schedule_reminder,
         list_upcoming_reminders,
@@ -747,10 +766,13 @@ if LANGCHAIN_AVAILABLE:
         list_reminders_and_memories,
         reflect_and_improve_self,
         see_and_recognize_image,
-        recognize_voice_message
+        recognize_voice_message,
+        ask_agent_for_help,
     ])
+    TOOL_MAP: Dict[str, Any] = {t.name: t for t in ALL_AGENT_TOOLS}
 else:
     ALL_AGENT_TOOLS = []
+    TOOL_MAP = {}
 
 
 # ==============================================================================
@@ -852,14 +874,15 @@ def _build_dynamic_runtime_context(user_prompt: Optional[str] = None) -> str:
 
 
 def get_agent_instance(use_reasoning_model: bool = False):
-    """Initializes or returns cached LangChain agent routed via MeiyonGate (when live) or direct NVIDIA NIM."""
+    """Initializes or returns cached LangChain agent (specialist or unified) routed via MeiyonGate or direct NVIDIA NIM."""
     if not LANGCHAIN_AVAILABLE:
         return None
 
-    from app.services import llm_service
+    from app.services import llm_service, multi_agent_service
     use_gateway = llm_service.is_meiyongate_available()
+    active_role = multi_agent_service._ACTIVE_SPECIALIST_ROLE.get()
 
-    cache_key = f"{'gw' if use_gateway else 'direct'}_{'reasoning' if use_reasoning_model else 'general'}"
+    cache_key = f"{'gw' if use_gateway else 'direct'}_{'reasoning' if use_reasoning_model else 'general'}_{active_role or 'unified'}"
     if cache_key in _AGENT_CACHE:
         return _AGENT_CACHE[cache_key]
 
@@ -915,18 +938,29 @@ def get_agent_instance(use_reasoning_model: bool = False):
             f"7. LIVE INBOX, LINKEDIN & HYBRID RAG+JEV EVIDENCE:\n"
             f"   - When Mohil asks to check/read/see Gmail or inbox messages, ALWAYS call `get_recent_inbox_emails` (and `read_specific_email` for full content). Report exact sender, subject, UTC timestamp, and `[JEV]` verification status.\n"
             f"   - When Mohil asks to check LinkedIn messages, invitations, or profile status, call `check_linkedin_inbox` or `get_linkedin_profile_info`. If status is `AUTH_REQUIRED` or `ERROR`, report the exact cause honestly and guide him to refresh the LinkedIn session (`li_at`); never invent fake messages.\n"
-            f"   - For cross-source questions or evidence-backed recall, call `rag_jev_knowledge_search` to retrieve Hybrid RAG + JEV verified facts.\n\n"
+            f"   - For cross-source questions or evidence-backed recall, call `rag_jev_knowledge_search` to retrieve Hybrid RAG + JEV verified facts.\n"
+            f"8. MULTI-AGENT COLLABORATION:\n"
+            f"   - If any part of Mohil's request goes beyond your assigned tools, call `ask_agent_for_help(target_agent, task_or_question, reason)` to get help from the matching specialist agent (`comms`, `academic`, `career`, `planner`, `research`, `security_rag`, `perception`).\n\n"
             f"{TWO_WAY_CONVERSATION_INSTRUCTIONS}\n\n"
             f"{RESPONSE_INSTRUCTIONS}"
         )
 
+        selected_tools = ALL_AGENT_TOOLS
+        if active_role:
+            allowed_names = set(multi_agent_service.get_specialist_tool_names(active_role))
+            allowed_names.add("ask_agent_for_help")
+            specialist_tools = [t for t in ALL_AGENT_TOOLS if t.name in allowed_names]
+            if specialist_tools:
+                selected_tools = specialist_tools
+            system_prompt = multi_agent_service.build_specialist_system_prompt(active_role, system_prompt)
+
         agent = create_agent(
             model=llm,
-            tools=ALL_AGENT_TOOLS,
+            tools=selected_tools,
             system_prompt=system_prompt
         )
         _AGENT_CACHE[cache_key] = agent
-        logger.info("⚡ LangChain Agentic AI engine (%s) initialized with %d tools.", model_name, len(ALL_AGENT_TOOLS))
+        logger.info("⚡ LangChain Agent [%s] (%s) initialized with %d tools.", active_role or "unified", model_name, len(selected_tools))
         return agent
     except Exception as e:
         logger.error("Failed to initialize LangChain agent (%s): %s", model_name, str(e))
@@ -978,119 +1012,19 @@ def run_agent(
     session_id: str = "default"
 ) -> Optional[str]:
     """
-    Executes prompt through the LangChain Agentic loop with:
-    - Real-time implicit & explicit memory extraction
-    - Single clean situational context injection (IST timestamp, deduplicated rules, active reminders)
-    - Persistent cross-turn memory
-    - Automatic reasoning-model escalation when fast model errors OR skips a mandatory tool call
+    Executes prompt through Meiyon's Collaborative Multi-Agent Network:
+    - Supervisor routes each task to the right specialist (or multi-domain plan)
+    - Specialists call fellow agents via `ask_agent_for_help` when cross-domain help is needed
+    - Preserves fast-to-reasoning escalation, memory extraction, and RL reward tracking
     """
-    clean_prompt = (prompt or "").strip()
-    if not clean_prompt:
-        return None
-
-    from app.services import rl_service
-
-    # 0. Backpropagate implicit delayed reward from follow-up turn ("thanks" / "wrong") to previous episode
-    try:
-        imp = rl_service.infer_implicit_reward(clean_prompt)
-        if imp:
-            rl_service.apply_delayed_reward(reward=imp[0], reward_source=imp[1], session_id=session_id)
-    except Exception as e:
-        logger.debug("RL implicit reward hook notice: %s", str(e))
-
-    # 1. Automatically persist any shared preferences/facts/schedules cleanly
-    try:
-        learned = learning_service.extract_learnings_from_user_text(clean_prompt)
-        if learned:
-            invalidate_agent_cache()
-    except Exception as e:
-        logger.debug("Agent auto-learning extraction notice: %s", str(e))
-
-    # 2. Resolve multi-turn history and select Contextual Bandit behavioral policy
-    effective_history = (
-        conversation_history
-        if conversation_history is not None
-        else load_agent_conversation_history(session_id=session_id, limit=6)
+    from app.services import multi_agent_service
+    trace = multi_agent_service.run_multi_agent_workflow(
+        prompt=prompt,
+        conversation_history=conversation_history,
+        platform=platform,
+        session_id=session_id,
     )
-
-    runtime_ctx = _build_dynamic_runtime_context(user_prompt=clean_prompt)
-    requires_tool = _needs_mandatory_tool_call(clean_prompt)
-    bucket = rl_service.classify_context_bucket(clean_prompt, platform=platform)
-    policy = rl_service.select_policy_action(bucket, explore=True)
-    rl_directive = rl_service.format_rl_policy_directive(policy)
-
-    for use_reasoning in (False, True):
-        agent = get_agent_instance(use_reasoning_model=use_reasoning)
-        if not agent:
-            continue
-
-        try:
-            messages: List[Any] = [
-                ("system", f"Channel: {platform.upper()}\n\n{runtime_ctx}\n\n{rl_directive}")
-            ]
-            for turn in effective_history[-6:]:
-                role = turn.get("role", "user")
-                content = turn.get("content", "")
-                if not content:
-                    continue
-                if role == "user":
-                    messages.append(("user", content))
-                elif role == "assistant":
-                    messages.append(("assistant", content))
-
-            messages.append(("user", clean_prompt))
-
-            result = agent.invoke({"messages": messages})
-            reply = _extract_agent_reply(result)
-            used_tools = _used_tool_calls(result)
-            if not use_reasoning and requires_tool and not used_tools:
-                logger.info("Fast model skipped mandatory tool call; escalating to reasoning model.")
-                continue
-            if reply:
-                if conversation_history is None:
-                    save_agent_conversation_turn(session_id, clean_prompt, reply)
-                try:
-                    exec_r = rl_service.shape_execution_reward(
-                        requires_tool=requires_tool,
-                        used_tools=used_tools,
-                        escalated=use_reasoning,
-                        reply_len=len(reply),
-                    )
-                    rl_service.record_episode(
-                        session_id=session_id,
-                        platform=platform,
-                        context_bucket=bucket,
-                        action_name=policy["action_name"],
-                        prompt_text=clean_prompt,
-                        response_text=reply,
-                        initial_reward=exec_r,
-                        model_used="meiyon-reasoning" if use_reasoning else "meiyon-auto",
-                        used_tools=used_tools,
-                        reward_source="EXECUTION",
-                    )
-                except Exception as rl_err:
-                    logger.debug("RL episode log skip: %s", str(rl_err))
-                return reply
-        except Exception as e:
-            logger.warning("LangChain agent attempt (reasoning=%s) notice: %s", use_reasoning, str(e))
-            continue
-
-    try:
-        rl_service.record_episode(
-            session_id=session_id,
-            platform=platform,
-            context_bucket=bucket,
-            action_name=policy["action_name"],
-            prompt_text=clean_prompt,
-            response_text="",
-            initial_reward=-0.6,
-            model_used="failed",
-            used_tools=False,
-            reward_source="EXECUTION_FAILURE",
-        )
-    except Exception:
-        pass
-    return None
+    return trace.get("reply")
 
 
 def is_agent_available() -> bool:
