@@ -3,7 +3,7 @@ import os
 import hmac
 import logging
 from urllib.parse import urlparse
-from typing import Optional
+from typing import Literal, Optional
 from fastapi import APIRouter, HTTPException, Header, Query, status
 from fastapi.responses import JSONResponse
 
@@ -100,7 +100,7 @@ def trigger_dataset_export(
 
 @router.get("/dataset")
 def download_dataset(
-    format: str = Query("alpaca", enum=["alpaca", "sharegpt", "llama3"]),
+    format: Literal["alpaca", "sharegpt", "llama3"] = Query("alpaca"),
     include_live_db: bool = Query(False, description="Include SQLite memories/tasks (requires x-sync-secret header)"),
     x_sync_secret: Optional[str] = Header(None)
 ):
@@ -136,7 +136,7 @@ def trigger_rl_dataset_export(
 
 @router.get("/rl-dataset")
 def download_rl_dataset(
-    format: str = Query("dpo", enum=["dpo", "grpo"]),
+    format: Literal["dpo", "grpo"] = Query("dpo"),
     include_live_db: bool = Query(False, description="Include SQLite RL trajectories (requires x-sync-secret)"),
     x_sync_secret: Optional[str] = Header(None),
 ):
