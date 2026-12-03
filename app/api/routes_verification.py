@@ -1,9 +1,14 @@
-"""FastAPI Routes for EmailAI Verification RAG.
+"""FastAPI Routes for EmailAI Verification RAG & Canonical OKF Knowledge Layer.
 
 Endpoints:
-- POST /api/verification/sync-drive : Manual trigger to pull docs from Google Drive & update Supabase pgvector.
-- POST /api/verification/verify     : Fast live message verification test endpoint.
-- GET  /api/verification/status     : Health, stats, and vector count.
+- POST /api/verification/sync-drive  : Manual trigger to pull docs from Google Drive & update Supabase pgvector.
+- POST /api/verification/verify      : Fast live message verification test endpoint.
+- GET  /api/verification/status      : Health, stats, and vector count.
+- POST /api/verification/rag-jev     : Hybrid OKF + RAG + Joint Evidence Verification endpoint.
+- GET  /api/verification/rag-jev/stats : Hybrid RAG corpus telemetry.
+- GET  /api/verification/okf         : Canonical OKF Markdown knowledge index & graph stats.
+- POST /api/verification/okf/query   : Deterministic OKF concept + 1-hop link graph lookup.
+- POST /api/verification/okf/promote : Promote verified rule/memory to OKF Markdown (sync-secret gated).
 """
 import os
 import hmac
@@ -13,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Header, status
 from pydantic import BaseModel, Field
 
 from app.config import settings
-from app.services import rag_jev_service, verification_rag
+from app.services import okf_service, rag_jev_service, verification_rag
 
 logger = logging.getLogger(__name__)
 
@@ -142,3 +147,52 @@ def get_rag_jev_stats():
     for d in corpus:
         counts[d["source_type"]] = counts.get(d["source_type"], 0) + 1
     return {"status": "ONLINE", "total_documents": len(corpus), "by_source": counts}
+
+
+class OkfQueryRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=1000)
+    top_k: int = Field(default=3, ge=1, le=10)
+    include_linked: bool = True
+
+
+class OkfPromoteRequest(BaseModel):
+    title: str = Field(..., min_length=2, max_length=120)
+    content: str = Field(..., min_length=4, max_length=4000)
+    concept_type: str = Field(default="rule", max_length=30)
+    tags: List[str] = Field(default_factory=list)
+    related: List[str] = Field(default_factory=list)
+
+
+@router.get("/okf", summary="OKF Canonical Knowledge Graph Summary")
+def get_okf_knowledge_index():
+    """Returns canonical Open Knowledge Format (OKF) Markdown concepts and link graph telemetry."""
+    return okf_service.get_okf_summary()
+
+
+@router.post("/okf/query", summary="Query Canonical OKF Markdown Knowledge Graph")
+def query_okf_knowledge(req: OkfQueryRequest):
+    """Queries versioned OKF Markdown+YAML files and expands 1-hop [[link]] relationships."""
+    return okf_service.query_okf_bundle(
+        query=req.query,
+        top_k=req.top_k,
+        include_linked=req.include_linked,
+    )
+
+
+@router.post("/okf/promote", summary="Promote Verified Knowledge to Canonical OKF Markdown")
+def promote_okf_knowledge(
+    req: OkfPromoteRequest,
+    x_sync_secret: Optional[str] = Header(None),
+):
+    """Safely writes a new verified concept file into knowledge/learned/, updates index.md and log.md."""
+    _check_sync_authorization(x_sync_secret)
+    try:
+        return okf_service.promote_concept_to_okf(
+            title=req.title,
+            content=req.content,
+            concept_type=req.concept_type,
+            tags=req.tags,
+            related=req.related,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))

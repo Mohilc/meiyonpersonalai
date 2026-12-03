@@ -20,7 +20,8 @@ license: mit
 
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![LangChain](https://img.shields.io/badge/LangChain-8%20Agents%20%7C%2032%20Tools-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white)](https://langchain.com)
+[![LangChain](https://img.shields.io/badge/LangChain-8%20Agents%20%7C%2033%20Tools-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white)](https://langchain.com)
+[![OKF + RAG + JEV](https://img.shields.io/badge/OKF%20%2B%20RAG%20%2B%20JEV-Canonical%20%2B%20Hybrid-0EA5E9?style=for-the-badge&logo=markdown&logoColor=white)](https://github.com/Mohilc/meiyonpersonalai)
 [![Zapier MCP](https://img.shields.io/badge/Zapier%20MCP-Gmail%20%7C%20LinkedIn%20%7C%20Tasks-FF4F00?style=for-the-badge&logo=zapier&logoColor=white)](https://zapier.com)
 [![FastMCP](https://img.shields.io/badge/FastMCP-2.3.0-6366F1?style=for-the-badge&logo=anthropic&logoColor=white)](https://modelcontextprotocol.io)
 [![Supabase](https://img.shields.io/badge/Supabase-Cloud%20Storage%20%26%20Persistence-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white)](https://supabase.com)
@@ -28,7 +29,7 @@ license: mit
 [![Academic Tracker](https://img.shields.io/badge/Academic%20Tracker-Attendance%20%7C%20Absences%20%7C%20PDF-EC4899?style=for-the-badge&logo=adobeacrobatreader&logoColor=white)](https://github.com/Mohilc/meiyonpersonalai)
 [![NVIDIA NIM](https://img.shields.io/badge/NVIDIA%20NIM-DiffusionGemma%20%7C%20Nemotron%20OCR%20v2-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://build.nvidia.com)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Mode-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://sqlite.org)
-[![Tests Passing](https://img.shields.io/badge/Tests-153%20Python%20%2B%205%20Rust-10B981?style=for-the-badge&logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests Passing](https://img.shields.io/badge/Tests-160%20Python%20%2B%205%20Rust-10B981?style=for-the-badge&logo=pytest&logoColor=white)](https://pytest.org)
 [![Telegram Bot](https://img.shields.io/badge/Telegram-@Meiyon__ai__bot-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/Meiyon_ai_bot)
 [![WhatsApp Chat](https://img.shields.io/badge/WhatsApp-Twilio%20API-25D366?style=for-the-badge&logo=whatsapp&logoColor=white)](https://twilio.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
@@ -311,7 +312,7 @@ flowchart LR
 
 ## 8. Collaborative Multi-Agent Orchestration & Autonomous Tool Suite
 
-Meiyon runs a **Collaborative 8-Agent Network** ([`app/services/multi_agent_service.py`](app/services/multi_agent_service.py) + [`app/services/agent_service.py`](app/services/agent_service.py)) backed by **32 callable `@tool` capabilities** and NVIDIA NIM / MeiyonGate dual-tier routing:
+Meiyon runs a **Collaborative 8-Agent Network** ([`app/services/multi_agent_service.py`](app/services/multi_agent_service.py) + [`app/services/agent_service.py`](app/services/agent_service.py)) backed by **33 callable `@tool` capabilities** and NVIDIA NIM / MeiyonGate dual-tier routing:
 
 - **Master Supervisor (`supervisor`)**: Analyzes every incoming request (`route_prompt_to_agent`), selects the optimal primary specialist, and recommends collaborating helpers when requests span multiple domains.
 - **7 Domain Specialists**:
@@ -324,7 +325,7 @@ Meiyon runs a **Collaborative 8-Agent Network** ([`app/services/multi_agent_serv
   7. **Vision & Voice Multimodal (`perception`)**: Image visual recognition, Nemotron OCR & voice speech transcription.
 - **Peer-to-Peer Delegation (`ask_agent_for_help`)**: Any specialist can call any other teammate mid-workflow (`delegate_to_agent`) with circular-loop prevention, recursion depth bounds (`max_depth=3`, `max_handoffs=4`), and SQLite handoff tracing (`agent_handoffs`).
 
-### Highlights from the 32 Agentic Tools:
+### Highlights from the 33 Agentic Tools:
 | Tool Name | Domain | Capability |
 | :--- | :--- | :--- |
 | `get_college_attendance` | Academic | Overall %, subject breakdown, 75% alerts & classes needed |
@@ -340,7 +341,8 @@ Meiyon runs a **Collaborative 8-Agent Network** ([`app/services/multi_agent_serv
 | `send_email_message` / `stage_incoming_email_reply` | Comms | Direct Gmail SMTP mail send & HITL reply staging |
 | `check_linkedin_inbox` / `get_linkedin_profile_info` | LinkedIn | Scrape live LinkedIn inbox & connection invitations with honest `AUTH_REQUIRED` status |
 | `publish_linkedin_post` / `send_linkedin_connection_invite` | LinkedIn | Publish feed updates & stage connection invites |
-| `rag_jev_knowledge_search` | RAG+JEV | Hybrid Dense+Lexical RRF search + 3-Axis Joint Evidence Verification across Inbox, LinkedIn, Memories, Tasks & Jobs |
+| `okf_knowledge_lookup`     | OKF      | Deterministic Markdown+YAML knowledge lookup & 1-hop graph traversal across `knowledge/*.md` |
+| `rag_jev_knowledge_search` | OKF+RAG+JEV | Hybrid OKF + Dense/Lexical RRF search + 3-Axis Joint Evidence Verification across OKF, Inbox, LinkedIn, Memories, Tasks & Jobs |
 | `verify_sender_security_context` | Security | Fast allowlist/scam check via Verification RAG vector index |
 | `get_executive_briefing` | Strategy | Fetch daily top 3 priorities, overdue items & advice |
 | `remember_user_rule`     | Memory   | Persist habits, tone preferences, or rules permanently |
@@ -459,11 +461,16 @@ When you speak to Meiyon without slash commands, the system activates a warm, co
 
 ---
 
-## 12. EmailAI Verification RAG & Hybrid RAG + JEV
+## 12. OKF (Open Knowledge Format) + Hybrid RAG + JEV Verification
 
-Meiyon combines **EmailAI Verification RAG** (Google Drive + Supabase pgvector allowlists/scam patterns) with a multi-source **Hybrid RAG + Joint Evidence Verification (`RAG + JEV`)** engine (`app/services/rag_jev_service.py`) that grounds every agent reply, email inbox read, LinkedIn check, and Telegram/WhatsApp `/rag` or `/jev` lookup in verifiable evidence.
+Meiyon pairs Google Cloud's **Open Knowledge Format (`OKF`)** ([`app/services/okf_service.py`](app/services/okf_service.py) + [`knowledge/`](knowledge/)) with **EmailAI Verification RAG** (Google Drive + Supabase pgvector) and **Hybrid RAG + Joint Evidence Verification (`RAG + JEV`)** (`app/services/rag_jev_service.py`) so agents resolve canonical policies with zero chunking distortion while verifying live Inbox, LinkedIn, and external recruiter claims.
 
-### Hybrid RAG + JEV Architecture (`app/services/rag_jev_service.py`):
+### Canonical OKF + RAG Architecture:
+- **Git-Native OKF Markdown Bundle (`knowledge/*.md`)**: Curated YAML-frontmatter concepts (`profile-and-goals.md`, `academic-policy.md`, `security-and-scams.md`, `communications-and-mcp.md`, `multi-agent-workflows.md`, `index.md`, `log.md`) cached by directory `mtime_ns` for sub-millisecond deterministic lookup + 1-hop graph link expansion.
+- **Intelligent OKF vs RAG Query Router (`classify_knowledge_route` / `retrieve_okf_and_rag`)**:
+  - `OKF_PRIMARY`: canonical rules (e.g., 75% attendance formula, HITL gates, agent roster) resolve directly from OKF in `<1ms` without scanning live DB/IMAP corpora.
+  - `RAG_PRIMARY` & `HYBRID_OKF_RAG`: merges canonical OKF concepts with live multi-source Hybrid RRF retrieval.
+- **Safe Knowledge Promotion (`promote_concept_to_okf` / `/okf promote`)**: Sanitizes against prompt injection before writing verified rules into `knowledge/learned/*.md`, `index.md`, and `log.md`.
 - **6-Source Corpus Collection (`collect_rag_corpus`)**: Indexes **live synced Gmail Inbox**, **LinkedIn interactions**, **active Tasks**, **Reminders**, **tracked Jobs**, and **learned Memories** alongside **Verification RAG (`verification_rag`)**.
 - **Hybrid Reciprocal Rank Fusion (`retrieve_rag_context`)**: Combines 128-dim normalized word-unigram + char-trigram cosine similarity with weighted lexical overlap via **Reciprocal Rank Fusion (RRF)** (`rrf = 1/(60+vec_rank) + 1/(60+lex_rank)`).
 - **3-Axis Joint Evidence Verification (`joint_evidence_verify`)**:
@@ -636,7 +643,8 @@ agenticai/
 │   │   └── task.py                   # Task & reminder models
 │   ├── services/                     # Business Logic & Integrations
 │   │   ├── academic_service.py       # Attendance tracking, absences & ReportLab PDF
-│   │   ├── agent_service.py          # LangChain specialists & 32-tool suite (including ask_agent_for_help delegation)
+│   │   ├── agent_service.py          # LangChain specialists & 33-tool suite (including okf_knowledge_lookup & ask_agent_for_help)
+│   │   ├── okf_service.py            # Open Knowledge Format (OKF) Markdown+YAML loader, router & graph traversal
 │   │   ├── multi_agent_service.py    # 8-agent Supervisor router, peer-to-peer handoffs & SQLite trace logging
 │   │   ├── audit_service.py          # Security audit trail & gate evaluation
 │   │   ├── autofill/                 # Autonomous Form & Link Autofill Engine
@@ -701,6 +709,14 @@ agenticai/
 │   ├── autonomous_form_autofill_guide.md # Autofill engine & bookmarklet guide
 │   ├── google_drive_setup_guide.md   # Google Drive Service Account setup for RAG
 │   └── unsloth_finetuning_guide.md   # Unsloth AI fine-tuning & Ollama deployment guide
+├── knowledge/                        # Canonical Open Knowledge Format (OKF) Bundle
+│   ├── index.md                      # Master OKF concept graph index
+│   ├── log.md                        # Chronological OKF curation & promotion log
+│   ├── profile-and-goals.md          # Verified identity, skills & zero-hallucination resume rules
+│   ├── academic-policy.md            # Mandatory 75% attendance formula & academic commands
+│   ├── security-and-scams.md         # HITL /approve, injection defense & JEV score caps
+│   ├── communications-and-mcp.md     # Live Gmail IMAP UTC & honest LinkedIn AUTH_REQUIRED SOP
+│   └── multi-agent-workflows.md      # 8-agent Supervisor + ask_agent_for_help topology
 ├── mcp_servers/                      # Model Context Protocol (FastMCP) Servers
 │   ├── task_server.py                # Tasks & Important Data Server (Zapier MCP / SQLite)
 │   ├── gmail_server.py               # Gmail MCP server (Zapier MCP / IMAP/SMTP)
@@ -721,7 +737,7 @@ agenticai/
 │       └── train_unsloth.py          # Standalone Unsloth training script
 ├── sql/                              # Database Schemas & Migrations
 │   └── create_verification_vectors.sql # Standalone Supabase pgvector table DDL
-├── tests/                            # Automated Pytest Suite (153/153 Python + 5/5 Rust Cargo Tests)
+├── tests/                            # Automated Pytest Suite (160/160 Python + 5/5 Rust Cargo Tests)
 │   ├── test_academic.py              # Attendance, absence, assignment & PDF tests (5 tests)
 │   ├── test_agent.py                 # LangChain reasoning, company verify, mail, LinkedIn, reminders & memory tests (12 tests)
 │   ├── test_api.py                   # REST endpoint, security & backdoor tests (6 tests)
@@ -739,6 +755,7 @@ agenticai/
 │   ├── test_model_training.py        # Unsloth dataset, quality & auth tests (11 tests)
 │   ├── test_multi_agent.py           # 8-agent routing, peer delegation, loop guards & workflow API tests (5 tests)
 │   ├── test_multimodal.py            # Vision recognition, Voice speech-to-text & media webhooks (7 tests)
+│   ├── test_okf_rag.py               # Open Knowledge Format (OKF), router, 1-hop graph & OKF+RAG+JEV tests (7 tests)
 │   ├── test_prompts.py               # Executive prompts & HITL protocol tests (10 tests)
 │   ├── test_rag_jev_and_comms.py     # Hybrid RAG+JEV, live Gmail UTC sort & LinkedIn auth/scraper tests (6 tests)
 │   ├── test_reminders.py             # Reminder delivery & snooze tests (1 test)
@@ -781,8 +798,11 @@ agenticai/
 | `POST` | `/api/verification/sync-drive` | Triggers Google Drive sync into Supabase pgvector | `VERIFICATION_SYNC_SECRET` |
 | `POST` | `/api/verification/verify` | Live message verification against Supabase pgvector | Fast Sub-Millisecond |
 | `GET` | `/api/verification/status` | Verification RAG vector store health and stats | Read-only |
-| `POST` | `/api/verification/rag-jev` | Hybrid RRF RAG retrieval + 3-Axis Joint Evidence Verification | Injection & Scam Capped |
+| `POST` | `/api/verification/rag-jev` | Hybrid OKF + RRF RAG retrieval + 3-Axis Joint Evidence Verification | Injection & Scam Capped |
 | `GET` | `/api/verification/rag-jev/stats` | Indexed cross-source RAG+JEV document counts | Read-only |
+| `GET` | `/api/verification/okf` | Canonical OKF Markdown index & graph edge summary | Read-only |
+| `POST` | `/api/verification/okf/query` | Deterministic OKF concept + 1-hop link-graph lookup | Sub-millisecond Cached |
+| `POST` | `/api/verification/okf/promote` | Promote verified rule into canonical `knowledge/learned/*.md` | `VERIFICATION_SYNC_SECRET` & Injection Guard |
 | `GET` | `/api/academic/attendance/summary` | Overall and subject-wise attendance percentages | Read-only |
 | `POST` | `/api/academic/attendance/mark` | Logs class attendance (PRESENT / ABSENT) with notes | Ledger Write |
 | `GET` | `/api/academic/attendance/absences` | Detailed absence history with notes and timestamps | Read-only |

@@ -47,6 +47,7 @@ AGENT_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
         "tools": [
             "get_executive_briefing",
+            "okf_knowledge_lookup",
             "rag_jev_knowledge_search",
             "list_reminders_and_memories",
         ],
@@ -81,6 +82,7 @@ AGENT_REGISTRY: Dict[str, Dict[str, Any]] = {
             "mark_subject_attendance",
             "get_pending_assignments",
             "add_college_assignment",
+            "okf_knowledge_lookup",
         ],
     },
     "career": {
@@ -117,6 +119,7 @@ AGENT_REGISTRY: Dict[str, Dict[str, Any]] = {
             "list_reminders_and_memories",
             "reflect_and_improve_self",
             "get_executive_briefing",
+            "okf_knowledge_lookup",
         ],
     },
     "research": {
@@ -129,17 +132,19 @@ AGENT_REGISTRY: Dict[str, Dict[str, Any]] = {
         "tools": [
             "search_google_web",
             "verify_company_details",
+            "okf_knowledge_lookup",
             "rag_jev_knowledge_search",
         ],
     },
     "security_rag": {
-        "name": "Security & Hybrid RAG+JEV Agent",
-        "short_role": "RAG+JEV Evidence & Scam Verifier",
+        "name": "Security & Hybrid OKF+RAG+JEV Agent",
+        "short_role": "OKF+RAG+JEV Evidence & Scam Verifier",
         "description": (
-            "Performs 3-axis Joint Evidence Verification (RAG+JEV), prompt-injection scanning, "
-            "Verification RAG pgvector allowlist checks, and fraud risk auditing."
+            "Combines canonical OKF Markdown knowledge graphs with 3-axis Joint Evidence Verification "
+            "(RAG+JEV), prompt-injection scanning, Verification RAG pgvector allowlist checks, and fraud risk auditing."
         ),
         "tools": [
+            "okf_knowledge_lookup",
             "rag_jev_knowledge_search",
             "verify_sender_security_context",
             "verify_company_details",
@@ -190,6 +195,9 @@ AGENT_ALIASES: Dict[str, str] = {
     "search": "research",
     "company": "research",
     "security": "security_rag",
+    "okf": "security_rag",
+    "knowledge": "security_rag",
+    "policy": "security_rag",
     "rag": "security_rag",
     "jev": "security_rag",
     "scam": "security_rag",
@@ -228,8 +236,9 @@ _ROUTING_KEYWORDS: Dict[str, Tuple[Tuple[str, float], ...]] = {
         ("company", 2.5), ("valid company", 3.2), ("legit", 2.2), ("look up", 2.2),
     ),
     "security_rag": (
-        ("rag", 3.2), ("jev", 3.4), ("evidence", 2.8), ("scam", 3.0), ("phishing", 3.2),
-        ("injection", 3.0), ("fraud", 3.0), ("verify sender", 3.2), ("trust score", 2.8),
+        ("okf", 3.4), ("rag", 3.2), ("jev", 3.4), ("evidence", 2.8), ("policy", 2.6),
+        ("architecture", 2.4), ("scam", 3.0), ("phishing", 3.2), ("injection", 3.0),
+        ("fraud", 3.0), ("verify sender", 3.2), ("trust score", 2.8),
     ),
     "perception": (
         ("data:image/", 4.0), ("data:audio/", 4.0), ("see this image", 3.5), ("recognize image", 3.5),

@@ -216,9 +216,11 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             "• `/supabase` - View Supabase cloud connection & stored files\n"
             "• `/supabase backup` - Trigger instant cloud database backup to Supabase\n"
             "• `/supabase restore` - Restore latest cloud database snapshot\n\n"
-            "🔍 *Google Search, RAG + JEV & Live Web Intelligence:*\n"
+            "🔍 *Google Search, OKF + RAG + JEV & Live Intelligence:*\n"
             "• `/search <query>` - Real-time Google search (e.g. `/search latest edge AI drone models`)\n"
-            "• `/rag <query>` / `/jev <query>` - Hybrid RAG + Joint Evidence Verification cross-source check\n"
+            "• `/okf <query>` | `/okf index` - Query or inspect canonical OKF Markdown knowledge graph\n"
+            "• `/okf promote <Title> | <Fact>` - Promote a verified rule into canonical OKF knowledge\n"
+            "• `/rag <query>` / `/jev <query>` - Hybrid OKF + RAG + Joint Evidence Verification cross-source check\n"
             "• `/learnweb <topic>` - Research topic on Google & record facts to memory\n\n"
             "🤖 *Multi-Agent Collaborative Team:*\n"
             "• `/agents` - View all 8 specialized Meiyon agents & recent handoffs\n"
@@ -617,6 +619,48 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
         body_out = trace.get("reply") or llm_service.generate_contextual_fallback(task_q, candidate_name=profile.full_name)
         return f"🤖 *Multi-Agent Workflow:* `{chain}`\n\n{body_out}"
 
+    if cmd == "/okf" or cmd.startswith("/okf "):
+        from app.services import okf_service
+        arg = clean_text[4:].strip()
+        if not arg or arg.lower() == "index":
+            summary = okf_service.get_okf_summary()
+            concept_lines = [
+                f"• *{c['title']}* (`{c['type']}`, `{c['rel_path']}`)"
+                for c in summary.get("concepts", [])[:10]
+            ]
+            return (
+                "📚 *CANONICAL OKF KNOWLEDGE GRAPH*\n"
+                f"• Concepts: `{summary.get('total_concepts', 0)}` | Link Edges: `{summary.get('graph_edges', 0)}`\n\n"
+                + "\n".join(concept_lines or ["No OKF concepts indexed yet."])
+            )
+        if arg.lower().startswith("promote "):
+            payload = arg[8:].strip()
+            if "|" not in payload:
+                return "Usage: `/okf promote <Title> | <Verified content>`"
+            title, content = [part.strip() for part in payload.split("|", 1)]
+            try:
+                promoted = okf_service.promote_concept_to_okf(title=title, content=content)
+            except ValueError as ve:
+                return f"⚠️ *OKF Promotion Blocked:* {ve}"
+            return (
+                f"✅ *Promoted to Canonical OKF:* `{promoted['rel_path']}`\n"
+                f"_{title}_ is now versioned in `knowledge/index.md` & `knowledge/log.md`."
+            )
+
+        res = okf_service.query_okf_bundle(query=arg, top_k=3, include_linked=True)
+        lines = [
+            f"📚 *OKF Knowledge Lookup* (`{res['route']}`)",
+            f"Scanned `{res['total_concepts']}` concepts:",
+        ]
+        for idx, m in enumerate(res.get("matches", []), 1):
+            lines.append(f"{idx}. *[{m['type'].upper()}]* {m['title']} (`{m['okf_score']}`)\n   _{m['excerpt'][:170]}_")
+        if not res.get("matches"):
+            lines.append("No direct OKF match — try `/rag " + arg + "` for live Inbox/DB hybrid search.")
+        if res.get("linked_concepts"):
+            linked_titles = ", ".join(lc["title"] for lc in res["linked_concepts"][:3])
+            lines.append(f"\n🔗 *Linked OKF Concepts:* {linked_titles}")
+        return "\n".join(lines)
+
     if cmd.startswith("/rag ") or cmd.startswith("/jev "):
         from app.services import rag_jev_service
         q = clean_text.split(" ", 1)[1].strip()
@@ -624,9 +668,11 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             return "Usage: `/rag <query or company/email check>`"
         res = rag_jev_service.joint_evidence_verify(query=q, verify_external=True, top_k=5)
         lines = [
-            f"🔎 *RAG + JEV Verdict:* `{res['jev_verdict']}` (Score `{res['jev_score']}`)",
-            f"• RAG Grounding: `{res['rag_grounding_score']}` | Security Trust: `{res['security_trust_score']}`",
+            f"🔎 *OKF + RAG + JEV Verdict:* `{res['jev_verdict']}` (Score `{res['jev_score']}`)",
+            f"• Route: `{res.get('knowledge_route', 'HYBRID_OKF_RAG')}` | OKF: `{res.get('okf_grounding_score', 0.0)}` | RAG: `{res['rag_grounding_score']}` | Security: `{res['security_trust_score']}`",
         ]
+        for idx, m in enumerate(res.get("okf_matches", [])[:2], 1):
+            lines.append(f"OKF {idx}. *[{m['type'].upper()}]* {m['title']} _(score={m['okf_score']})_")
         for idx, c in enumerate(res.get("citations", []), 1):
             lines.append(f"{idx}. *[{c['source_type'].upper()}]* {c['title']} _(rrf={c['rrf_score']})_")
         if res.get("risk_flags"):

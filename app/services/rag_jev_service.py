@@ -1,20 +1,23 @@
-"""Hybrid RAG + JEV (Retrieval-Augmented Generation + Joint Evidence Verification) Engine.
+"""Hybrid OKF + RAG + JEV (Open Knowledge Format + Retrieval-Augmented Generation + Joint Evidence Verification).
 
 Combines:
-1. Multi-Source Hybrid Retrieval (Reciprocal Rank Fusion over 128-dim cosine vectors + BM25-weighted keyword overlap)
+1. Canonical OKF Layer (`app/services/okf_service.py` + `knowledge/*.md`): deterministic, versioned
+   Markdown + YAML-frontmatter + link-graph knowledge with zero chunking distortion on policies & profile.
+2. Multi-Source Hybrid Retrieval (Reciprocal Rank Fusion over 128-dim cosine vectors + BM25-weighted keyword overlap)
    across live Gmail Inbox, LinkedIn interactions, learned memories, tasks/reminders, jobs, and Verification pgvector.
-2. Joint Evidence Verification (JEV): 3-axis joint scoring across local RAG grounding, Verification RAG / injection
+3. Joint Evidence Verification (JEV): 3-axis joint scoring across OKF+RAG grounding, Verification RAG / injection
    security checks, and optional live Web/DNS verification so agents never hallucinate or trust spoofed messages.
 """
 import logging
 import math
 import os
 import re
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.config import settings
 from app.database import get_db_connection
-from app.services import audit_service, communication_service, learning_service
+from app.services import audit_service, communication_service, learning_service, okf_service
 from app.services.verification_rag import vector_index, verifier
 
 logger = logging.getLogger(__name__)
@@ -322,6 +325,42 @@ def _extract_email_or_domain(text: str) -> Tuple[str, str]:
     return sender_email, domain
 
 
+def retrieve_okf_and_rag(
+    query: str,
+    top_k: int = 5,
+    okf_dir: Optional[Path] = None,
+    skip_rag_on_strong_okf: bool = True,
+) -> Dict[str, Any]:
+    """
+    Executes the intelligent OKF + RAG query router:
+      - `OKF_PRIMARY`: canonical profile/policy/rule/architecture queries consult Git-native OKF Markdown + link graph first
+      - `RAG_PRIMARY`: live Inbox/LinkedIn/scam/reminder queries prioritize Hybrid RRF retrieval
+      - `HYBRID_OKF_RAG`: merges canonical OKF concepts (1-hop linked) with live multi-source RAG citations
+    """
+    clean_q = (query or "").strip()
+    okf_res = okf_service.query_okf_bundle(
+        clean_q,
+        top_k=min(max(1, top_k), 3),
+        include_linked=True,
+        okf_dir=okf_dir,
+    )
+    route = okf_res["route"]
+    okf_matches = okf_res.get("matches", [])
+    top_okf_score = okf_matches[0]["okf_score"] if okf_matches else 0.0
+
+    if skip_rag_on_strong_okf and route == "OKF_PRIMARY" and top_okf_score >= 0.35:
+        rag_hits: List[Dict[str, Any]] = []
+    else:
+        rag_hits = retrieve_rag_context(clean_q, top_k=top_k, min_score=0.05)
+
+    return {
+        "knowledge_route": route,
+        "okf_matches": okf_matches,
+        "okf_linked_concepts": okf_res.get("linked_concepts", []),
+        "rag_citations": rag_hits,
+    }
+
+
 def joint_evidence_verify(
     query: str,
     sender_email: Optional[str] = None,
@@ -329,22 +368,34 @@ def joint_evidence_verify(
     message_text: Optional[str] = None,
     verify_external: bool = False,
     top_k: int = 5,
+    okf_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Executes 3-Axis Joint Evidence Verification (JEV) over Hybrid RAG retrieval:
-      Axis 1: Multi-source Hybrid RAG citations (Inbox + LinkedIn + Memories + Tasks + Verification pgvector)
+    Executes 3-Axis Joint Evidence Verification (JEV) over OKF + Hybrid RAG retrieval:
+      Axis 1: Canonical OKF Markdown knowledge + Multi-source Hybrid RAG citations (Inbox + LinkedIn + Memories + Tasks + Verification pgvector)
       Axis 2: Verification RAG allowlist/scam check + Prompt-Injection sanitizer
       Axis 3: Optional Live Google/DNS Company Cross-Verification (`verify_external=True`)
     """
     clean_q = (query or "").strip()
-    retrieved = retrieve_rag_context(clean_q, top_k=top_k, min_score=0.05)
+    routed_bundle = retrieve_okf_and_rag(
+        clean_q,
+        top_k=top_k,
+        okf_dir=okf_dir,
+        skip_rag_on_strong_okf=False,
+    )
+    retrieved = routed_bundle["rag_citations"]
+    okf_matches = routed_bundle["okf_matches"]
+    okf_linked = routed_bundle["okf_linked_concepts"]
+    knowledge_route = routed_bundle["knowledge_route"]
 
     inferred_email, inferred_domain = _extract_email_or_domain(f"{clean_q} {message_text or ''}")
     target_email = (sender_email or inferred_email).strip()
     target_domain = (domain or inferred_domain).strip()
 
-    # Axis 1: RAG Grounding confidence
-    rag_grounding = round(max((r["rrf_score"] for r in retrieved), default=0.0), 4)
+    # Axis 1: OKF Canonical Grounding + Hybrid RAG confidence
+    okf_grounding = round(max((m["okf_score"] for m in okf_matches), default=0.0), 4)
+    live_rag_grounding = round(max((r["rrf_score"] for r in retrieved), default=0.0), 4)
+    rag_grounding = max(live_rag_grounding, round(okf_grounding * 0.92, 4))
 
     # Axis 2: Security sanitization & Verification RAG trust score
     risk_flags: List[str] = []
@@ -409,11 +460,11 @@ def joint_evidence_verify(
     if dedup_flags and sec_score <= 0.30:
         jev_score = min(jev_score, 0.30)
         jev_verdict = "SUSPICIOUS_OR_RISK"
-    elif jev_score >= 0.72 and (retrieved or trust_signals):
+    elif jev_score >= 0.72 and (retrieved or okf_matches or trust_signals):
         jev_verdict = "VERIFIED"
-    elif jev_score >= 0.45 and retrieved:
+    elif jev_score >= 0.45 and (retrieved or okf_matches):
         jev_verdict = "GROUNDED_HIGH"
-    elif retrieved or trust_signals:
+    elif retrieved or okf_matches or trust_signals:
         jev_verdict = "CAUTIOUS_UNVERIFIED"
     else:
         jev_verdict = "NO_EVIDENCE"
@@ -421,16 +472,27 @@ def joint_evidence_verify(
     audit_service.log_audit(
         action_type="RAG_JEV_EVALUATION",
         target_entity="rag_jev",
-        details={"verdict": jev_verdict, "jev_score": jev_score, "hits": len(retrieved), "flags": len(dedup_flags)},
+        details={
+            "verdict": jev_verdict,
+            "jev_score": jev_score,
+            "route": knowledge_route,
+            "okf_hits": len(okf_matches),
+            "hits": len(retrieved),
+            "flags": len(dedup_flags),
+        },
         status="SUCCESS",
     )
 
     return {
         "query": clean_q,
+        "knowledge_route": knowledge_route,
         "jev_verdict": jev_verdict,
         "jev_score": jev_score,
+        "okf_grounding_score": okf_grounding,
         "rag_grounding_score": rag_grounding,
         "security_trust_score": round(sec_score, 4),
+        "okf_matches": okf_matches,
+        "okf_linked_concepts": okf_linked,
         "citations": retrieved,
         "trust_signals": list(dict.fromkeys(trust_signals)),
         "risk_flags": dedup_flags,
@@ -450,15 +512,35 @@ def evaluate_email_with_jev(sender: str, subject: str, body: str) -> Dict[str, A
 
 
 def format_rag_jev_context(query: str, max_docs: int = 5) -> str:
-    """Formats concise RAG + JEV retrieved evidence for automatic agent prompt grounding."""
+    """Formats concise OKF + Hybrid RAG + JEV retrieved evidence for automatic agent prompt grounding."""
+    fast_bundle = retrieve_okf_and_rag(query, top_k=max_docs, skip_rag_on_strong_okf=True)
+    if (
+        fast_bundle["knowledge_route"] == "OKF_PRIMARY"
+        and fast_bundle["okf_matches"]
+        and not fast_bundle["rag_citations"]
+    ):
+        lines = ["=== CANONICAL OKF KNOWLEDGE (route=OKF_PRIMARY) ==="]
+        for idx, m in enumerate(fast_bundle["okf_matches"][:3], 1):
+            lines.append(f"{idx}. [OKF/{m['type'].upper()} | score={m['okf_score']}] {m['title']} ({m['rel_path']}): {m['excerpt'][:200]}")
+        for lc in fast_bundle["okf_linked_concepts"][:2]:
+            lines.append(f"Linked -> [{lc['type']}] {lc['title']} ({lc['rel_path']}): {lc['excerpt'][:110]}")
+        return "\n".join(lines)
+
     res = joint_evidence_verify(query=query, top_k=max_docs, verify_external=False)
+    okf_hits = res.get("okf_matches", [])
     citations = res.get("citations", [])
-    if not citations and not res.get("risk_flags"):
+    if not okf_hits and not citations and not res.get("risk_flags"):
         return ""
 
-    lines = [f"=== HYBRID RAG + JEV EVIDENCE (verdict={res['jev_verdict']}, score={res['jev_score']}) ==="]
-    for idx, c in enumerate(citations[:max_docs], 1):
-        lines.append(f"{idx}. [{c['source_type'].upper()} | rrf={c['rrf_score']}] {c['title']}: {c['snippet'][:180]}")
-    if res.get("risk_flags"):
-        lines.append(f"JEV Risk Alerts: {'; '.join(res['risk_flags'][:3])}")
+    lines: List[str] = []
+    if okf_hits:
+        lines.append(f"=== OKF CANONICAL KNOWLEDGE (route={res.get('knowledge_route')}) ===")
+        for idx, m in enumerate(okf_hits[:2], 1):
+            lines.append(f"{idx}. [OKF/{m['type'].upper()} | score={m['okf_score']}] {m['title']}: {m['excerpt'][:160]}")
+    if citations or res.get("risk_flags"):
+        lines.append(f"=== HYBRID RAG + JEV EVIDENCE (verdict={res['jev_verdict']}, score={res['jev_score']}) ===")
+        for idx, c in enumerate(citations[:max_docs], 1):
+            lines.append(f"{idx}. [{c['source_type'].upper()} | rrf={c['rrf_score']}] {c['title']}: {c['snippet'][:180]}")
+        if res.get("risk_flags"):
+            lines.append(f"JEV Risk Alerts: {'; '.join(res['risk_flags'][:3])}")
     return "\n".join(lines)

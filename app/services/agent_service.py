@@ -519,11 +519,33 @@ if LANGCHAIN_AVAILABLE:
             return f"Error reading LinkedIn profile: {str(e)}"
 
     @tool
-    def rag_jev_knowledge_search(query: str, verify_external: bool = False) -> str:
-        """Searches across live Emails, LinkedIn interactions, learned memories, tasks, reminders, jobs, and Verification RAG
-        using Hybrid RRF retrieval + 3-axis Joint Evidence Verification (JEV).
+    def okf_knowledge_lookup(query: str, include_linked: bool = True) -> str:
+        """Looks up canonical Markdown+YAML knowledge (profile, academic 75% rules, security/HITL policies,
+        communications runbooks, and 8-agent architecture) from the Git-native OKF knowledge graph.
         Args:
-            query: Search query, company/sender check, or factual claim to verify
+            query: Topic, policy rule, workflow question, or concept title
+            include_linked: Also follow 1-hop [[link]] relationships across related OKF files
+        """
+        try:
+            from app.services import okf_service
+            res = okf_service.query_okf_bundle(query=query, top_k=3, include_linked=include_linked)
+            lines = [f"OKF Route: {res['route']} | Concepts Scanned: {res['total_concepts']}"]
+            for idx, m in enumerate(res.get("matches", []), 1):
+                lines.append(f"{idx}. [{m['type'].upper()} | score={m['okf_score']}] {m['title']} ({m['rel_path']})\n   {m['excerpt'][:260]}")
+            if not res.get("matches"):
+                lines.append("No direct OKF canonical match found; run rag_jev_knowledge_search for live inbox/DB RAG.")
+            for lc in res.get("linked_concepts", [])[:3]:
+                lines.append(f"Linked -> [{lc['type']}] {lc['title']} ({lc['rel_path']}): {lc['excerpt'][:140]}")
+            return "\n".join(lines)
+        except Exception as e:
+            return f"OKF lookup error: {str(e)}"
+
+    @tool
+    def rag_jev_knowledge_search(query: str, verify_external: bool = False) -> str:
+        """Searches canonical OKF knowledge plus live Emails, LinkedIn interactions, learned memories, tasks, reminders,
+        jobs, and Verification RAG using Hybrid OKF+RRF retrieval + 3-axis Joint Evidence Verification (JEV).
+        Args:
+            query: Search query, policy rule, company/sender check, or factual claim to verify
             verify_external: Also run live Google + DNS cross-verification on external companies/domains
         """
         try:
@@ -534,8 +556,10 @@ if LANGCHAIN_AVAILABLE:
                 top_k=5,
             )
             lines = [
-                f"RAG+JEV Verdict: {res['jev_verdict']} (Joint Score: {res['jev_score']} | RAG: {res['rag_grounding_score']} | Security: {res['security_trust_score']})"
+                f"OKF+RAG+JEV Verdict: {res['jev_verdict']} (Route: {res.get('knowledge_route', 'HYBRID_OKF_RAG')} | Joint Score: {res['jev_score']} | OKF: {res.get('okf_grounding_score', 0.0)} | RAG: {res['rag_grounding_score']} | Security: {res['security_trust_score']})"
             ]
+            for idx, m in enumerate(res.get("okf_matches", [])[:2], 1):
+                lines.append(f"OKF {idx}. [{m['type'].upper()} | score={m['okf_score']}] {m['title']} ({m['rel_path']})\n   {m['excerpt'][:180]}")
             for idx, c in enumerate(res.get("citations", []), 1):
                 lines.append(f"{idx}. [{c['source_type'].upper()} | rrf={c['rrf_score']}] {c['title']}\n   {c['snippet'][:180]}")
             if res.get("trust_signals"):
@@ -557,6 +581,7 @@ if LANGCHAIN_AVAILABLE:
         send_linkedin_connection_invite,
         check_linkedin_inbox,
         get_linkedin_profile_info,
+        okf_knowledge_lookup,
         rag_jev_knowledge_search,
     ])
 
@@ -840,7 +865,7 @@ def save_agent_conversation_turn(session_id: str, user_text: str, assistant_text
 
 
 def _needs_rag_pregrounding(prompt: Optional[str]) -> bool:
-    """Skips automatic RAG corpus sweep for greetings and direct single-intent timer/attendance prompts."""
+    """Skips automatic OKF+RAG corpus sweep for greetings and direct single-intent timer/attendance prompts."""
     low = (prompt or "").strip().lower()
     if len(low) < 8:
         return False
@@ -848,8 +873,10 @@ def _needs_rag_pregrounding(prompt: Optional[str]) -> bool:
         k in low
         for k in (
             "email", "mail", "gmail", "inbox", "linkedin", "recruiter", "company",
-            "valid", "legit", "scam", "verify", "phish", "rag", "jev", "evidence",
-            "remember", "memory", "job", "project", "application", "who", "what", "when", "why",
+            "valid", "legit", "scam", "verify", "phish", "okf", "rag", "jev", "evidence",
+            "remember", "memory", "job", "project", "application", "policy", "rule",
+            "75%", "formula", "hitl", "architecture", "agent", "degree", "college",
+            "who", "what", "when", "why",
         )
     )
 
@@ -940,7 +967,7 @@ def get_agent_instance(use_reasoning_model: bool = False):
             "RULES (MANDATORY):\n"
             "1. ALWAYS call live tools before answering about companies/scams (`verify_company_details`/`search_google_web`), "
             "live inbox (`get_recent_inbox_emails`/`read_specific_email`), LinkedIn (`check_linkedin_inbox`/`get_linkedin_profile_info`), "
-            "RAG+JEV (`rag_jev_knowledge_search`), reminders/memories (`schedule_reminder`/`remember_user_rule`/`list_reminders_and_memories`/`reflect_and_improve_self`), "
+            "OKF+RAG+JEV (`okf_knowledge_lookup`/`rag_jev_knowledge_search`), reminders/memories (`schedule_reminder`/`remember_user_rule`/`list_reminders_and_memories`/`reflect_and_improve_self`), "
             "vision/voice (`see_and_recognize_image`/`recognize_voice_message`), or cross-domain help (`ask_agent_for_help`).\n"
             "2. Mail & LinkedIn writes: explicit send mail -> `send_email_message`; reply to inbox -> `stage_incoming_email_reply` (HITL `/approve`); "
             "LinkedIn post -> `publish_linkedin_post`. Never fabricate success on `AUTH_REQUIRED`/`ERROR`.\n"
@@ -1003,7 +1030,7 @@ def _needs_mandatory_tool_call(prompt: str) -> bool:
         "remind", "reminder", "remember", "memory", "reflect", "improve",
         "attendance", "assignment", "task", "autofill", "briefing",
         "transcribe", "recognize image", "see this image", "analyze image", "data:image/", "data:audio/",
-        "rag", "jev", "evidence", "source"
+        "okf", "policy", "formula", "rag", "jev", "evidence", "source"
     ))
 
 

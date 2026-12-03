@@ -157,10 +157,11 @@ def test_multi_agent_api_routes_and_bot_commands(monkeypatch):
 
 
 def test_specialist_tool_subset_and_ask_agent_tool_registered():
-    """Verify ALL_AGENT_TOOLS contains ask_agent_for_help (32 total) and specialist toolkits are focused."""
+    """Verify ALL_AGENT_TOOLS contains ask_agent_for_help and okf_knowledge_lookup (33 total) with focused toolkits."""
     tool_names = [t.name for t in agent_service.ALL_AGENT_TOOLS]
     assert "ask_agent_for_help" in tool_names
-    assert len(tool_names) == 32
+    assert "okf_knowledge_lookup" in tool_names
+    assert len(tool_names) == 33
 
     academic_names = set(multi_agent_service.get_specialist_tool_names("academic"))
     assert "get_college_attendance" in academic_names
