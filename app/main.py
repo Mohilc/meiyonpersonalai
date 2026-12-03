@@ -3,10 +3,7 @@ import os
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from pathlib import Path
 from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from app.config import settings
@@ -151,17 +148,19 @@ app.include_router(routes_verification.router)
 app.include_router(routes_training.router)
 app.include_router(routes_autofill.router)
 
-# Static and Web Dashboard
-STATIC_DIR = Path(__file__).parent / "static"
-STATIC_DIR.mkdir(exist_ok=True)
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
 @app.get("/", include_in_schema=False)
-async def serve_dashboard():
-    index_file = STATIC_DIR / "index.html"
-    if index_file.exists():
-        return FileResponse(index_file)
-    return {"message": "Personal AI Manager API is running. Dashboard HTML not found."}
+async def service_root():
+    """Headless status endpoint for Telegram & WhatsApp Personal AI Manager."""
+    return {
+        "app": "Meiyon - Executive Personal AI Manager",
+        "version": settings.APP_VERSION,
+        "mode": "HEADLESS_TELEGRAM_WHATSAPP_ONLY",
+        "channels": {
+            "telegram": settings.TELEGRAM_ENABLED and bool(settings.TELEGRAM_BOT_TOKEN),
+            "whatsapp": settings.WHATSAPP_ENABLED,
+        },
+        "status": "healthy",
+    }
 
 if __name__ == "__main__":
     import uvicorn

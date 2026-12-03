@@ -254,11 +254,10 @@ def test_routes_vision_voice_and_multimodal_chat(monkeypatch):
     assert "AeroVision" in mm_data["vision_summary"]
     assert set(mm_data["media_used"]) == {"voice", "image"}
 
-    # Dashboard includes Image + Live Mic Voice controls
+    # Root serves headless Telegram & WhatsApp status JSON (Web UI removed)
     dash = client.get("/")
     assert dash.status_code == 200
-    assert "btn-mm-pick-image" in dash.text
-    assert "btn-mm-record-voice" in dash.text
+    assert dash.json()["mode"] == "HEADLESS_TELEGRAM_WHATSAPP_ONLY"
 
 
 def test_telegram_and_whatsapp_media_webhooks(monkeypatch):

@@ -16,6 +16,8 @@ def test_api_dashboard_served():
     res = client.get("/")
     assert res.status_code == 200
     assert "Personal AI Manager" in res.text
+    assert res.json()["mode"] == "HEADLESS_TELEGRAM_WHATSAPP_ONLY"
+    assert client.get("/static/index.html").status_code == 404
 
 def test_api_tasks_crud_and_complete():
     # 1. Create task

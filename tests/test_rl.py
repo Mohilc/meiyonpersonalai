@@ -163,7 +163,7 @@ def test_rl_api_routes_status_reward_episodes_and_feedback():
 
     dash = client.get("/")
     assert dash.status_code == 200
-    assert "mm-rl-badge" in dash.text
+    assert dash.json()["mode"] == "HEADLESS_TELEGRAM_WHATSAPP_ONLY"
 
 
 def test_rl_grpo_rewards_and_dpo_export_pipeline(tmp_path):

@@ -486,7 +486,7 @@ if LANGCHAIN_AVAILABLE:
             if res.status in ("AUTH_REQUIRED", "ERROR"):
                 return (
                     f"LinkedIn {res.status}: {res.message}. "
-                    "Instruct Mohil to refresh his LinkedIn session cookie ('li_at') in Web Dashboard -> Communications & MCP -> Configure."
+                    "Instruct Mohil to update his LinkedIn session cookie ('li_at') in .env or via POST /api/communication/mcp/config."
                 )
             items = mcp_service.list_linkedin_interactions(limit=max(1, min(limit * 2, 20)))
             if not items:
@@ -839,8 +839,23 @@ def save_agent_conversation_turn(session_id: str, user_text: str, assistant_text
         conn.close()
 
 
+def _needs_rag_pregrounding(prompt: Optional[str]) -> bool:
+    """Skips automatic RAG corpus sweep for greetings and direct single-intent timer/attendance prompts."""
+    low = (prompt or "").strip().lower()
+    if len(low) < 8:
+        return False
+    return any(
+        k in low
+        for k in (
+            "email", "mail", "gmail", "inbox", "linkedin", "recruiter", "company",
+            "valid", "legit", "scam", "verify", "phish", "rag", "jev", "evidence",
+            "remember", "memory", "job", "project", "application", "who", "what", "when", "why",
+        )
+    )
+
+
 def _build_dynamic_runtime_context(user_prompt: Optional[str] = None) -> str:
-    """Compiles fresh timestamp, learned memories, active reminders, and Hybrid RAG+JEV evidence."""
+    """Compiles fresh timestamp, learned memories, active reminders, and selective RAG+JEV evidence."""
     now_ist = datetime.now(reminder_service.IST_TZ).strftime("%A, %B %d, %Y at %I:%M %p IST")
     parts = [f"CURRENT LOCAL TIME (Asia/Kolkata): {now_ist}"]
 
@@ -861,10 +876,10 @@ def _build_dynamic_runtime_context(user_prompt: Optional[str] = None) -> str:
     except Exception:
         pass
 
-    if user_prompt and len(user_prompt.strip()) >= 6:
+    if _needs_rag_pregrounding(user_prompt):
         try:
             from app.services import rag_jev_service
-            rag_block = rag_jev_service.format_rag_jev_context(user_prompt, max_docs=4)
+            rag_block = rag_jev_service.format_rag_jev_context(user_prompt or "", max_docs=3)
             if rag_block:
                 parts.append(rag_block)
         except Exception:
@@ -913,36 +928,23 @@ def get_agent_instance(use_reasoning_model: bool = False):
             base_url=base_url,
             api_key=api_key,
             model=model_name,
-            temperature=0.25,
-            max_tokens=550,
-            request_timeout=12.0,
-            max_retries=1
+            temperature=0.2,
+            max_tokens=320,
+            request_timeout=8.0,
+            max_retries=0
         )
 
         profile = profile_service.get_profile()
         system_prompt = (
-            f"You are Meiyon, {profile.full_name}'s fast, sharp, warm human AI partner.\n\n"
-            f"TOOL EXECUTION RULES (MANDATORY):\n"
-            f"1. COMPANY / DOMAIN CHECKS: Whenever asked about any company, startup, employer, recruiter, or whether it is valid/legit/scam, ALWAYS call `verify_company_details` (or `search_google_web`) first. Never guess from memory.\n"
-            f"2. LIVE WEB LOOKUPS: Call `search_google_web` for current facts, news, or unknown info.\n"
-            f"3. EMAIL DISPATCH: When Mohil explicitly tells you to send a mail with a recipient and message, call `send_email_message` directly. When replying to an existing incoming inbox email, call `stage_incoming_email_reply` (keeps HITL `/approve`).\n"
-            f"4. LINKEDIN: When Mohil tells you to post/publish on LinkedIn, craft concise post copy and call `publish_linkedin_post`. Report exact live status (`POSTED` or `AUTH_REQUIRED`); never claim success if a tool returns error/auth failure.\n"
-            f"5. REMINDER vs REMEMBER TASK RULES:\n"
-            f"   - 'reminder' / 'remind' = time-based alert task -> use `schedule_reminder`, `list_upcoming_reminders`, `snooze_active_reminder`, `dismiss_active_reminder`.\n"
-            f"   - 'remember' = long-term self-learning memory/rule/fact -> use `remember_user_rule` or `get_learned_memories`.\n"
-            f"   - When Mohil gives BOTH 'reminder' and 'remember' (or asks for lists one-by-one), execute BOTH or call `list_reminders_and_memories` and format items cleanly 1-by-1.\n"
-            f"   - When asked to optimize/clean/improve memory, call `reflect_and_improve_self`.\n"
-            f"6. VISION & VOICE RECOGNITION:\n"
-            f"   - When Mohil provides an image URL, image path, or asks to see/inspect/recognize an image, call `see_and_recognize_image`.\n"
-            f"   - When Mohil provides an audio/voice URL, audio path, or asks to transcribe/recognize voice, call `recognize_voice_message`.\n"
-            f"7. LIVE INBOX, LINKEDIN & HYBRID RAG+JEV EVIDENCE:\n"
-            f"   - When Mohil asks to check/read/see Gmail or inbox messages, ALWAYS call `get_recent_inbox_emails` (and `read_specific_email` for full content). Report exact sender, subject, UTC timestamp, and `[JEV]` verification status.\n"
-            f"   - When Mohil asks to check LinkedIn messages, invitations, or profile status, call `check_linkedin_inbox` or `get_linkedin_profile_info`. If status is `AUTH_REQUIRED` or `ERROR`, report the exact cause honestly and guide him to refresh the LinkedIn session (`li_at`); never invent fake messages.\n"
-            f"   - For cross-source questions or evidence-backed recall, call `rag_jev_knowledge_search` to retrieve Hybrid RAG + JEV verified facts.\n"
-            f"8. MULTI-AGENT COLLABORATION:\n"
-            f"   - If any part of Mohil's request goes beyond your assigned tools, call `ask_agent_for_help(target_agent, task_or_question, reason)` to get help from the matching specialist agent (`comms`, `academic`, `career`, `planner`, `research`, `security_rag`, `perception`).\n\n"
-            f"{TWO_WAY_CONVERSATION_INSTRUCTIONS}\n\n"
-            f"{RESPONSE_INSTRUCTIONS}"
+            f"You are Meiyon, {profile.full_name}'s fast, sharp, warm Telegram & WhatsApp AI partner.\n"
+            "RULES (MANDATORY):\n"
+            "1. ALWAYS call live tools before answering about companies/scams (`verify_company_details`/`search_google_web`), "
+            "live inbox (`get_recent_inbox_emails`/`read_specific_email`), LinkedIn (`check_linkedin_inbox`/`get_linkedin_profile_info`), "
+            "RAG+JEV (`rag_jev_knowledge_search`), reminders/memories (`schedule_reminder`/`remember_user_rule`/`list_reminders_and_memories`/`reflect_and_improve_self`), "
+            "vision/voice (`see_and_recognize_image`/`recognize_voice_message`), or cross-domain help (`ask_agent_for_help`).\n"
+            "2. Mail & LinkedIn writes: explicit send mail -> `send_email_message`; reply to inbox -> `stage_incoming_email_reply` (HITL `/approve`); "
+            "LinkedIn post -> `publish_linkedin_post`. Never fabricate success on `AUTH_REQUIRED`/`ERROR`.\n"
+            "3. STYLE: Ultra-crisp mobile reply (1-4 short lines or tight bullets, direct answer first, natural contractions, zero corporate filler)."
         )
 
         selected_tools = ALL_AGENT_TOOLS
@@ -1009,7 +1011,8 @@ def run_agent(
     prompt: str,
     conversation_history: Optional[List[Dict[str, str]]] = None,
     platform: str = "telegram",
-    session_id: str = "default"
+    session_id: str = "default",
+    extract_learning: bool = True,
 ) -> Optional[str]:
     """
     Executes prompt through Meiyon's Collaborative Multi-Agent Network:
@@ -1023,6 +1026,7 @@ def run_agent(
         conversation_history=conversation_history,
         platform=platform,
         session_id=session_id,
+        extract_learning=extract_learning,
     )
     return trace.get("reply")
 

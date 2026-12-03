@@ -8,14 +8,18 @@ Combines:
 """
 import logging
 import math
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.config import settings
 from app.database import get_db_connection
 from app.services import audit_service, communication_service, learning_service
 from app.services.verification_rag import vector_index, verifier
 
 logger = logging.getLogger(__name__)
+
+_CORPUS_CACHE: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
 
 _EMBED_DIM = 128
 _STOPWORDS = frozenset({
@@ -74,15 +78,42 @@ def _lexical_overlap_score(query_terms: List[str], doc_text: str) -> float:
     return round(matched_weight / total_weight, 4) if total_weight > 0 else 0.0
 
 
+def _db_version_stamp() -> Tuple[str, int, int]:
+    """Returns SQLite main + WAL nanosecond mtime stamp so cached corpus never goes stale on DB writes."""
+    db_path = str(settings.DB_PATH)
+    try:
+        main_ns = os.stat(db_path).st_mtime_ns
+    except OSError:
+        main_ns = 0
+    try:
+        wal_ns = os.stat(db_path + "-wal").st_mtime_ns
+    except OSError:
+        wal_ns = 0
+    return (db_path, main_ns, wal_ns)
+
+
 def collect_rag_corpus(
     include_inbox: bool = True,
     include_linkedin: bool = True,
     include_memories: bool = True,
     include_tasks_reminders: bool = True,
     include_jobs: bool = True,
-    limit_per_source: int = 20,
+    limit_per_source: int = 12,
 ) -> List[Dict[str, Any]]:
-    """Collects unified retrieval documents from live emails, LinkedIn, memories, tasks, reminders, and jobs."""
+    """Collects unified retrieval documents across all sources (cached tightly by DB mtime)."""
+    cache_key = (
+        *_db_version_stamp(),
+        include_inbox,
+        include_linkedin,
+        include_memories,
+        include_tasks_reminders,
+        include_jobs,
+        limit_per_source,
+    )
+    cached = _CORPUS_CACHE.get(cache_key)
+    if cached is not None:
+        return [dict(d) for d in cached]
+
     docs: List[Dict[str, Any]] = []
 
     if include_inbox:
@@ -201,7 +232,10 @@ def collect_rag_corpus(
         except Exception:
             pass
 
-    return docs
+    if len(_CORPUS_CACHE) >= 8:
+        _CORPUS_CACHE.clear()
+    _CORPUS_CACHE[cache_key] = docs
+    return [dict(d) for d in docs]
 
 
 def retrieve_rag_context(

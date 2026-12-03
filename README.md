@@ -28,7 +28,7 @@ license: mit
 [![Academic Tracker](https://img.shields.io/badge/Academic%20Tracker-Attendance%20%7C%20Absences%20%7C%20PDF-EC4899?style=for-the-badge&logo=adobeacrobatreader&logoColor=white)](https://github.com/Mohilc/meiyonpersonalai)
 [![NVIDIA NIM](https://img.shields.io/badge/NVIDIA%20NIM-DiffusionGemma%20%7C%20Nemotron%20OCR%20v2-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://build.nvidia.com)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Mode-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://sqlite.org)
-[![Tests Passing](https://img.shields.io/badge/Tests-148%20Python%20%2B%205%20Rust-10B981?style=for-the-badge&logo=pytest&logoColor=white)](https://pytest.org)
+[![Tests Passing](https://img.shields.io/badge/Tests-153%20Python%20%2B%205%20Rust-10B981?style=for-the-badge&logo=pytest&logoColor=white)](https://pytest.org)
 [![Telegram Bot](https://img.shields.io/badge/Telegram-@Meiyon__ai__bot-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/Meiyon_ai_bot)
 [![WhatsApp Chat](https://img.shields.io/badge/WhatsApp-Twilio%20API-25D366?style=for-the-badge&logo=whatsapp&logoColor=white)](https://twilio.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
@@ -671,13 +671,9 @@ agenticai/
 │   │       ├── langchain_tool.py     # verify_sender_security_context LangChain tool
 │   │       ├── vector_index.py       # Supabase pgvector connector & idempotent upsert
 │   │       └── verifier.py           # Fast live verification engine (< 1ms query)
-│   ├── static/                       # Web Dashboard Frontend
-│   │   ├── css/style.css             # Dark Glassmorphism design tokens & styles
-│   │   ├── js/app.js                 # Single-Page Application logic & live clock
-│   │   └── index.html                # Executive Web Dashboard
 │   ├── config.py                     # App Settings & environment variables
 │   ├── database.py                   # SQLite connection, WAL mode, migrations & seed
-│   ├── main.py                       # FastAPI application & scheduler lifecycle
+│   ├── main.py                       # Headless FastAPI service (Telegram & WhatsApp only)
 │   └── prompts.py                    # Executive prompts & dynamic memory injection
 ├── assets/                           # High-Resolution Architectural Graphics
 │   ├── meiyon_hero.png               # Ultra-HD Hero Banner
@@ -725,7 +721,7 @@ agenticai/
 │       └── train_unsloth.py          # Standalone Unsloth training script
 ├── sql/                              # Database Schemas & Migrations
 │   └── create_verification_vectors.sql # Standalone Supabase pgvector table DDL
-├── tests/                            # Automated Pytest Suite (148/148 Python + 5/5 Rust Cargo Tests)
+├── tests/                            # Automated Pytest Suite (153/153 Python + 5/5 Rust Cargo Tests)
 │   ├── test_academic.py              # Attendance, absence, assignment & PDF tests (5 tests)
 │   ├── test_agent.py                 # LangChain reasoning, company verify, mail, LinkedIn, reminders & memory tests (12 tests)
 │   ├── test_api.py                   # REST endpoint, security & backdoor tests (6 tests)
@@ -736,6 +732,7 @@ agenticai/
 │   ├── test_communication.py         # Prompt injection & scam triage tests (5 tests)
 │   ├── test_database.py              # SQLite WAL mode & backup/restore tests (3 tests)
 │   ├── test_gateway.py               # MeiyonGate routing, fallback & injection scan tests (5 tests)
+│   ├── test_headless_and_speed.py    # Headless Telegram/WhatsApp mode, anti-prefetch & RAG mtime cache tests (5 tests)
 │   ├── test_learning.py              # Self-learning engine, dual reminder/remember, reflection & persona tests (8 tests)
 │   ├── test_mcp.py                   # Gmail & LinkedIn MCP server & tool tests (7 tests)
 │   ├── test_messaging.py             # Telegram & WhatsApp webhook tests (9 tests)
@@ -844,9 +841,9 @@ uv run python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - **Web Dashboard**: [http://localhost:8000](http://localhost:8000)
 - **Interactive Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-### C. Running the Complete Automated Test Suite (148/148 Python + 5/5 Rust Cargo Tests)
+### C. Running the Complete Automated Test Suite (153/153 Python + 5/5 Rust Cargo Tests)
 
-The test suite thoroughly validates academic tracking, self-learning adaptation, Two-Tier Reinforcement Learning (Contextual Bandit UCB1/Thompson Sampling, delayed rewards, GRPO/DPO training exports), Collaborative Multi-Agent routing & peer delegation (`multi_agent_service.py` + `ask_agent_for_help` + loop guards), Hybrid RAG + Joint Evidence Verification (`RAG + JEV`), live Gmail IMAP UTC chronological sorting & `sync_live=True` inbox checking, LinkedIn Playwright live scraping & honest `AUTH_REQUIRED` detection, Supabase cloud persistence, prompt injection defense (both Python and Rust DFA RegexSet), MeiyonGate routing/fallback/circuit-breakers/caching/budgets, multimodal Vision & Voice recognition (NVIDIA NIM Super-VL/Mistral/OCR + Gemini Speech-to-Text + Telegram/WhatsApp/Web mic), SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
+The test suite thoroughly validates academic tracking, self-learning adaptation, Two-Tier Reinforcement Learning (Contextual Bandit UCB1/Thompson Sampling, delayed rewards, GRPO/DPO training exports), Collaborative Multi-Agent routing & peer delegation (`multi_agent_service.py` + `ask_agent_for_help` + loop guards), Headless Telegram & WhatsApp messaging + agent latency optimizations (zero duplicate pre-fetches, compact prompts, DB-mtime RAG cache, pooled HTTP keep-alive & concurrent Telegram long-polling), Hybrid RAG + Joint Evidence Verification (`RAG + JEV`), live Gmail IMAP UTC chronological sorting & `sync_live=True` inbox checking, LinkedIn Playwright live scraping & honest `AUTH_REQUIRED` detection, Supabase cloud persistence, prompt injection defense (both Python and Rust DFA RegexSet), MeiyonGate routing/fallback/circuit-breakers/caching/budgets, multimodal Vision & Voice recognition (NVIDIA NIM Super-VL/Mistral/OCR + Gemini Speech-to-Text + Telegram/WhatsApp), SSRF & XSS defenses, fraud scanning, security boundaries & path traversal rejection, FastMCP & Zapier tool execution, live Google company verification, EmailAI Verification RAG, Unsloth model training, Autonomous Link & Form Autofill, and proactive Agent Reminders:
 
 ```powershell
 $env:PYTHONIOENCODING="utf-8"
@@ -858,9 +855,9 @@ cd meiyongate && cargo test
 
 ```
 ============================= test session starts =============================
-collected 148 items
+collected 153 items
 tests/test_academic.py ... test_verification_rag.py  [100%]
-================================= 148 passed ==================================
+================================= 153 passed ==================================
 test result: ok. 5 passed; 0 failed (meiyongate cargo test)
 ```
 

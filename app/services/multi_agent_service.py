@@ -422,29 +422,17 @@ def build_specialist_system_prompt(
     base_system_prompt: str,
     helper_agents: Optional[List[str]] = None,
 ) -> str:
-    """Composes a sharp specialist prompt + teammate directory so agents ask each other for help."""
+    """Composes an ultra-compact specialist header for fast TTFT & clean peer delegation."""
     spec = AGENT_REGISTRY.get(agent_id, AGENT_REGISTRY["supervisor"])
-    teammates = [
-        f"- `{cid}` ({meta['name']}): {meta['description']}"
-        for cid, meta in AGENT_REGISTRY.items()
-        if cid != agent_id
-    ]
-    helper_note = ""
-    if helper_agents:
-        helper_names = ", ".join(f"`{h}`" for h in helper_agents if h != agent_id)
-        if helper_names:
-            helper_note = (
-                f"\nRECOMMENDED HELPERS FOR THIS TASK: {helper_names}. "
-                "Call `ask_agent_for_help` cleanly whenever you need another specialist's capability.\n"
-            )
-
+    teammates = ", ".join(cid for cid in AGENT_REGISTRY if cid != agent_id)
+    helper_note = (
+        f" Helpers: {', '.join(h for h in helper_agents if h != agent_id)}."
+        if helper_agents and any(h != agent_id for h in helper_agents)
+        else ""
+    )
     role_header = (
-        f"ACTIVE AGENT IDENTITY: {spec['name']} (`{agent_id}` — {spec['short_role']})\n"
-        f"YOUR MISSION: {spec['description']}\n"
-        f"{helper_note}\n"
-        "COLLABORATIVE TEAMMATES (Call `ask_agent_for_help(target_agent, task_or_question, reason)` when a sub-task falls outside your specialty):\n"
-        + "\n".join(teammates)
-        + "\n\nKeep handoffs focused and never delegate back to an agent already helping you.\n"
+        f"ROLE: {spec['name']} (`{agent_id}` — {spec['short_role']}). {spec['description']}\n"
+        f"DELEGATION: Call `ask_agent_for_help(target_agent, task_or_question, reason)` for help from [{teammates}]; never loop back.{helper_note}\n"
         "---\n"
     )
     return role_header + base_system_prompt
@@ -657,6 +645,7 @@ def run_multi_agent_workflow(
     session_id: str = "default",
     preferred_agent: Optional[str] = None,
     allow_offline_tool_fallback: bool = False,
+    extract_learning: bool = True,
 ) -> Dict[str, Any]:
     """
     Runs a full multi-agent orchestrated workflow:
@@ -686,12 +675,13 @@ def run_multi_agent_workflow(
     except Exception:
         pass
 
-    try:
-        learned = learning_service.extract_learnings_from_user_text(clean_prompt)
-        if learned:
-            agent_service.invalidate_agent_cache()
-    except Exception:
-        pass
+    if extract_learning:
+        try:
+            learned = learning_service.extract_learnings_from_user_text(clean_prompt)
+            if learned:
+                agent_service.invalidate_agent_cache()
+        except Exception:
+            pass
 
     routing = route_prompt_to_agent(clean_prompt, preferred_agent=preferred_agent)
     primary_agent = routing["primary_agent"]

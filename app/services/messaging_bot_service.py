@@ -4,6 +4,7 @@ import re
 import json
 import asyncio
 import logging
+import threading
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 import httpx
@@ -35,6 +36,39 @@ logger = logging.getLogger(__name__)
 
 # Track Telegram message offset to avoid duplicate processing
 _LAST_TELEGRAM_OFFSET = 0
+
+# Thread-safe persistent HTTP keep-alive client for instant Telegram Bot API calls
+_ORIG_HTTPX_CLIENT = httpx.Client
+_TG_CLIENT_LOCK = threading.Lock()
+_TG_HTTP_CLIENT: Optional[httpx.Client] = None
+
+
+def _get_telegram_client() -> httpx.Client:
+    global _TG_HTTP_CLIENT
+    if httpx.Client is not _ORIG_HTTPX_CLIENT:
+        return httpx.Client(timeout=25.0)
+    if _TG_HTTP_CLIENT is None or _TG_HTTP_CLIENT.is_closed:
+        with _TG_CLIENT_LOCK:
+            if _TG_HTTP_CLIENT is None or _TG_HTTP_CLIENT.is_closed:
+                _TG_HTTP_CLIENT = _ORIG_HTTPX_CLIENT(
+                    timeout=25.0,
+                    limits=httpx.Limits(max_keepalive_connections=10, max_connections=20, keepalive_expiry=60.0),
+                )
+    return _TG_HTTP_CLIENT
+
+
+def _dispatch_typing_async(chat_id: str) -> None:
+    """Fires Telegram 'typing...' feedback in background so agent reasoning starts immediately (0ms wait)."""
+    if not settings.TELEGRAM_BOT_TOKEN:
+        return
+
+    def _safe_send():
+        try:
+            send_telegram_chat_action(chat_id=chat_id, action="typing")
+        except Exception:
+            pass
+
+    threading.Thread(target=_safe_send, daemon=True).start()
 
 # Multi-turn in-memory conversational history buffer (sender_id -> [{"role": "user"|"assistant", "content": text}])
 _CONVERSATION_HISTORY: Dict[str, List[Dict[str, str]]] = {}
@@ -336,7 +370,7 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
                 f"• *Coverage:* {res.filled_count}/{res.total_fields} fields mapped ({res.fill_percentage}%)\n\n"
                 f"✅ *Sample Pre-Filled Values:*\n{fields_str}\n"
                 f"{warn_banner}\n"
-                f"💡 *1-Click Bookmarklet:* Open the *Resume & Applications* dashboard tab or call `/api/autofill/fill` to copy your instant autofill bookmarklet.\n"
+                f"💡 *1-Click Bookmarklet:* Call `/api/autofill/fill` or `autofill_link_or_form` to copy your instant autofill bookmarklet.\n"
                 f"🛡️ *Status:* Staged for human review."
             )
         except UnsafeURLError as e:
@@ -528,8 +562,8 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             return (
                 f"🔐 *LinkedIn Sync Paused ({res.status}):*\n"
                 f"{res.message}\n\n"
-                "👉 Open **Web Dashboard -> Communications & MCP -> Configure** to update your `li_at` cookie, "
-                "or call `POST /api/communication/linkedin/refresh-session` to log in interactively."
+                "👉 Update `LINKEDIN_LI_AT_COOKIE` via `.env` / `POST /api/communication/mcp/config`, "
+                "or trigger `POST /api/communication/linkedin/refresh-session` cleanly."
             )
         interactions = res.interactions or mcp_service.list_linkedin_interactions(limit=5)
         if not interactions:
@@ -616,7 +650,7 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
             f"  • *Mode:* `{gm_stat.get('mode')}`\n"
             f"  • *Address:* `{gm_stat.get('configured_address')}`\n\n"
             "🔑 *If LinkedIn Shows AUTH_REQUIRED:*\n"
-            "Open Web Dashboard -> Communications & MCP -> ⚙️ Config -> *Interactive Browser Login* (captures a fresh `li_at` cookie automatically).\n\n"
+            "Update `LINKEDIN_LI_AT_COOKIE` in `.env` or trigger `POST /api/communication/linkedin/refresh-session` to capture a fresh `li_at` cookie.\n\n"
             "💡 *How to Use LinkedIn in Chat:*\n"
             "• *Check Inbox/Requests:* `/linkedin`\n"
             "• *Send Profile Link:* Paste any profile URL (e.g. `https://www.linkedin.com/in/username` or `linkedin.com/in/username`) to automatically stage a connection invite.\n"
@@ -1250,72 +1284,9 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
         else:
             prefix_ack = learning_feedback["acknowledgment"] + "\n\n" 
 
-    # 6. Natural Language Reasoning & Two-Way Conversational Dialogue
-    system_prompt = build_executive_system_prompt(
-        platform=platform,
-        user_profile=profile,
-        autonomy_mode=settings.AUTONOMY_MODE
-    )
-
-    # Context Augmentation: Dynamically inject relevant live domain data
-    # A. Live Email Context (synced live from IMAP/Zapier + JEV evidence score)
-    if any(k in cmd for k in ("email", "mail", "gmail", "inbox", "unread", "message", "recruiter", "apple", "unstop", "interview", "application")):
-        try:
-            from app.services import rag_jev_service
-            live_emails = mcp_service.get_active_inbox_emails(limit=5, sync_live=True)
-            if live_emails:
-                email_grounding = "\n\n=== RECENT LIVE EMAILS IN MOHIL'S INBOX (LIVE SYNCED + JEV) ===\n"
-                for i, em in enumerate(live_emails, 1):
-                    jev = rag_jev_service.evaluate_email_with_jev(em.sender, em.subject, em.body)
-                    email_grounding += (
-                        f"Email {i}: [ID:{em.external_id or em.id}] From: {em.sender} | Subject: {em.subject} "
-                        f"| Date: {str(em.received_at)[:19]} | Intent: {em.detected_intent.value} "
-                        f"| Risk: {em.phishing_risk.value} | JEV: {jev['jev_verdict']} ({jev['jev_score']:.2f})\n"
-                        f"Content Snippet: {(em.body or '')[:220].strip()}\n"
-                    )
-                system_prompt += email_grounding
-        except Exception:
-            pass
-
-    # B. Hybrid RAG + JEV Cross-Source Context
-    try:
-        from app.services import rag_jev_service
-        rag_block = rag_jev_service.format_rag_jev_context(clean_text or "", max_docs=4)
-        if rag_block:
-            system_prompt += f"\n\n{rag_block}\n"
-    except Exception:
-        pass
-
-    # B. Live Attendance & Academic Context if user mentions college, attendance, absent, classes, or assignments
-    if any(k in cmd for k in ("attendance", "absent", "present", "class", "college", "subject", "assignment", "homework", "marks")):
-        try:
-            att_sum = academic_service.get_attendance_summary()
-            sub_strs = [f"{s.subject}: {s.percentage}% ({s.attended}/{s.total_classes})" for s in att_sum.subjects]
-            academic_grounding = f"\n\n=== MOHIL'S LIVE ACADEMIC & ATTENDANCE DATA ===\nOverall Attendance: {att_sum.overall_percentage}% ({'Safe' if att_sum.is_safe else 'Critical Alert <75%'})\nSubjects: {', '.join(sub_strs)}\n"
-            system_prompt += academic_grounding
-        except Exception:
-            pass
-
-    # C. Live Google Web Search & Real-Time Intelligence Grounding (SerpApi)
-    SEARCH_TRIGGERS = (
-        "search", "google", "look up", "find info", "latest", "what is", "who is",
-        "tell me about", "research", "news", "price of", "documentation", "how to",
-        "company", "valid", "legit", "scam", "verify", "authentic", "real company"
-    )
-    if any(k in cmd for k in SEARCH_TRIGGERS):
-        # Do not trigger web search for internal system state queries
-        if not any(k in cmd for k in ("attendance", "my email", "inbox", "supabase", "my task", "my assignment", "briefing")):
-            try:
-                from app.services import search_service
-                web_summary = search_service.search_and_summarize(clean_text, max_results=3)
-                if web_summary and "Could not retrieve" not in web_summary:
-                    system_prompt += f"\n\n=== REAL-TIME GOOGLE SEARCH GROUNDING ===\n{web_summary}\n"
-            except Exception as e:
-                logger.warning("SerpApi grounding failed: %s", str(e))
-
     history = get_conversation_history(sender_id)
 
-    # 6. Autonomous LangChain Agentic Execution (Tool-calling multi-step reasoning)
+    # 6. Fast-Path Autonomous Multi-Agent Execution FIRST (eliminates duplicate pre-fetches!)
     ai_response = None
     try:
         from app.services import agent_service
@@ -1325,19 +1296,66 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
                 conversation_history=history,
                 platform=platform,
                 session_id=f"{platform}_{sender_id}",
+                extract_learning=False,
             )
     except Exception as e:
         logger.warning("LangChain agent execution fell back to LLM completion: %s", str(e))
 
-    # Fallback to direct NVIDIA NIM LLM completion if agent didn't return a response
+    # 7. Fallback to Direct LLM Completion with Selective Domain Grounding (only if agent didn't respond)
     if not ai_response:
+        system_prompt = build_executive_system_prompt(
+            platform=platform,
+            user_profile=profile,
+            autonomy_mode=settings.AUTONOMY_MODE
+        )
+
+        if any(k in cmd for k in ("email", "mail", "gmail", "inbox", "unread", "message", "recruiter", "apple", "unstop", "interview", "application")):
+            try:
+                from app.services import rag_jev_service
+                live_emails = mcp_service.get_active_inbox_emails(limit=5, sync_live=True)
+                if live_emails:
+                    email_grounding = "\n\n=== RECENT LIVE EMAILS IN MOHIL'S INBOX (LIVE SYNCED + JEV) ===\n"
+                    for i, em in enumerate(live_emails, 1):
+                        jev = rag_jev_service.evaluate_email_with_jev(em.sender, em.subject, em.body)
+                        email_grounding += (
+                            f"Email {i}: [ID:{em.external_id or em.id}] From: {em.sender} | Subject: {em.subject} "
+                            f"| Date: {str(em.received_at)[:19]} | Intent: {em.detected_intent.value} "
+                            f"| Risk: {em.phishing_risk.value} | JEV: {jev['jev_verdict']} ({jev['jev_score']:.2f})\n"
+                            f"Content Snippet: {(em.body or '')[:220].strip()}\n"
+                        )
+                    system_prompt += email_grounding
+            except Exception:
+                pass
+
+        if any(k in cmd for k in ("attendance", "absent", "present", "class", "college", "subject", "assignment", "homework", "marks")):
+            try:
+                att_sum = academic_service.get_attendance_summary()
+                sub_strs = [f"{s.subject}: {s.percentage}% ({s.attended}/{s.total_classes})" for s in att_sum.subjects]
+                system_prompt += f"\n\n=== MOHIL'S LIVE ACADEMIC DATA ===\nOverall Attendance: {att_sum.overall_percentage}% ({'Safe' if att_sum.is_safe else 'Critical Alert <75%'})\nSubjects: {', '.join(sub_strs)}\n"
+            except Exception:
+                pass
+
+        SEARCH_TRIGGERS = (
+            "search", "google", "look up", "find info", "latest", "what is", "who is",
+            "tell me about", "research", "news", "price of", "documentation", "how to",
+            "company", "valid", "legit", "scam", "verify", "authentic", "real company"
+        )
+        if any(k in cmd for k in SEARCH_TRIGGERS) and not any(k in cmd for k in ("attendance", "my email", "inbox", "supabase", "my task", "my assignment", "briefing")):
+            try:
+                from app.services import search_service
+                web_summary = search_service.search_and_summarize(clean_text, max_results=3)
+                if web_summary and "Could not retrieve" not in web_summary:
+                    system_prompt += f"\n\n=== REAL-TIME GOOGLE SEARCH GROUNDING ===\n{web_summary}\n"
+            except Exception as e:
+                logger.warning("SerpApi grounding failed: %s", str(e))
+
         ai_response = llm_service.generate_completion(
             prompt=clean_text,
             system_prompt=system_prompt,
             conversation_history=history,
             task_type="general",
-            max_tokens=600,
-            temperature=0.75
+            max_tokens=400,
+            temperature=0.6
         )
     final_reply = prefix_ack + (ai_response or llm_service.generate_contextual_fallback(clean_text, candidate_name=profile.full_name))
     
@@ -1347,20 +1365,20 @@ def handle_incoming_text(sender_id: str, platform: str, text: str) -> str:
 
 
 def send_telegram_chat_action(chat_id: str, action: str = "typing") -> bool:
-    """Dispatches a chat action (e.g. 'typing') so Telegram shows the user immediate real-time feedback."""
+    """Dispatches a chat action (e.g. 'typing') over pooled keep-alive connection."""
     if not settings.TELEGRAM_BOT_TOKEN:
         return False
     url = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendChatAction"
     try:
-        with httpx.Client(timeout=4.0) as client:
-            resp = client.post(url, json={"chat_id": chat_id, "action": action})
-            return resp.status_code == 200
+        client = _get_telegram_client()
+        resp = client.post(url, json={"chat_id": chat_id, "action": action}, timeout=4.0)
+        return resp.status_code == 200
     except Exception:
         return False
 
 
 def send_telegram_message(chat_id: str, text: str) -> bool:
-    """Dispatches a message to a user on Telegram with automatic fallback for markdown parse errors."""
+    """Dispatches a message to Telegram over pooled keep-alive connection with plain-text fallback."""
     if not settings.TELEGRAM_BOT_TOKEN:
         return False
     url = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage"
@@ -1370,17 +1388,15 @@ def send_telegram_message(chat_id: str, text: str) -> bool:
         "parse_mode": "Markdown"
     }
     try:
-        with httpx.Client(timeout=25.0) as client:
-            resp = client.post(url, json=payload)
-            if resp.status_code == 200:
-                return True
-            # Fallback: Retry sending as plain text if Telegram Markdown entity parsing fails (e.g. underscores in URLs)
-            if resp.status_code == 400:
-                logger.warning("Telegram Markdown entity parse failed (%s), retrying as plain text...", resp.text)
-                fallback_payload = {"chat_id": chat_id, "text": text}
-                retry_resp = client.post(url, json=fallback_payload)
-                return retry_resp.status_code == 200
-            return False
+        client = _get_telegram_client()
+        resp = client.post(url, json=payload, timeout=20.0)
+        if resp.status_code == 200:
+            return True
+        if resp.status_code == 400:
+            logger.warning("Telegram Markdown entity parse failed (%s), retrying as plain text...", resp.text)
+            retry_resp = client.post(url, json={"chat_id": chat_id, "text": text}, timeout=20.0)
+            return retry_resp.status_code == 200
+        return False
     except Exception as e:
         logger.error("Failed sending Telegram message: %s", str(e))
         return False
@@ -1562,7 +1578,7 @@ def handle_telegram_message_payload(message: Dict[str, Any]) -> Optional[str]:
     # 1. Voice note or Audio upload
     voice_obj = message.get("voice") or message.get("audio")
     if isinstance(voice_obj, dict) and voice_obj.get("file_id"):
-        send_telegram_chat_action(chat_id=chat_id, action="typing")
+        _dispatch_typing_async(chat_id)
         dl = download_telegram_file(voice_obj["file_id"])
         if not dl:
             err = "⚠️ Couldn't download your voice note from Telegram. Please try again."
@@ -1601,7 +1617,7 @@ def handle_telegram_message_payload(message: Dict[str, Any]) -> Optional[str]:
         image_name = doc.get("file_name") or "image.png"
 
     if image_file_id:
-        send_telegram_chat_action(chat_id=chat_id, action="typing")
+        _dispatch_typing_async(chat_id)
         dl = download_telegram_file(image_file_id, max_bytes=10 * 1024 * 1024)
         if not dl:
             err = "⚠️ Couldn't download your image from Telegram (max 10 MB)."
@@ -1625,7 +1641,7 @@ def handle_telegram_message_payload(message: Dict[str, Any]) -> Optional[str]:
     # 3. Standard text command or conversational prompt
     text = message.get("text", "")
     if text:
-        send_telegram_chat_action(chat_id=chat_id, action="typing")
+        _dispatch_typing_async(chat_id)
         reply = handle_incoming_text(sender_id=chat_id, platform="telegram", text=text)
         send_telegram_message(chat_id=chat_id, text=reply)
         return reply
@@ -1717,19 +1733,28 @@ def poll_telegram_updates_once():
 
 async def run_continuous_telegram_poller():
     """
-    High-speed async Telegram polling engine with long-polling.
-    Eliminates APScheduler thread collision and delivers messages in < 150ms.
+    High-speed concurrent async Telegram polling engine with keep-alive long-polling.
+    Dispatches incoming updates concurrently so multi-message chats never block each other.
     """
     global _LAST_TELEGRAM_OFFSET
     if not (settings.TELEGRAM_ENABLED and settings.TELEGRAM_BOT_TOKEN):
         return
 
-    logger.info("⚡ High-speed async Telegram long-poller initialized.")
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    logger.info("⚡ High-speed concurrent async Telegram long-poller initialized.")
+    sem = asyncio.Semaphore(8)
+
+    async def _process_update(msg: Dict[str, Any]) -> None:
+        async with sem:
+            try:
+                await asyncio.to_thread(handle_telegram_message_payload, msg)
+            except Exception as exc:
+                logger.debug("Concurrent Telegram handler notice: %s", str(exc))
+
+    async with httpx.AsyncClient(timeout=32.0) as client:
         while True:
             try:
                 url = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/getUpdates"
-                params = {"offset": _LAST_TELEGRAM_OFFSET, "timeout": 8}
+                params = {"offset": _LAST_TELEGRAM_OFFSET, "timeout": 25}
                 resp = await client.get(url, params=params)
                 if resp.status_code == 409:
                     logger.debug("Telegram 409 Conflict: another instance (e.g. Render cloud) is active. Backing off 6s...")
@@ -1743,8 +1768,8 @@ async def run_continuous_telegram_poller():
                         _LAST_TELEGRAM_OFFSET = max(_LAST_TELEGRAM_OFFSET, update_id + 1)
                         message = update.get("message", {})
                         if isinstance(message, dict) and message:
-                            await asyncio.to_thread(handle_telegram_message_payload, message)
-                await asyncio.sleep(0.05)
+                            asyncio.create_task(_process_update(message))
+                await asyncio.sleep(0.02)
             except asyncio.CancelledError:
                 logger.info("Telegram poller task cancelled.")
                 break
