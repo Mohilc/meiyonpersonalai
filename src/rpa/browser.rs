@@ -150,6 +150,12 @@ impl BrowserManager {
             };
 
             if page.goto(safe_url.as_str()).await.is_ok() {
+                if let Ok(Some(landed)) = page.url().await {
+                    if let Err(err) = validate_external_url(&landed, settings.rpa_allow_localhost_browser) {
+                        let _ = page.goto("about:blank").await;
+                        return Err(format!("SSRF Redirect Blocked ({}): {}", landed, err));
+                    }
+                }
                 engine = "chromium_cdp";
                 page_title = page
                     .evaluate("document.title")

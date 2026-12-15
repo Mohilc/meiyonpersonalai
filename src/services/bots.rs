@@ -17,21 +17,35 @@ use std::time::Duration;
 
 static LAST_TG_OFFSET: AtomicI64 = AtomicI64::new(0);
 
+fn digits_only(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
 pub fn is_authorized_sender(settings: &AppSettings, sender_id: &str, platform: &str) -> bool {
     if platform == "telegram" {
         let allowed = settings.telegram_allowed_chat_id.trim();
-        return allowed.is_empty() || sender_id.trim() == allowed;
+        if allowed.is_empty() {
+            return settings.telegram_allow_open_dm;
+        }
+        let sid = sender_id.trim();
+        return !sid.is_empty()
+            && allowed
+                .split(',')
+                .any(|entry| !entry.trim().is_empty() && entry.trim() == sid);
     }
     if platform == "whatsapp" {
         let allowed = settings.whatsapp_allowed_number.trim();
         if allowed.is_empty() {
-            return true;
+            return settings.telegram_allow_open_dm;
         }
-        let clean_s = sender_id.replace("whatsapp:", "").trim().to_string();
-        let clean_a = allowed.replace("whatsapp:", "").trim().to_string();
-        let s_suf: String = clean_s.chars().rev().take(10).collect();
-        let a_suf: String = clean_a.chars().rev().take(10).collect();
-        return clean_s == clean_a || (!s_suf.is_empty() && s_suf == a_suf);
+        let s_digits = digits_only(sender_id);
+        let a_digits = digits_only(allowed);
+        if s_digits.len() < 10 || a_digits.len() < 10 {
+            return false;
+        }
+        let s_tail: String = s_digits.chars().rev().take(10).collect();
+        let a_tail: String = a_digits.chars().rev().take(10).collect();
+        return s_digits == a_digits || s_tail == a_tail;
     }
     true
 }
@@ -46,6 +60,12 @@ pub async fn handle_incoming_text(
     text: &str,
 ) -> String {
     if !is_authorized_sender(settings, sender_id, platform) {
+        if platform == "telegram" && settings.telegram_allowed_chat_id.trim().is_empty() {
+            return format!(
+                "🔒 Bot Pairing Required: No owner chat ID configured yet. Add `TELEGRAM_ALLOWED_CHAT_ID={}` to .env (or Control Center) to authorize this chat.",
+                sender_id.trim()
+            );
+        }
         return "🔒 Unauthorized: This Personal AI Manager is strictly locked to its executive owner.".into();
     }
     let clean = text.trim();
@@ -185,16 +205,32 @@ pub async fn handle_incoming_text(
     ) {
         let res = gmail::list_unread_emails(db, settings, "", 5, true).await;
         let msgs = communication::list_email_messages(db, 5, "");
+        let source = res.get("source").and_then(|v| v.as_str()).unwrap_or("sqlite_cache");
+        let live_ok = res.get("live_synced").and_then(|v| v.as_bool()).unwrap_or(false);
+        let errs: Vec<String> = res
+            .get("transport_errors")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+
         if msgs.is_empty() {
+            if errs.is_empty() {
+                return format!("📬 *Gmail MCP:* Inbox is clean! (Source: `{}`)", source);
+            }
             return format!(
-                "📬 *Gmail MCP:* Inbox is clean! (Source: `{}`)",
-                res.get("source").and_then(|v| v.as_str()).unwrap_or("cache")
+                "⚠️ *Gmail Sync Notice* (`{}`):\nNo emails loaded. Transport issues:\n- {}",
+                source,
+                errs.join("\n- ")
             );
         }
         let mut lines = vec![format!(
-            "📬 *GMAIL INBOX* (`{}`):",
-            res.get("source").and_then(|v| v.as_str()).unwrap_or("sync")
+            "📬 *GMAIL INBOX* (`{}`{}):",
+            source,
+            if live_ok { " • LIVE" } else { " • CACHED" }
         )];
+        if !live_ok && !errs.is_empty() {
+            lines.push(format!("⚠️ *Sync Warning:* {}", errs.join(" | ")));
+        }
         for (idx, em) in msgs.iter().enumerate() {
             let jev = rag_jev::evaluate_email_with_jev(db, settings, &em.sender, &em.subject, &em.body).await;
             let snip: String = em.body.replace(['\r', '\n'], " ").chars().take(100).collect();
@@ -251,7 +287,22 @@ pub async fn handle_incoming_text(
     if matches!(cmd.as_str(), "/linkedin" | "linkedin" | "check linkedin") {
         let li = linkedin::list_recent_messages(db, settings, 5).await;
         let arr = li.get("interactions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let source = li.get("source").and_then(|v| v.as_str()).unwrap_or("sqlite");
+        let auth_status = li.get("auth_status").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
+        let errs: Vec<String> = li
+            .get("transport_errors")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+
         if arr.is_empty() {
+            if auth_status == "AUTH_REQUIRED" {
+                return format!(
+                    "🔐 *LinkedIn Auth Required* (`{}`):\nYour LinkedIn `li_at` cookie or Zapier session is expired/invalid.\nUpdate `LINKEDIN_LI_AT_COOKIE` or `ZAPIER_LINKEDIN_MCP_URL` in Control Center -> Gmail & LinkedIn.\nDetails: {}",
+                    source,
+                    errs.join(" | ")
+                );
+            }
             return "💼 *LinkedIn MCP*: No new recruiter interactions right now.".into();
         }
         let lines: Vec<String> = arr
@@ -269,9 +320,19 @@ pub async fn handle_incoming_text(
                 )
             })
             .collect();
+        let banner = if auth_status == "AUTH_REQUIRED" {
+            format!(
+                "\n🔐 *Re-Auth Needed:* LinkedIn live session expired ({}). Refresh `LINKEDIN_LI_AT_COOKIE` / Zapier in Control Center.\n",
+                errs.join(" | ")
+            )
+        } else {
+            String::new()
+        };
         return format!(
-            "💼 *LINKEDIN INBOX* (`{}`)\n\n{}",
-            li.get("source").and_then(|v| v.as_str()).unwrap_or("sqlite"),
+            "💼 *LINKEDIN INBOX* (`{}` • `{}`){}\n\n{}",
+            source,
+            auth_status,
+            banner,
             lines.join("\n\n")
         );
     }

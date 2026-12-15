@@ -126,7 +126,7 @@ pub fn validate_tool_execution(
 pub fn check_sync_secret(provided: Option<&str>, settings: &AppSettings) -> bool {
     let expected = settings.verification_sync_secret.trim();
     if expected.is_empty() {
-        return true;
+        return false;
     }
     super::vault::constant_time_secret_matches(provided.unwrap_or(""), expected)
 }

@@ -60,6 +60,21 @@ async fn setup_test_server() -> TestHarness {
     cfg.mcp_simulation_fallback = true;
     cfg.telegram_enabled = false;
     cfg.autonomy_mode = "MODE_B_SUPERVISED".into();
+    // Isolate test harness from host .env secrets / outbound IMAP/Zapier/Twilio calls
+    cfg.api_token = String::new();
+    cfg.allowed_origins.clear();
+    cfg.telegram_webhook_secret = String::new();
+    cfg.telegram_allowed_chat_id = String::new();
+    cfg.telegram_allow_open_dm = false;
+    cfg.twilio_account_sid = String::new();
+    cfg.twilio_auth_token = String::new();
+    cfg.whatsapp_allowed_number = String::new();
+    cfg.gmail_address = String::new();
+    cfg.gmail_app_password = String::new();
+    cfg.zapier_gmail_mcp_url = String::new();
+    cfg.zapier_linkedin_mcp_url = String::new();
+    cfg.linkedin_li_at_cookie = String::new();
+    cfg.linkedin_access_token = String::new();
 
     let db = Db::new(cfg.db_path.clone());
     db.init(&cfg.autonomy_mode).unwrap();
@@ -379,4 +394,255 @@ async fn test_agents_okf_mcp_autofill_vault_and_academic_pdf() {
     assert_eq!(pdf.status().as_u16(), 200);
     let pdf_bytes = pdf.bytes().await.unwrap();
     assert!(pdf_bytes.starts_with(b"%PDF-"));
+}
+
+#[tokio::test]
+async fn test_security_hardening_and_inbox_diagnostics() {
+    let h = setup_test_server().await;
+
+    // 1. Security response headers & XSS sanitization in Control Center HTML
+    let ui = h.client.get(format!("{}/control-center", h.base_url)).send().await.unwrap();
+    assert_eq!(ui.status().as_u16(), 200);
+    let ui_headers = ui.headers().clone();
+    assert_eq!(ui_headers.get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(ui_headers.get("x-frame-options").unwrap(), "DENY");
+    assert!(ui_headers
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("script-src-attr 'none'"));
+    let html = ui.text().await.unwrap();
+    assert!(html.contains("escHtml"));
+    assert!(html.contains("Gmail &amp; LinkedIn"));
+
+    // 2. HITL bypass rejection: sending {"approved": true} directly without an APPROVED approval_id
+    // MUST NOT execute outbound actions; it must stage PENDING_APPROVAL.
+    let direct_email = h
+        .client
+        .post(format!("{}/api/communication/emails/send", h.base_url))
+        .json(&json!({
+            "recipient": "recruiter@example.com",
+            "subject": "Follow-up",
+            "body": "Hello",
+            "approved": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_email.status().as_u16(), 200);
+    let direct_email_json: Value = direct_email.json().await.unwrap();
+    assert_eq!(direct_email_json["status"], "PENDING_APPROVAL");
+    let appr_id = direct_email_json["approval_id"].as_str().unwrap().to_string();
+
+    // Unapproved approval_id cannot execute
+    let unappr_exec = h
+        .client
+        .post(format!("{}/api/communication/emails/send", h.base_url))
+        .json(&json!({
+            "recipient": "recruiter@example.com",
+            "subject": "Follow-up",
+            "body": "Hello",
+            "approval_id": appr_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unappr_exec.status().as_u16(), 403);
+
+    // Approve legitimately, consume once, then block replay
+    let approve_res = h
+        .client
+        .post(format!("{}/api/rpa/approvals/{}/approve", h.base_url, appr_id))
+        .json(&json!({"reason": "Verified test approval"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_res.status().as_u16(), 200);
+
+    // Bait-and-switch recipient mismatch blocked
+    let wrong_recip = h
+        .client
+        .post(format!("{}/api/communication/emails/send", h.base_url))
+        .json(&json!({
+            "recipient": "attacker@evil.com",
+            "subject": "Follow-up",
+            "body": "Hello",
+            "approval_id": appr_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_recip.status().as_u16(), 403);
+
+    // Legitimate single consumption succeeds, then replay returns 403
+    let valid_send = h
+        .client
+        .post(format!("{}/api/communication/emails/send", h.base_url))
+        .json(&json!({
+            "recipient": "recruiter@example.com",
+            "subject": "Follow-up",
+            "body": "Hello",
+            "approval_id": appr_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid_send.status().as_u16(), 200);
+    let replay_send = h
+        .client
+        .post(format!("{}/api/communication/emails/send", h.base_url))
+        .json(&json!({
+            "recipient": "recruiter@example.com",
+            "subject": "Follow-up",
+            "body": "Hello",
+            "approval_id": appr_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_send.status().as_u16(), 403);
+
+    // Allowlisted desktop app still stays PENDING_APPROVAL even when {"approved": true} is passed
+    let desk_bypass = h
+        .client
+        .post(format!("{}/api/rpa/desktop/launch", h.base_url))
+        .json(&json!({"app": "notepad", "approved": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(desk_bypass.status().as_u16(), 200);
+    let desk_json: Value = desk_bypass.json().await.unwrap();
+    assert_eq!(desk_json["status"], "PENDING_APPROVAL");
+
+    // 3. Path traversal & sensitive file upload defenses
+    let env_file = h.temp_dir.join(".env");
+    std::fs::write(&env_file, "SECRET=123").unwrap();
+    let up_env = h
+        .client
+        .post(format!("{}/api/supabase/upload", h.base_url))
+        .json(&json!({"local_path": env_file.display().to_string()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_env.status().as_u16(), 403);
+
+    let db_in_reports = h.state.settings.read().unwrap().reports_dir.join("leak.db");
+    std::fs::write(&db_in_reports, "sqlite").unwrap();
+    let up_db = h
+        .client
+        .post(format!("{}/api/supabase/upload", h.base_url))
+        .json(&json!({"local_path": db_in_reports.display().to_string()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_db.status().as_u16(), 403);
+
+    let bad_restore = h
+        .client
+        .post(format!("{}/api/system/restore", h.base_url))
+        .json(&json!({"backup_file": "../test_manager.db"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_restore.status().as_u16(), 403);
+
+    // 4. .env allowlist guard blocks privilege escalation keys
+    let evil_cfg = h
+        .client
+        .post(format!("{}/api/communication/mcp/config", h.base_url))
+        .json(&json!({
+            "RPA_VAULT_KEY": "attacker-key",
+            "AUTONOMY_MODE": "UNRESTRICTED"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_cfg.status().as_u16(), 403);
+    assert_eq!(h.state.settings.read().unwrap().autonomy_mode, "MODE_B_SUPERVISED");
+
+    // 5. LinkedIn sync surfaces AUTH_REQUIRED clearly when unconfigured/failed + Gmail sync structured status
+    let li_sync: Value = h
+        .client
+        .post(format!("{}/api/communication/mcp/sync-linkedin", h.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(li_sync["auth_status"], "AUTH_REQUIRED");
+    assert_eq!(li_sync["live_synced"], false);
+    assert!(li_sync["transport_errors"].as_array().is_some());
+
+    let gm_sync: Value = h
+        .client
+        .post(format!("{}/api/communication/mcp/sync-emails", h.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(gm_sync["transport_errors"].as_array().is_some());
+    assert!(gm_sync["messages"].as_array().unwrap().len() >= 1);
+
+    // 6. Fail-closed Telegram/WhatsApp bot auth + Webhook secret/signature verification + Bearer API gate
+    {
+        let mut w = h.state.settings.write().unwrap();
+        assert!(!meiyon::services::bots::is_authorized_sender(&w, "999999999", "telegram"));
+        assert!(!meiyon::services::bots::is_authorized_sender(&w, "whatsapp:+10000000000", "whatsapp"));
+        w.telegram_webhook_secret = "tg-secret-xyz".into();
+        w.twilio_auth_token = "twilio-secret-abc".into();
+        w.api_token = "meiyon-prod-bearer-999".into();
+    }
+
+    let tg_bad = h
+        .client
+        .post(format!("{}/api/webhooks/telegram", h.base_url))
+        .header("x-telegram-bot-api-secret-token", "wrong-secret")
+        .json(&json!({"update_id": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tg_bad.status().as_u16(), 401);
+
+    let tg_ok = h
+        .client
+        .post(format!("{}/api/webhooks/telegram", h.base_url))
+        .header("x-telegram-bot-api-secret-token", "tg-secret-xyz")
+        .json(&json!({"update_id": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tg_ok.status().as_u16(), 200);
+
+    let wa_bad = h
+        .client
+        .post(format!("{}/api/webhooks/whatsapp", h.base_url))
+        .header("x-twilio-signature", "invalid==")
+        .form(&[("From", "whatsapp:+15551234567"), ("Body", "/emails")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wa_bad.status().as_u16(), 401);
+
+    let api_unauth = h
+        .client
+        .get(format!("{}/api/rpa/tasks", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api_unauth.status().as_u16(), 401);
+
+    let api_auth = h
+        .client
+        .get(format!("{}/api/rpa/tasks", h.base_url))
+        .header("Authorization", "Bearer meiyon-prod-bearer-999")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api_auth.status().as_u16(), 200);
 }

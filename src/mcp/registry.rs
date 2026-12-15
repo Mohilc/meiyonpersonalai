@@ -38,16 +38,38 @@ pub fn list_mcp_tools() -> Vec<Value> {
         .collect()
 }
 
+fn redact_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(u) = url::Url::parse(trimmed) {
+        let host = u.host_str().unwrap_or("");
+        if !host.is_empty() {
+            return format!("{}://{}/[redacted]", u.scheme(), host);
+        }
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return "[configured-url-redacted]".to_string();
+    }
+    trimmed.to_string()
+}
+
 pub async fn sync_mcp_connections_status(db: &Db, settings: &AppSettings) -> Vec<Value> {
     let g_status = gmail::get_mailbox_status(db, settings).await;
     let l_status = linkedin::get_linkedin_status(settings);
     let now = Utc::now().to_rfc3339();
 
+    let g_redacted = redact_endpoint(&settings.zapier_gmail_mcp_url);
+    let l_redacted = redact_endpoint(&settings.zapier_linkedin_mcp_url);
+    let t_redacted = redact_endpoint(&settings.zapier_tasks_mcp_url);
+    let k_dir = settings.knowledge_dir.display().to_string();
+
     let conns = [
-        ("gmail-mcp", "zapier+oauth2+tls_imap", &settings.zapier_gmail_mcp_url, if settings.gmail_mcp_enabled { "CONNECTED" } else { "DISABLED" }, g_status),
-        ("linkedin-mcp", "zapier+oauth2_compliant", &settings.zapier_linkedin_mcp_url, if settings.linkedin_mcp_enabled { "CONNECTED" } else { "DISABLED" }, l_status),
-        ("task-mcp", "sqlite+zapier_jsonrpc", &settings.zapier_tasks_mcp_url, "CONNECTED", json!({"zapier_configured": !settings.zapier_tasks_mcp_url.is_empty()})),
-        ("okf-rag-mcp", "in_process_okf_rag_jev", &settings.knowledge_dir.display().to_string(), "CONNECTED", okf::get_okf_summary(&settings.knowledge_dir)),
+        ("gmail-mcp", "zapier+oauth2+tls_imap", &g_redacted, if settings.gmail_mcp_enabled { "CONNECTED" } else { "DISABLED" }, g_status),
+        ("linkedin-mcp", "zapier+oauth2_compliant", &l_redacted, if settings.linkedin_mcp_enabled { "CONNECTED" } else { "DISABLED" }, l_status),
+        ("task-mcp", "sqlite+zapier_jsonrpc", &t_redacted, "CONNECTED", json!({"zapier_configured": !settings.zapier_tasks_mcp_url.is_empty()})),
+        ("okf-rag-mcp", "in_process_okf_rag_jev", &k_dir, "CONNECTED", okf::get_okf_summary(&settings.knowledge_dir)),
     ];
 
     let mut out = Vec::new();

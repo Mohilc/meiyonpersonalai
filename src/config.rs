@@ -105,6 +105,8 @@ pub struct AppSettings {
     pub telegram_enabled: bool,
     pub telegram_bot_token: String,
     pub telegram_allowed_chat_id: String,
+    pub telegram_webhook_secret: String,
+    pub telegram_allow_open_dm: bool,
     pub whatsapp_enabled: bool,
     pub twilio_account_sid: String,
     pub twilio_auth_token: String,
@@ -114,6 +116,8 @@ pub struct AppSettings {
 
     // RPA & Vault Security
     pub rpa_vault_key: String,
+    pub api_token: String,
+    pub allowed_origins: Vec<String>,
     pub desktop_allowed_apps: Vec<String>,
     pub rpa_workspace_dir: PathBuf,
     pub rpa_allow_localhost_browser: bool,
@@ -190,6 +194,30 @@ impl AppSettings {
             .filter(|s| !s.is_empty())
             .collect();
 
+        let allowed_origins = env_str("ALLOWED_ORIGINS", "")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let rpa_vault_key = {
+            let env_v = env_str("RPA_VAULT_KEY", "");
+            if !env_v.is_empty() {
+                env_v
+            } else {
+                crate::security::vault::load_or_create_secret_file(&data_dir, ".vault.key")
+            }
+        };
+
+        let verification_sync_secret = {
+            let env_v = env_str("VERIFICATION_SYNC_SECRET", "");
+            if !env_v.is_empty() {
+                env_v
+            } else {
+                crate::security::vault::load_or_create_secret_file(&data_dir, ".sync.secret")
+            }
+        };
+
         Self {
             app_name: env_str("APP_NAME", "Meiyon"),
             app_version: env_str("APP_VERSION", "0.2.0-rust"),
@@ -210,10 +238,7 @@ impl AppSettings {
 
             google_drive_folder_id: env_str("GOOGLE_DRIVE_FOLDER_ID", ""),
             verification_table_name: env_str("VERIFICATION_TABLE_NAME", "emailai_verification_vectors"),
-            verification_sync_secret: env_str(
-                "VERIFICATION_SYNC_SECRET",
-                "meiyon-verification-sync-secret-key",
-            ),
+            verification_sync_secret,
 
             timezone: env_str("TIMEZONE", "Asia/Kolkata"),
             autonomy_mode: env_str("AUTONOMY_MODE", "ASSISTED"),
@@ -290,14 +315,18 @@ impl AppSettings {
             telegram_enabled: env_bool("TELEGRAM_ENABLED", true),
             telegram_bot_token: env_str("TELEGRAM_BOT_TOKEN", ""),
             telegram_allowed_chat_id: env_str("TELEGRAM_ALLOWED_CHAT_ID", ""),
+            telegram_webhook_secret: env_str("TELEGRAM_WEBHOOK_SECRET", ""),
+            telegram_allow_open_dm: env_bool("TELEGRAM_ALLOW_OPEN_DM", false),
             whatsapp_enabled: env_bool("WHATSAPP_ENABLED", true),
             twilio_account_sid: env_str("TWILIO_ACCOUNT_SID", ""),
             twilio_auth_token: env_str("TWILIO_AUTH_TOKEN", ""),
-            twilio_whatsapp_number: env_str("TWILIO_WHATSAPP_NUMBER", "whatsapp:+17372508034"),
-            twilio_content_sid: env_str("TWILIO_CONTENT_SID", "HXfe5ab5f00277942d4d4200328b4d403c"),
-            whatsapp_allowed_number: env_str("WHATSAPP_ALLOWED_NUMBER", "+918590144798"),
+            twilio_whatsapp_number: env_str("TWILIO_WHATSAPP_NUMBER", ""),
+            twilio_content_sid: env_str("TWILIO_CONTENT_SID", ""),
+            whatsapp_allowed_number: env_str("WHATSAPP_ALLOWED_NUMBER", ""),
 
-            rpa_vault_key: env_str("RPA_VAULT_KEY", ""),
+            rpa_vault_key,
+            api_token: env_str("MEIYON_API_TOKEN", ""),
+            allowed_origins,
             desktop_allowed_apps,
             rpa_workspace_dir,
             rpa_allow_localhost_browser: env_bool("RPA_ALLOW_LOCALHOST_BROWSER", false),
@@ -342,11 +371,26 @@ pub fn persist_env_vars(
     updates: &HashMap<String, String>,
     env_path_override: Option<&Path>,
 ) -> Vec<String> {
+    const ALLOWED_MUTABLE_KEYS: &[&str] = &[
+        "GMAIL_ADDRESS",
+        "GMAIL_APP_PASSWORD",
+        "GMAIL_OAUTH_ACCESS_TOKEN",
+        "GMAIL_OAUTH_REFRESH_TOKEN",
+        "GMAIL_OAUTH_CLIENT_ID",
+        "GMAIL_OAUTH_CLIENT_SECRET",
+        "LINKEDIN_LI_AT_COOKIE",
+        "LINKEDIN_ACCESS_TOKEN",
+        "ZAPIER_GMAIL_MCP_URL",
+        "ZAPIER_LINKEDIN_MCP_URL",
+        "ZAPIER_TASKS_MCP_URL",
+        "SERPAPI_API_KEY",
+    ];
     let mut cleaned: HashMap<String, String> = HashMap::new();
     for (k, v) in updates {
         let ck = k.trim().to_string();
-        let cv = v.trim().to_string();
-        if !ck.is_empty() && !cv.is_empty() {
+        // Prevent .env line injection via CR/LF and restrict to safe credential keys
+        let cv = v.replace(['\r', '\n', '\0'], "").trim().to_string();
+        if ALLOWED_MUTABLE_KEYS.contains(&ck.as_str()) && !cv.is_empty() {
             cleaned.insert(ck, cv);
         }
     }
@@ -362,11 +406,13 @@ pub fn persist_env_vars(
                 "GMAIL_APP_PASSWORD" => s.gmail_app_password = v.clone(),
                 "GMAIL_OAUTH_ACCESS_TOKEN" => s.gmail_oauth_access_token = v.clone(),
                 "GMAIL_OAUTH_REFRESH_TOKEN" => s.gmail_oauth_refresh_token = v.clone(),
+                "GMAIL_OAUTH_CLIENT_ID" => s.gmail_oauth_client_id = v.clone(),
+                "GMAIL_OAUTH_CLIENT_SECRET" => s.gmail_oauth_client_secret = v.clone(),
                 "LINKEDIN_LI_AT_COOKIE" => s.linkedin_li_at_cookie = v.clone(),
                 "LINKEDIN_ACCESS_TOKEN" => s.linkedin_access_token = v.clone(),
                 "ZAPIER_GMAIL_MCP_URL" => s.zapier_gmail_mcp_url = v.clone(),
                 "ZAPIER_LINKEDIN_MCP_URL" => s.zapier_linkedin_mcp_url = v.clone(),
-                "AUTONOMY_MODE" => s.autonomy_mode = v.clone(),
+                "ZAPIER_TASKS_MCP_URL" => s.zapier_tasks_mcp_url = v.clone(),
                 "SERPAPI_API_KEY" => s.serpapi_api_key = v.clone(),
                 _ => {}
             }

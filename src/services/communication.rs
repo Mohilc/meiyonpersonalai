@@ -112,9 +112,15 @@ pub async fn triage_incoming_email(
         }
     }
 
-    let (safe_body, injection_flags) = sanitize_untrusted_content(&data.body);
+    let (safe_body, mut injection_flags) = sanitize_untrusted_content(&data.body);
+    let (safe_subject_raw, subj_flags) = sanitize_untrusted_content(&data.subject);
+    let (safe_sender_raw, sender_flags) = sanitize_untrusted_content(&data.sender);
+    let safe_subject = safe_subject_raw.replace(['\r', '\n', '\0'], " ");
+    let safe_sender = safe_sender_raw.replace(['\r', '\n', '\0'], " ");
+    injection_flags.extend(subj_flags);
+    injection_flags.extend(sender_flags);
     let body_low = safe_body.to_lowercase();
-    let subj_low = data.subject.to_lowercase();
+    let subj_low = safe_subject.to_lowercase();
 
     let mut phishing_flags = injection_flags;
     for phrase in PHISHING_SCAM_PATTERNS {
@@ -273,9 +279,9 @@ pub async fn triage_incoming_email(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'UNREAD', ?13, ?14);",
         params![
             msg_id,
-            data.sender,
-            data.recipient,
-            data.subject,
+            safe_sender,
+            data.recipient.replace(['\r', '\n', '\0'], ""),
+            safe_subject,
             safe_body,
             recv_time,
             if is_recruiter { 1 } else { 0 },

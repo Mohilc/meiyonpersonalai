@@ -13,7 +13,10 @@ use crate::models::{
     LearnedMemoryCreate, MasterResumeUpdate, ReminderCreate, ReminderSnooze, TaskCreate,
     TaskUpdate, UserProfileUpdate,
 };
-use crate::security::{check_sync_secret, isolate_untrusted_content};
+use crate::security::{
+    check_sync_secret, constant_time_secret_matches, isolate_untrusted_content,
+    verify_twilio_signature,
+};
 use crate::services::{
     academic, agents, audit, autofill, bots, briefing, career, communication, learning,
     multimodal, okf, profile, rag_jev, reminders, rl, search, supabase, tasks,
@@ -21,7 +24,7 @@ use crate::services::{
 };
 use axum::{
     extract::{Multipart, Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::IntoResponse,
     routing::{delete, get, patch, post, put},
     Form, Json, Router,
@@ -314,8 +317,32 @@ async fn system_backups(State(st): State<Arc<AppState>>) -> Json<Value> {
 struct RestoreReq { backup_file: String }
 async fn system_restore(State(st): State<Arc<AppState>>, Json(req): Json<RestoreReq>) -> impl IntoResponse {
     let bdir = st.settings.read().unwrap().backup_dir.clone();
-    let candidate = bdir.join(std::path::Path::new(&req.backup_file).file_name().unwrap_or_default());
-    match st.db.restore_from(&candidate) {
+    let raw = req.backup_file.trim();
+    if raw.is_empty()
+        || raw.contains("..")
+        || raw.contains('/')
+        || raw.contains('\\')
+        || !raw.ends_with(".db")
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "Invalid backup filename: must be a plain .db file inside backups directory.".into(),
+        );
+    }
+    let Ok(canon_bdir) = std::fs::canonicalize(&bdir) else {
+        return err_resp(StatusCode::BAD_REQUEST, "Backup directory does not exist.".into());
+    };
+    let candidate = canon_bdir.join(raw);
+    let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
+        return err_resp(StatusCode::NOT_FOUND, "Backup file not found.".into());
+    };
+    if !canon_cand.starts_with(&canon_bdir) || !canon_cand.is_file() {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "Path traversal outside backup directory blocked.".into(),
+        );
+    }
+    match st.db.restore_from(&canon_cand) {
         Ok(()) => (StatusCode::OK, Json(json!({"status": "RESTORED"}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
@@ -402,10 +429,43 @@ async fn reply_email(State(st): State<Arc<AppState>>, Path(email_id): Path<Strin
     }
 }
 #[derive(Deserialize)]
-struct SendMailReq { recipient: String, subject: String, body: String, #[serde(default)] approved: bool }
-async fn send_email(State(st): State<Arc<AppState>>, Json(req): Json<SendMailReq>) -> Json<Value> {
+struct SendMailReq {
+    recipient: String,
+    subject: String,
+    body: String,
+    #[serde(default)]
+    approval_id: Option<String>,
+}
+async fn send_email(State(st): State<Arc<AppState>>, Json(req): Json<SendMailReq>) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
-    Json(gmail::send_email(&st.db, &cfg, &req.recipient, &req.subject, &req.body, req.approved).await)
+    let is_approved = match req
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(aid) => match audit::consume_approved_action_checked(
+            &st.db,
+            aid,
+            &["gmail_send", "send_email"],
+            |payload| {
+                let exp_recip = payload.get("recipient").and_then(|v| v.as_str()).unwrap_or("");
+                if !exp_recip.is_empty() && !exp_recip.eq_ignore_ascii_case(req.recipient.trim()) {
+                    return Err("Approval recipient mismatch.".into());
+                }
+                Ok(())
+            },
+        ) {
+            Ok(_) => true,
+            Err(e) => return err_resp(StatusCode::FORBIDDEN, e),
+        },
+        None => false,
+    };
+    (
+        StatusCode::OK,
+        Json(gmail::send_email(&st.db, &cfg, &req.recipient, &req.subject, &req.body, is_approved).await),
+    )
+        .into_response()
 }
 async fn linkedin_guidance(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!(communication::generate_linkedin_guidance(&st.db)))
@@ -426,10 +486,41 @@ async fn linkedin_interactions(State(st): State<Arc<AppState>>, Query(q): Query<
     Json(v.get("interactions").cloned().unwrap_or_else(|| json!([])))
 }
 #[derive(Deserialize)]
-struct PublishLiReq { content: String, #[serde(default)] approved: bool }
-async fn linkedin_publish(State(st): State<Arc<AppState>>, Json(req): Json<PublishLiReq>) -> Json<Value> {
+struct PublishLiReq {
+    content: String,
+    #[serde(default)]
+    approval_id: Option<String>,
+}
+async fn linkedin_publish(State(st): State<Arc<AppState>>, Json(req): Json<PublishLiReq>) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
-    Json(linkedin::publish_post(&st.db, &cfg, &req.content, req.approved).await)
+    let is_approved = match req
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(aid) => match audit::consume_approved_action_checked(
+            &st.db,
+            aid,
+            &["linkedin_publish", "publish_post"],
+            |payload| {
+                let exp_content = payload.get("post_content").and_then(|v| v.as_str()).unwrap_or("");
+                if !exp_content.is_empty() && exp_content.trim() != req.content.trim() {
+                    return Err("Approval post content mismatch.".into());
+                }
+                Ok(())
+            },
+        ) {
+            Ok(_) => true,
+            Err(e) => return err_resp(StatusCode::FORBIDDEN, e),
+        },
+        None => false,
+    };
+    (
+        StatusCode::OK,
+        Json(linkedin::publish_post(&st.db, &cfg, &req.content, is_approved).await),
+    )
+        .into_response()
 }
 async fn linkedin_refresh(State(st): State<Arc<AppState>>) -> Json<Value> {
     linkedin::reset_zapier_cooldown();
@@ -456,25 +547,43 @@ async fn mcp_sync_linkedin(State(st): State<Arc<AppState>>) -> Json<Value> {
     let cfg = st.settings.read().unwrap().clone();
     Json(linkedin::list_recent_messages(&st.db, &cfg, 10).await)
 }
-async fn mcp_config(State(st): State<Arc<AppState>>, Json(updates): Json<HashMap<String, String>>) -> Json<Value> {
+async fn mcp_config(State(st): State<Arc<AppState>>, Json(updates): Json<HashMap<String, String>>) -> impl IntoResponse {
     let env_p = st.settings.read().unwrap().base_dir.join(".env");
     let keys = persist_env_vars(&st.settings, &updates, Some(&env_p));
-    Json(json!({"status": "UPDATED", "updated_keys": keys}))
+    let rejected: Vec<String> = updates
+        .keys()
+        .filter(|k| !keys.iter().any(|ak| ak == &k.trim().to_uppercase()))
+        .cloned()
+        .collect();
+    if keys.is_empty() && !rejected.is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "status": "FORBIDDEN",
+                "detail": "Requested keys are not allowlisted for runtime modification.",
+                "rejected_keys": rejected
+            })),
+        )
+            .into_response();
+    }
+    gmail::reset_zapier_cooldown();
+    linkedin::reset_zapier_cooldown();
+    (
+        StatusCode::OK,
+        Json(json!({"status": "UPDATED", "updated_keys": keys, "rejected_keys": rejected})),
+    )
+        .into_response()
 }
 async fn mcp_exec_approved(State(st): State<Arc<AppState>>, Path(approval_id): Path<String>) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
-    match audit::get_approval(&st.db, &approval_id) {
-        Ok(Some(app)) => {
-            if app.status != "APPROVED" {
-                return err_resp(StatusCode::FORBIDDEN, "Approval must be APPROVED first".into());
-            }
-            let payload: Value = serde_json::from_str(&app.action_payload).unwrap_or_else(|_| json!({}));
+    match audit::consume_approved_action(&st.db, &approval_id, &[]) {
+        Ok(payload) => {
             let tool = payload.get("tool_name").and_then(|v| v.as_str()).unwrap_or("send_email");
             let res = registry::execute_mcp_tool(&st.db, &cfg, tool, &payload, true).await;
             (StatusCode::OK, Json(res)).into_response()
         }
-        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Approval not found".into()),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) if e.contains("not found") => err_resp(StatusCode::NOT_FOUND, e),
+        Err(e) => err_resp(StatusCode::FORBIDDEN, e),
     }
 }
 async fn vision_or_ocr(State(st): State<Arc<AppState>>, mut mp: Multipart) -> Json<Value> {
@@ -542,33 +651,96 @@ async fn webhooks_status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "whatsapp_enabled": cfg.whatsapp_enabled,
     }))
 }
-async fn telegram_webhook(State(st): State<Arc<AppState>>, Json(update): Json<Value>) -> Json<Value> {
+async fn telegram_webhook(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(update): Json<Value>,
+) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
+    let expected = cfg.telegram_webhook_secret.trim();
+    if !expected.is_empty() {
+        let provided = headers
+            .get("x-telegram-bot-api-secret-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !constant_time_secret_matches(provided, expected) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"ok": false, "detail": "Invalid Telegram webhook secret token"})),
+            )
+                .into_response();
+        }
+    }
     let http = reqwest::Client::new();
     let reply = if let Some(msg) = update.get("message") {
         bots::handle_telegram_message_payload(&http, &st.db, &cfg, &st.gateway, msg).await
     } else {
         None
     };
-    Json(json!({"ok": true, "reply": reply}))
+    (StatusCode::OK, Json(json!({"ok": true, "reply": reply}))).into_response()
 }
-#[derive(Deserialize, Default)]
-struct WaForm {
-    #[serde(rename = "From", default)]
-    from: String,
-    #[serde(rename = "Body", default)]
-    body: String,
-    #[serde(rename = "MediaUrl0")]
-    media_url: Option<String>,
-    #[serde(rename = "MediaContentType0")]
-    media_type: Option<String>,
-}
-async fn whatsapp_webhook(State(st): State<Arc<AppState>>, Form(form): Form<WaForm>) -> impl IntoResponse {
+async fn whatsapp_webhook(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Form(raw_form): Form<Vec<(String, String)>>,
+) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
-    let reply = bots::handle_whatsapp_webhook(&st.db, &cfg, &st.gateway, &form.from, &form.body, form.media_url.as_deref(), form.media_type.as_deref()).await;
+    let get_field = |k: &str| -> Option<String> {
+        raw_form.iter().find(|(fk, _)| fk == k).map(|(_, fv)| fv.clone())
+    };
+    if !cfg.twilio_account_sid.trim().is_empty() {
+        if let Some(acc) = get_field("AccountSid") {
+            if !constant_time_secret_matches(acc.trim(), cfg.twilio_account_sid.trim()) {
+                return (StatusCode::UNAUTHORIZED, "Invalid Twilio AccountSid").into_response();
+            }
+        }
+    }
+    if !cfg.twilio_auth_token.trim().is_empty() {
+        let provided_sig = headers
+            .get("x-twilio-signature")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let host = headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(header::HOST))
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("localhost");
+        let proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("http");
+        let path_q = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/api/webhooks/whatsapp");
+        let url_primary = format!("{}://{}{}", proto, host, path_q);
+        let url_https = format!("https://{}{}", host, path_q);
+        let mut sorted: Vec<(&str, &str)> = raw_form
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        let valid = verify_twilio_signature(&cfg.twilio_auth_token, &url_primary, &sorted, provided_sig)
+            || verify_twilio_signature(&cfg.twilio_auth_token, &url_https, &sorted, provided_sig);
+        if !valid {
+            return (StatusCode::UNAUTHORIZED, "Invalid Twilio webhook signature").into_response();
+        }
+    }
+    let from = get_field("From").unwrap_or_default();
+    let body = get_field("Body").unwrap_or_default();
+    let media_url = get_field("MediaUrl0");
+    let media_type = get_field("MediaContentType0");
+    let reply = bots::handle_whatsapp_webhook(
+        &st.db,
+        &cfg,
+        &st.gateway,
+        &from,
+        &body,
+        media_url.as_deref(),
+        media_type.as_deref(),
+    )
+    .await;
     let esc = reply.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let twiml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Message>{}</Message></Response>", esc);
-    ([(header::CONTENT_TYPE, "application/xml")], twiml)
+    ([(header::CONTENT_TYPE, "application/xml")], twiml).into_response()
 }
 #[derive(Deserialize)]
 struct WaSimReq { sender: String, text: String }
@@ -752,9 +924,53 @@ async fn supabase_files(State(st): State<Arc<AppState>>, Query(q): Query<CommonQ
 }
 #[derive(Deserialize)]
 struct SupaUploadReq { local_path: String, destination_path: Option<String> }
-async fn supabase_upload(State(st): State<Arc<AppState>>, Json(req): Json<SupaUploadReq>) -> Json<Value> {
+async fn supabase_upload(State(st): State<Arc<AppState>>, Json(req): Json<SupaUploadReq>) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
-    Json(supabase::upload_file(&cfg, std::path::Path::new(&req.local_path), req.destination_path.as_deref(), None, None).await.unwrap_or_else(|| json!({"status": "ERROR"})))
+    let req_path = std::path::Path::new(&req.local_path);
+    let Ok(canon_file) = std::fs::canonicalize(req_path) else {
+        return err_resp(StatusCode::NOT_FOUND, "Local file not found.".into());
+    };
+    if !canon_file.is_file() {
+        return err_resp(StatusCode::FORBIDDEN, "Upload source must be a regular file.".into());
+    }
+    let fname = canon_file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let low = fname.to_lowercase();
+    if fname.is_empty()
+        || fname.starts_with('.')
+        || low.ends_with(".db")
+        || low.ends_with(".sqlite")
+        || low.ends_with(".env")
+        || low.ends_with(".key")
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "Uploading hidden files, databases, keys, or .env files is blocked.".into(),
+        );
+    }
+    let _ = std::fs::create_dir_all(&cfg.reports_dir);
+    let _ = std::fs::create_dir_all(&cfg.rpa_workspace_dir);
+    let allowed = [
+        std::fs::canonicalize(&cfg.reports_dir).ok(),
+        std::fs::canonicalize(&cfg.rpa_workspace_dir).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|dir| canon_file.starts_with(&dir));
+    if !allowed {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "Path outside authorized reports or RPA workspace directory blocked.".into(),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(
+            supabase::upload_file(&cfg, &canon_file, req.destination_path.as_deref(), None, None)
+                .await
+                .unwrap_or_else(|| json!({"status": "ERROR"})),
+        ),
+    )
+        .into_response()
 }
 
 async fn search_status(State(st): State<Arc<AppState>>) -> Json<Value> {

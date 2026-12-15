@@ -449,7 +449,7 @@ async fn desktop_status(State(st): State<Arc<AppState>>) -> Json<Value> {
 struct DesktopLaunchReq {
     app: String,
     #[serde(default)]
-    approved: bool,
+    approval_id: Option<String>,
 }
 
 async fn desktop_launch(
@@ -457,7 +457,30 @@ async fn desktop_launch(
     Json(req): Json<DesktopLaunchReq>,
 ) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
-    match desktop::launch_allowlisted_app(&st.db, &cfg, &req.app, req.approved).await {
+    let is_approved = match req
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(aid) => match audit::consume_approved_action_checked(
+            &st.db,
+            aid,
+            &["desktop_launch_app"],
+            |payload| {
+                let exp_app = payload.get("app").and_then(|v| v.as_str()).unwrap_or("");
+                if !exp_app.is_empty() && !exp_app.eq_ignore_ascii_case(req.app.trim()) {
+                    return Err("Approval payload app mismatch.".into());
+                }
+                Ok(())
+            },
+        ) {
+            Ok(_) => true,
+            Err(e) => return (StatusCode::FORBIDDEN, Json(json!({"detail": e}))).into_response(),
+        },
+        None => false,
+    };
+    match desktop::launch_allowlisted_app(&st.db, &cfg, &req.app, is_approved).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(e) => (StatusCode::FORBIDDEN, Json(json!({"detail": e}))).into_response(),
     }
@@ -469,7 +492,7 @@ struct DesktopTypeReq {
     #[serde(default)]
     press_enter: bool,
     #[serde(default)]
-    approved: bool,
+    approval_id: Option<String>,
 }
 
 async fn desktop_type(
@@ -477,7 +500,31 @@ async fn desktop_type(
     Json(req): Json<DesktopTypeReq>,
 ) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
-    match desktop::desktop_type_text(&st.db, &cfg, &req.text, req.press_enter, req.approved).await {
+    let is_approved = match req
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(aid) => match audit::consume_approved_action_checked(
+            &st.db,
+            aid,
+            &["desktop_type"],
+            |payload| {
+                if let Some(exp_chars) = payload.get("chars").and_then(|v| v.as_u64()) {
+                    if exp_chars != req.text.len() as u64 {
+                        return Err("Approval payload text length mismatch.".into());
+                    }
+                }
+                Ok(())
+            },
+        ) {
+            Ok(_) => true,
+            Err(e) => return (StatusCode::FORBIDDEN, Json(json!({"detail": e}))).into_response(),
+        },
+        None => false,
+    };
+    match desktop::desktop_type_text(&st.db, &cfg, &req.text, req.press_enter, is_approved).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(e) => (StatusCode::FORBIDDEN, Json(json!({"detail": e}))).into_response(),
     }
@@ -498,16 +545,38 @@ struct McpExecReq {
     #[serde(default)]
     arguments: Value,
     #[serde(default)]
-    approved: bool,
+    approval_id: Option<String>,
 }
 
 async fn mcp_execute(
     State(st): State<Arc<AppState>>,
     Json(req): Json<McpExecReq>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
-    let res = registry::execute_mcp_tool(&st.db, &cfg, &req.tool_name, &req.arguments, req.approved).await;
-    Json(res)
+    let expected_tools: Vec<&str> = match req.tool_name.as_str() {
+        "send_email" | "gmail_send" => vec!["gmail_send", "send_email"],
+        "publish_post" | "linkedin_publish" => vec!["linkedin_publish", "publish_post"],
+        "send_connection_invite" | "linkedin_connect" => {
+            vec!["linkedin_connect", "send_connection_invite"]
+        }
+        other => vec![other],
+    };
+    let is_approved = match req
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(aid) => match audit::consume_approved_action(&st.db, aid, &expected_tools) {
+            Ok(_) => true,
+            Err(e) => return (StatusCode::FORBIDDEN, Json(json!({"detail": e}))).into_response(),
+        },
+        None => false,
+    };
+    let res =
+        registry::execute_mcp_tool(&st.db, &cfg, &req.tool_name, &req.arguments, is_approved)
+            .await;
+    (StatusCode::OK, Json(res)).into_response()
 }
 
 async fn rpa_history(State(st): State<Arc<AppState>>) -> Json<Value> {

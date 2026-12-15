@@ -186,6 +186,79 @@ pub fn decide_approval(
     get_approval(db, &cur.id)
 }
 
+/// Atomically verify an `APPROVED` request, enforce optional tool binding,
+/// and mark it `EXECUTED` so it cannot be replayed.
+pub fn consume_approved_action(
+    db: &Db,
+    approval_id: &str,
+    expected_tools: &[&str],
+) -> Result<Value, String> {
+    consume_approved_action_checked(db, approval_id, expected_tools, |_| Ok(()))
+}
+
+pub fn consume_approved_action_checked<F>(
+    db: &Db,
+    approval_id: &str,
+    expected_tools: &[&str],
+    verify_payload: F,
+) -> Result<Value, String>
+where
+    F: FnOnce(&Value) -> Result<(), String>,
+{
+    let clean_id = approval_id.trim();
+    if clean_id.is_empty() {
+        return Err("Missing approval_id: explicit human approval is required.".into());
+    }
+    let Some(cur) = get_approval(db, clean_id)? else {
+        return Err(format!("Approval '{}' not found.", clean_id));
+    };
+    if cur.status != "APPROVED" {
+        return Err(format!(
+            "Approval '{}' has status '{}' (must be APPROVED first).",
+            cur.id, cur.status
+        ));
+    }
+    let payload: Value = serde_json::from_str(&cur.action_payload).unwrap_or_else(|_| json!({}));
+    if !expected_tools.is_empty() {
+        let actual = payload
+            .get("tool_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if actual.is_empty() || !expected_tools.contains(&actual) {
+            return Err(format!(
+                "Approval '{}' is bound to tool '{}', cannot execute {:?}.",
+                cur.id, actual, expected_tools
+            ));
+        }
+    }
+    verify_payload(&payload)?;
+    let now = Utc::now().to_rfc3339();
+    let conn = db.open().map_err(|e| e.to_string())?;
+    let changed = conn
+        .execute(
+            "UPDATE approvals SET status = 'EXECUTED', decided_at = COALESCE(decided_at, ?1)
+             WHERE id = ?2 AND status = 'APPROVED';",
+            params![now, cur.id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err(format!(
+            "Approval '{}' was already executed or is no longer APPROVED.",
+            cur.id
+        ));
+    }
+    let _ = conn.execute(
+        "INSERT INTO audit_logs (id, action_type, target_entity, details, mode, status, created_at)
+         VALUES (?1, 'APPROVAL_EXECUTED', 'approval', ?2, 'HITL', 'SUCCESS', ?3);",
+        params![
+            Uuid::new_v4().to_string(),
+            json!({"approval_id": cur.id, "expected_tools": expected_tools}).to_string(),
+            now
+        ],
+    );
+    Ok(payload)
+}
+
 fn map_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest> {
     Ok(ApprovalRequest {
         id: r.get(0)?,

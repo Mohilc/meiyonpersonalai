@@ -439,7 +439,11 @@ pub async fn sync_reference_documents(
         .unwrap_or(settings.google_drive_folder_id.trim());
 
     let mut source_mode = "baseline_signatures";
-    if !target_folder.is_empty() && !settings.gmail_oauth_access_token.trim().is_empty() {
+    let safe_folder_re = Regex::new(r"^[A-Za-z0-9_\-]{3,128}$").unwrap();
+    if !target_folder.is_empty()
+        && safe_folder_re.is_match(target_folder)
+        && !settings.gmail_oauth_access_token.trim().is_empty()
+    {
         // Attempt official Google Drive REST v3 listing if OAuth access token is configured
         let client = reqwest::Client::new();
         let list_url = format!(

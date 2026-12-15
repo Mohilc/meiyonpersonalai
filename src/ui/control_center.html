@@ -24,13 +24,14 @@
   .ws-pill { font-size: 12px; padding: 5px 10px; border-radius: 99px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); }
   .ws-pill.live { color: var(--ok); border-color: rgba(16,185,129,0.4); }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 14px; margin-bottom: 20px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; margin-bottom: 16px; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
   .kpi-val { font-size: 28px; font-weight: 700; margin-top: 6px; }
   .kpi-lbl { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
   section { display: none; }
   section.active { display: block; }
   input, textarea, select { width: 100%; background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 10px 12px; border-radius: 8px; font-family: inherit; font-size: 13.5px; }
-  button.btn { background: var(--accent); color: #fff; border: none; padding: 9px 15px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 13px; }
+  button.btn { background: var(--accent); color: #fff; border: none; padding: 9px 15px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 13px; white-space: nowrap; }
   button.btn:hover { opacity: 0.9; }
   button.btn-sec { background: var(--panel2); border: 1px solid var(--border); color: var(--text); }
   button.btn-warn { background: var(--warn); color: #111; }
@@ -41,27 +42,33 @@
   th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
   th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
   .pill { padding: 3px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; display: inline-block; }
-  .RUNNING, .QUEUED { background: rgba(79,140,255,0.2); color: #8ab4ff; }
-  .COMPLETED, .APPROVED, .CONNECTED { background: rgba(16,185,129,0.2); color: #34d399; }
-  .WAITING_FOR_APPROVAL, .PENDING, .PAUSED { background: rgba(245,158,11,0.2); color: #fbbf24; }
-  .FAILED, .REJECTED, .CANCELLED { background: rgba(239,68,68,0.2); color: #f87171; }
+  .RUNNING, .QUEUED, .LOW { background: rgba(79,140,255,0.2); color: #8ab4ff; }
+  .COMPLETED, .APPROVED, .CONNECTED, .AUTHENTICATED, .EXECUTED { background: rgba(16,185,129,0.2); color: #34d399; }
+  .WAITING_FOR_APPROVAL, .PENDING, .PAUSED, .AUTH_REQUIRED, .MEDIUM { background: rgba(245,158,11,0.2); color: #fbbf24; }
+  .FAILED, .REJECTED, .CANCELLED, .HIGH { background: rgba(239,68,68,0.2); color: #f87171; }
   .row { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; }
+  .banner { padding: 10px 14px; border-radius: 8px; font-size: 12.5px; margin-bottom: 12px; border: 1px solid var(--border); }
+  .banner.warn { background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.4); color: #fcd34d; }
+  .banner.ok { background: rgba(16,185,129,0.12); border-color: rgba(16,185,129,0.4); color: #6ee7b7; }
   pre { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 12px; overflow-x: auto; max-height: 300px; white-space: pre-wrap; }
   .log-line { font-family: monospace; font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--border); color: var(--muted); }
+  .msg-item { border-bottom: 1px solid var(--border); padding: 10px 0; }
+  .msg-item:last-child { border-bottom: none; }
 </style>
 </head>
 <body>
 <aside>
   <div class="brand"><span>Meiyon RPA</span><span class="badge">RUST</span></div>
-  <button class="nav-btn active" onclick="showTab('dashboard', this)">Dashboard</button>
-  <button class="nav-btn" onclick="showTab('studio', this)">Automation Studio</button>
-  <button class="nav-btn" onclick="showTab('tasks', this)">Active Tasks</button>
-  <button class="nav-btn" onclick="showTab('browser', this)">Browser Control</button>
-  <button class="nav-btn" onclick="showTab('desktop', this)">Desktop Automation</button>
-  <button class="nav-btn" onclick="showTab('approvals', this)">Approval Center <span id="nav-appr-cnt" class="badge">0</span></button>
-  <button class="nav-btn" onclick="showTab('history', this)">Workflow History</button>
-  <button class="nav-btn" onclick="showTab('scheduler', this)">Scheduler</button>
-  <button class="nav-btn" onclick="showTab('memory', this)">3-Tier Memory &amp; MCP</button>
+  <button class="nav-btn active" data-tab="dashboard">Dashboard</button>
+  <button class="nav-btn" data-tab="inbox">Gmail &amp; LinkedIn</button>
+  <button class="nav-btn" data-tab="studio">Automation Studio</button>
+  <button class="nav-btn" data-tab="tasks">Active Tasks</button>
+  <button class="nav-btn" data-tab="browser">Browser Control</button>
+  <button class="nav-btn" data-tab="desktop">Desktop Automation</button>
+  <button class="nav-btn" data-tab="approvals">Approval Center <span id="nav-appr-cnt" class="badge">0</span></button>
+  <button class="nav-btn" data-tab="history">Workflow History</button>
+  <button class="nav-btn" data-tab="scheduler">Scheduler</button>
+  <button class="nav-btn" data-tab="memory">3-Tier Memory &amp; MCP</button>
 </aside>
 
 <main>
@@ -70,11 +77,17 @@
       <h1 id="page-title">RPA Command Dashboard</h1>
       <div style="font-size:12px;color:var(--muted)">11-State DAG Orchestrator • Chromium CDP • Isolated Desktop • Repaired MCP • OKF+RAG+JEV</div>
     </div>
-    <div style="display:flex;gap:10px;align-items:center">
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <input id="api-token-input" type="password" placeholder="Optional API Bearer Token" style="max-width:200px;padding:6px 10px;font-size:12px" />
+      <button id="btn-save-token" class="btn btn-sec sm">Set Token</button>
       <span id="ws-status" class="ws-pill">Connecting WS...</span>
-      <button class="btn btn-sec sm" onclick="refreshAll()">Refresh</button>
+      <button id="btn-refresh-all" class="btn btn-sec sm">Refresh</button>
     </div>
   </header>
+
+  <div id="auth-alert" class="banner warn" style="display:none">
+    API authentication required (`401`). Paste your `MEIYON_API_TOKEN` above and click <b>Set Token</b>.
+  </div>
 
   <!-- 1. DASHBOARD -->
   <section id="tab-dashboard" class="active">
@@ -91,7 +104,7 @@
       <div class="kpi-lbl" style="margin-bottom:8px">Launch Natural-Language RPA Mission</div>
       <div class="row">
         <input id="quick-goal" placeholder="e.g. Find AI/ML fresher jobs, check my Gmail for placement opportunities, organize results, and prepare application emails" />
-        <button class="btn" onclick="launchQuickGoal()">Plan &amp; Execute</button>
+        <button id="btn-launch-goal" class="btn">Plan &amp; Execute</button>
       </div>
     </div>
 
@@ -101,7 +114,65 @@
     </div>
   </section>
 
-  <!-- 2. AUTOMATION STUDIO -->
+  <!-- 2. GMAIL & LINKEDIN INBOX -->
+  <section id="tab-inbox">
+    <div class="grid-2">
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <div>
+            <h3 style="margin:0">Gmail Live Inbox (TLS IMAP / OAuth2 / Zapier)</h3>
+            <div id="gmail-meta" style="font-size:12px;color:var(--muted);margin-top:4px">Not synced yet</div>
+          </div>
+          <button id="btn-sync-gmail" class="btn sm">Sync Gmail Now</button>
+        </div>
+        <div id="gmail-err-banner" class="banner warn" style="display:none"></div>
+        <div id="gmail-list">Loading...</div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <div>
+            <h3 style="margin:0">LinkedIn Recruiter Inbox &amp; Session</h3>
+            <div id="linkedin-meta" style="font-size:12px;color:var(--muted);margin-top:4px">Not synced yet</div>
+          </div>
+          <button id="btn-sync-linkedin" class="btn sm">Sync LinkedIn Now</button>
+        </div>
+        <div id="linkedin-auth-banner" class="banner warn" style="display:none"></div>
+        <div id="linkedin-list">Loading...</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">Reconnect Gmail / LinkedIn Credentials (Runtime Allowlisted `.env` Update)</h3>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:12px">
+        Existing secrets are never echoed back. Fill only fields you want to rotate/update, then click <b>Save &amp; Reconnect</b>.
+      </div>
+      <div class="grid-2" style="margin-bottom:8px">
+        <div>
+          <label class="kpi-lbl">Gmail Address</label>
+          <input id="cfg-gmail-addr" placeholder="you@gmail.com" style="margin-top:4px" />
+        </div>
+        <div>
+          <label class="kpi-lbl">Gmail App Password</label>
+          <input id="cfg-gmail-pass" type="password" placeholder="16-char Google App Password" style="margin-top:4px" />
+        </div>
+        <div>
+          <label class="kpi-lbl">LinkedIn `li_at` Session Cookie</label>
+          <input id="cfg-li-cookie" type="password" placeholder="Fresh li_at cookie value" style="margin-top:4px" />
+        </div>
+        <div>
+          <label class="kpi-lbl">Zapier LinkedIn MCP URL (Optional)</label>
+          <input id="cfg-li-zapier" type="password" placeholder="https://mcp.zapier.com/..." style="margin-top:4px" />
+        </div>
+      </div>
+      <div class="row">
+        <button id="btn-save-creds" class="btn">Save &amp; Reconnect</button>
+        <span id="cfg-save-status" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. AUTOMATION STUDIO -->
   <section id="tab-studio">
     <div class="card" style="margin-bottom:16px">
       <h3 style="margin-top:0">Workflow Templates</h3>
@@ -112,11 +183,11 @@
       <div class="row"><input id="wf-name" placeholder="Workflow name" /></div>
       <div class="row"><input id="wf-desc" placeholder="Description" /></div>
       <div class="row"><textarea id="wf-steps" rows="6">[{"step_index":0,"name":"Scan Gmail Inbox","tool_name":"gmail_placement_scan","depends_on":[],"input":{"limit":10},"requires_approval":false},{"step_index":1,"name":"Organize Workspace","tool_name":"file_organize","depends_on":[0],"input":{"action":"write_report","name":"studio_output.md"},"requires_approval":false}]</textarea></div>
-      <button class="btn" onclick="saveWorkflow()">Save Workflow Definition</button>
+      <button id="btn-save-wf" class="btn">Save Workflow Definition</button>
     </div>
   </section>
 
-  <!-- 3. ACTIVE TASKS -->
+  <!-- 4. ACTIVE TASKS -->
   <section id="tab-tasks">
     <div class="card">
       <table id="active-tasks-tbl">
@@ -127,16 +198,16 @@
     </div>
   </section>
 
-  <!-- 4. BROWSER CONTROL -->
+  <!-- 5. BROWSER CONTROL -->
   <section id="tab-browser">
     <div class="card" style="margin-bottom:16px">
       <div class="row">
-        <button class="btn" onclick="startBrowserSession()">+ New Isolated Chromium Session</button>
+        <button id="btn-br-start" class="btn">+ New Isolated Chromium Session</button>
         <input id="br-sid" placeholder="Active Session ID" style="max-width:260px" />
         <input id="br-url" placeholder="https://example.com" />
-        <button class="btn" onclick="browserNavigate()">Navigate</button>
-        <button class="btn btn-sec" onclick="browserInspect()">Inspect DOM</button>
-        <button class="btn btn-sec" onclick="browserScreenshot()">Screenshot</button>
+        <button id="btn-br-nav" class="btn">Navigate</button>
+        <button id="btn-br-inspect" class="btn btn-sec">Inspect DOM</button>
+        <button id="btn-br-shot" class="btn btn-sec">Screenshot</button>
       </div>
       <div id="browser-sessions-list"></div>
       <pre id="browser-output" style="display:none;margin-top:10px"></pre>
@@ -144,23 +215,23 @@
     </div>
   </section>
 
-  <!-- 5. DESKTOP AUTOMATION -->
+  <!-- 6. DESKTOP AUTOMATION -->
   <section id="tab-desktop">
     <div class="card">
       <h3 style="margin-top:0">Isolated Desktop Adapter (Allowlist + HITL Enforced)</h3>
       <pre id="desktop-status-box">Loading...</pre>
       <div class="row" style="margin-top:12px">
         <input id="desk-app" placeholder="Allowlisted app (e.g. notepad)" style="max-width:250px" />
-        <button class="btn" onclick="desktopLaunch(false)">Request Launch Approval</button>
+        <button id="btn-desk-launch" class="btn">Request Launch Approval</button>
       </div>
       <div class="row">
         <input id="desk-txt" placeholder="Text to stage for typing" />
-        <button class="btn" onclick="desktopType(false)">Request Type Approval</button>
+        <button id="btn-desk-type" class="btn">Request Type Approval</button>
       </div>
     </div>
   </section>
 
-  <!-- 6. APPROVAL CENTER -->
+  <!-- 7. APPROVAL CENTER -->
   <section id="tab-approvals">
     <div class="card">
       <table id="approvals-tbl">
@@ -170,7 +241,7 @@
     </div>
   </section>
 
-  <!-- 7. WORKFLOW HISTORY -->
+  <!-- 8. WORKFLOW HISTORY -->
   <section id="tab-history">
     <div class="card">
       <table id="history-tbl">
@@ -180,7 +251,7 @@
     </div>
   </section>
 
-  <!-- 8. SCHEDULER -->
+  <!-- 9. SCHEDULER -->
   <section id="tab-scheduler">
     <div class="card" style="margin-bottom:16px">
       <h3 style="margin-top:0">Create Recurring Scheduled Workflow</h3>
@@ -188,7 +259,7 @@
         <select id="sched-wf-id"></select>
         <input id="sched-name" placeholder="Schedule name" />
         <input id="sched-interval" type="number" value="3600" style="max-width:130px" />
-        <button class="btn" onclick="createSchedule()">Schedule</button>
+        <button id="btn-sched-create" class="btn">Schedule</button>
       </div>
     </div>
     <div class="card">
@@ -199,7 +270,7 @@
     </div>
   </section>
 
-  <!-- 9. MEMORY & MCP INSPECTOR -->
+  <!-- 10. MEMORY & MCP INSPECTOR -->
   <section id="tab-memory">
     <div class="card" style="margin-bottom:16px">
       <h3 style="margin-top:0">MCP Integrations Status</h3>
@@ -209,8 +280,8 @@
       <h3 style="margin-top:0">Persistent 3-Tier Memory Inspector</h3>
       <div class="row">
         <input id="mem-fact" placeholder="Remember that my primary backend stack is Rust..." />
-        <button class="btn" onclick="saveMemory()">Save Memory</button>
-        <button class="btn btn-danger" onclick="clearMemories()">Clear All</button>
+        <button id="btn-mem-save" class="btn">Save Memory</button>
+        <button id="btn-mem-clear" class="btn btn-danger">Clear All</button>
       </div>
       <pre id="mem-box">Loading...</pre>
     </div>
@@ -218,18 +289,37 @@
 </main>
 
 <script>
+const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (ch) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[ch]));
+
+const getToken = () => sessionStorage.getItem('meiyon_api_token') || '';
+document.getElementById('api-token-input').value = getToken();
+
 const api = async (path, method = 'GET', body = null) => {
-  const opts = { method, headers: { 'Content-Type': 'application/json' } };
+  const headers = { 'Content-Type': 'application/json' };
+  const tok = getToken();
+  if (tok) headers['Authorization'] = `Bearer ${tok}`;
+  const opts = { method, headers };
   if (body !== null) opts.body = JSON.stringify(body);
   const res = await fetch(path, opts);
+  const alertEl = document.getElementById('auth-alert');
+  if (res.status === 401) {
+    alertEl.style.display = 'block';
+    throw new Error('Unauthorized (401)');
+  } else if (alertEl.style.display === 'block') {
+    alertEl.style.display = 'none';
+  }
   return await res.json();
 };
 
-function showTab(id, btn) {
+function showTab(id) {
   document.querySelectorAll('section').forEach(s => s.classList.remove('active'));
-  document.getElementById('tab-' + id).classList.add('active');
-  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
-  if (btn) btn.classList.add('active');
+  const sec = document.getElementById('tab-' + id);
+  if (sec) sec.classList.add('active');
+  document.querySelectorAll('.nav-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === id);
+  });
   refreshAll();
 }
 
@@ -241,9 +331,14 @@ function appendEvent(evt) {
   feed.prepend(div);
 }
 
+let activeWs = null;
 function connectWs() {
+  if (activeWs) { try { activeWs.close(); } catch(_) {} }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/api/rpa/ws`);
+  const tok = getToken();
+  const qs = tok ? `?token=${encodeURIComponent(tok)}` : '';
+  const ws = new WebSocket(`${proto}//${location.host}/api/rpa/ws${qs}`);
+  activeWs = ws;
   const pill = document.getElementById('ws-status');
   ws.onopen = () => { pill.textContent = 'WS Live'; pill.classList.add('live'); };
   ws.onclose = () => { pill.textContent = 'WS Reconnecting'; pill.classList.remove('live'); setTimeout(connectWs, 3000); };
@@ -252,92 +347,127 @@ function connectWs() {
   };
 }
 
-async function launchQuickGoal() {
-  const goal = document.getElementById('quick-goal').value.trim();
-  if (!goal) return;
-  await api('/api/rpa/tasks', 'POST', { goal, auto_execute: true });
-  document.getElementById('quick-goal').value = '';
-  refreshAll();
+async function syncGmail(live) {
+  try {
+    const data = live
+      ? await api('/api/communication/mcp/sync-emails', 'POST', {})
+      : { messages: await api('/api/communication/emails'), source: 'sqlite_cache', live_synced: false, transport_errors: [] };
+    const msgs = Array.isArray(data) ? data : (data.messages || []);
+    const src = data.source || 'sqlite_cache';
+    const liveOk = Boolean(data.live_synced);
+    const errs = data.transport_errors || [];
+
+    document.getElementById('gmail-meta').textContent =
+      `Source: ${src} • ${liveOk ? 'LIVE SYNCED' : 'CACHED'} • ${msgs.length} messages shown`;
+
+    const errBanner = document.getElementById('gmail-err-banner');
+    if (errs.length > 0) {
+      errBanner.style.display = 'block';
+      errBanner.textContent = 'Gmail transport note: ' + errs.join(' | ');
+    } else {
+      errBanner.style.display = 'none';
+    }
+
+    const listEl = document.getElementById('gmail-list');
+    if (msgs.length === 0) {
+      listEl.innerHTML = '<div style="color:var(--muted);font-size:13px">No emails found yet. Click "Sync Gmail Now" or configure Gmail App Password below.</div>';
+      return;
+    }
+    listEl.innerHTML = msgs.slice(0, 12).map(m => `
+      <div class="msg-item">
+        <div class="row" style="justify-content:space-between;margin-bottom:4px">
+          <b>${escHtml(m.subject || '(No Subject)')}</b>
+          <span>
+            <span class="pill ${escHtml(m.phishing_risk || 'LOW')}">${escHtml(m.phishing_risk || 'LOW')}</span>
+            <span class="pill QUEUED">${escHtml(m.detected_intent || 'INFO')}</span>
+          </span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px">
+          From: <code>${escHtml(m.sender)}</code> • ${escHtml(m.received_at || m.created_at || '')}
+        </div>
+        <div style="font-size:12.5px;margin-bottom:8px;white-space:pre-wrap">${escHtml((m.body || '').slice(0, 240))}</div>
+        <button class="btn sm btn-sec" data-action="stage-reply" data-id="${escHtml(m.id)}">Stage Reply Approval</button>
+      </div>
+    `).join('');
+  } catch (e) { console.error(e); }
 }
 
-async function runTemplate(wfId, name) {
-  await api('/api/rpa/tasks', 'POST', { goal: name, workflow_id: wfId, auto_execute: true });
-  showTab('tasks', document.querySelectorAll('.nav-btn')[2]);
+async function syncLinkedIn(live) {
+  try {
+    const data = live
+      ? await api('/api/communication/mcp/sync-linkedin', 'POST', {})
+      : await api('/api/communication/mcp/sync-linkedin', 'POST', {});
+    const items = data.interactions || [];
+    const auth = data.auth_status || 'UNKNOWN';
+    const src = data.source || 'sqlite';
+    const errs = data.transport_errors || [];
+
+    document.getElementById('linkedin-meta').textContent =
+      `Source: ${src} • Auth: ${auth} • ${items.length} interactions`;
+
+    const banner = document.getElementById('linkedin-auth-banner');
+    if (auth === 'AUTH_REQUIRED' || errs.length > 0) {
+      banner.style.display = 'block';
+      banner.textContent = auth === 'AUTH_REQUIRED'
+        ? `LinkedIn Re-Auth Required: ${errs.join(' | ') || 'Cookie expired — update LINKEDIN_LI_AT_COOKIE below.'}`
+        : `LinkedIn sync note: ${errs.join(' | ')}`;
+    } else {
+      banner.style.display = 'none';
+    }
+
+    const listEl = document.getElementById('linkedin-list');
+    if (items.length === 0) {
+      listEl.innerHTML = '<div style="color:var(--muted);font-size:13px">No recruiter messages loaded. Refresh your LinkedIn cookie or Zapier URL below.</div>';
+      return;
+    }
+    listEl.innerHTML = items.slice(0, 12).map(x => `
+      <div class="msg-item">
+        <div class="row" style="justify-content:space-between;margin-bottom:4px">
+          <b>${escHtml(x.sender_name || 'Recruiter')} — ${escHtml(x.company || '')}</b>
+          <span class="pill QUEUED">${escHtml(x.interaction_type || 'MSG')}</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:4px">${escHtml(x.sender_title || '')}</div>
+        <div style="font-size:12.5px">${escHtml((x.content || '').slice(0, 260))}</div>
+      </div>
+    `).join('');
+  } catch (e) { console.error(e); }
 }
 
-async function saveWorkflow() {
-  const name = document.getElementById('wf-name').value.trim();
-  const description = document.getElementById('wf-desc').value.trim();
-  const steps = JSON.parse(document.getElementById('wf-steps').value);
-  await api('/api/rpa/workflows', 'POST', { name, description, steps, is_template: false });
-  refreshAll();
+async function saveCredentials() {
+  const payload = {};
+  const gAddr = document.getElementById('cfg-gmail-addr').value.trim();
+  const gPass = document.getElementById('cfg-gmail-pass').value.trim();
+  const liCookie = document.getElementById('cfg-li-cookie').value.trim();
+  const liZap = document.getElementById('cfg-li-zapier').value.trim();
+  if (gAddr) payload.GMAIL_ADDRESS = gAddr;
+  if (gPass) payload.GMAIL_APP_PASSWORD = gPass;
+  if (liCookie) payload.LINKEDIN_LI_AT_COOKIE = liCookie;
+  if (liZap) payload.ZAPIER_LINKEDIN_MCP_URL = liZap;
+  if (Object.keys(payload).length === 0) {
+    document.getElementById('cfg-save-status').textContent = 'Enter at least one credential field to update.';
+    return;
+  }
+  const res = await api('/api/communication/mcp/config', 'POST', payload);
+  await api('/api/communication/linkedin/refresh-session', 'POST', {});
+  document.getElementById('cfg-gmail-pass').value = '';
+  document.getElementById('cfg-li-cookie').value = '';
+  document.getElementById('cfg-li-zapier').value = '';
+  document.getElementById('cfg-save-status').textContent = `Updated: ${(res.updated_keys || []).join(', ')}`;
+  await Promise.all([syncGmail(true), syncLinkedIn(true)]);
 }
 
-async function taskAction(id, act) { await api(`/api/rpa/tasks/${id}/${act}`, 'POST', {}); refreshAll(); }
 async function inspectTask(id) {
-  const t = await api(`/api/rpa/tasks/${id}`);
+  const t = await api(`/api/rpa/tasks/${encodeURIComponent(id)}`);
   const box = document.getElementById('task-detail-box');
   box.style.display = 'block';
   box.textContent = JSON.stringify(t, null, 2);
 }
 
-async function approve(id, ok) { await api(`/api/rpa/approvals/${id}/${ok ? 'approve' : 'reject'}`, 'POST', {}); refreshAll(); }
-
-async function startBrowserSession() {
-  const s = await api('/api/rpa/browser/sessions', 'POST', {});
-  document.getElementById('br-sid').value = s.id || '';
-  refreshAll();
+function showBrowserOut(v) {
+  const b = document.getElementById('browser-output');
+  b.style.display = 'block';
+  b.textContent = JSON.stringify(v, null, 2);
 }
-async function browserNavigate() {
-  const res = await api('/api/rpa/browser/navigate', 'POST', { session_id: document.getElementById('br-sid').value || null, url: document.getElementById('br-url').value });
-  if (res.session_id) document.getElementById('br-sid').value = res.session_id;
-  showBrowserOut(res);
-  refreshAll();
-}
-async function browserInspect() {
-  const res = await api('/api/rpa/browser/inspect', 'POST', { session_id: document.getElementById('br-sid').value, url: document.getElementById('br-url').value || null });
-  showBrowserOut(res);
-}
-async function browserScreenshot() {
-  const res = await api('/api/rpa/browser/screenshot', 'POST', { session_id: document.getElementById('br-sid').value });
-  showBrowserOut(res);
-  if (res.url) {
-    const img = document.getElementById('browser-shot-img');
-    img.src = res.url + '?t=' + Date.now();
-    img.style.display = 'block';
-  }
-}
-function showBrowserOut(v) { const b = document.getElementById('browser-output'); b.style.display = 'block'; b.textContent = JSON.stringify(v, null, 2); }
-
-async function desktopLaunch(approved) {
-  const res = await api('/api/rpa/desktop/launch', 'POST', { app: document.getElementById('desk-app').value, approved });
-  alert(JSON.stringify(res)); refreshAll();
-}
-async function desktopType(approved) {
-  const res = await api('/api/rpa/desktop/type', 'POST', { text: document.getElementById('desk-txt').value, approved });
-  alert(JSON.stringify(res)); refreshAll();
-}
-
-async function createSchedule() {
-  await api('/api/rpa/schedules', 'POST', {
-    workflow_id: document.getElementById('sched-wf-id').value,
-    name: document.getElementById('sched-name').value || 'Scheduled Job',
-    interval_seconds: Number(document.getElementById('sched-interval').value || 3600),
-    enabled: true
-  });
-  refreshAll();
-}
-async function toggleSched(id, en) { await api(`/api/rpa/schedules/${id}/toggle`, 'POST', { enabled: en }); refreshAll(); }
-async function delSched(id) { await api(`/api/rpa/schedules/${id}`, 'DELETE'); refreshAll(); }
-
-async function saveMemory() {
-  const fact = document.getElementById('mem-fact').value.trim();
-  if (!fact) return;
-  await api('/api/memory', 'POST', { fact });
-  document.getElementById('mem-fact').value = '';
-  refreshAll();
-}
-async function clearMemories() { await api('/api/memory', 'DELETE'); refreshAll(); }
 
 async function refreshAll() {
   try {
@@ -351,66 +481,201 @@ async function refreshAll() {
     document.getElementById('kpi-schedules').textContent = h.active_schedules ?? 0;
 
     const tasks = await api('/api/rpa/tasks');
-    const tb = document.querySelector('#active-tasks-tbl tbody');
-    tb.innerHTML = tasks.slice(0, 25).map(t => `
+    document.querySelector('#active-tasks-tbl tbody').innerHTML = tasks.slice(0, 25).map(t => `
       <tr>
-        <td><b>${t.goal}</b><div style="font-size:11px;color:var(--muted)">${t.id}</div></td>
-        <td><span class="pill ${t.state}">${t.state}</span></td>
-        <td>Step ${t.current_step_idx + 1} / ${(t.steps || []).length}</td>
+        <td><b>${escHtml(t.goal)}</b><div style="font-size:11px;color:var(--muted)">${escHtml(t.id)}</div></td>
+        <td><span class="pill ${escHtml(t.state)}">${escHtml(t.state)}</span></td>
+        <td>Step ${(t.current_step_idx ?? 0) + 1} / ${(t.steps || []).length}</td>
         <td>
-          <button class="btn sm btn-sec" onclick="inspectTask('${t.id}')">Inspect</button>
-          <button class="btn sm btn-warn" onclick="taskAction('${t.id}','pause')">Pause</button>
-          <button class="btn sm btn-ok" onclick="taskAction('${t.id}','resume')">Resume</button>
-          <button class="btn sm btn-danger" onclick="taskAction('${t.id}','cancel')">Cancel</button>
-          <button class="btn sm" onclick="taskAction('${t.id}','retry')">Retry</button>
+          <button class="btn sm btn-sec" data-action="task-inspect" data-id="${escHtml(t.id)}">Inspect</button>
+          <button class="btn sm btn-warn" data-action="task-act" data-act="pause" data-id="${escHtml(t.id)}">Pause</button>
+          <button class="btn sm btn-ok" data-action="task-act" data-act="resume" data-id="${escHtml(t.id)}">Resume</button>
+          <button class="btn sm btn-danger" data-action="task-act" data-act="cancel" data-id="${escHtml(t.id)}">Cancel</button>
+          <button class="btn sm" data-action="task-act" data-act="retry" data-id="${escHtml(t.id)}">Retry</button>
         </td>
       </tr>`).join('');
 
     const hist = await api('/api/rpa/history');
     document.querySelector('#history-tbl tbody').innerHTML = hist.map(t => `
       <tr>
-        <td><b>${t.goal}</b></td>
-        <td><span class="pill ${t.state}">${t.state}</span></td>
-        <td style="font-size:12px">${t.created_at}<br/>${t.completed_at || ''}</td>
-        <td><button class="btn sm btn-sec" onclick="inspectTask('${t.id}');showTab('tasks',document.querySelectorAll('.nav-btn')[2])">Report</button>
-        <button class="btn sm" onclick="taskAction('${t.id}','retry')">Retry</button></td>
+        <td><b>${escHtml(t.goal)}</b></td>
+        <td><span class="pill ${escHtml(t.state)}">${escHtml(t.state)}</span></td>
+        <td style="font-size:12px">${escHtml(t.created_at)}<br/>${escHtml(t.completed_at || '')}</td>
+        <td>
+          <button class="btn sm btn-sec" data-action="task-report" data-id="${escHtml(t.id)}">Report</button>
+          <button class="btn sm" data-action="task-act" data-act="retry" data-id="${escHtml(t.id)}">Retry</button>
+        </td>
       </tr>`).join('');
 
     const wfs = await api('/api/rpa/workflows');
     document.getElementById('tpl-list').innerHTML = wfs.map(w => `
       <div class="row" style="justify-content:space-between;border-bottom:1px solid var(--border);padding-bottom:8px">
-        <div><b>${w.name}</b><div style="font-size:12px;color:var(--muted)">${w.description} (${(w.steps||[]).length} steps)</div></div>
-        <button class="btn sm" onclick="runTemplate('${w.id}','${w.name.replace(/'/g,'')}')">Run Now</button>
+        <div><b>${escHtml(w.name)}</b><div style="font-size:12px;color:var(--muted)">${escHtml(w.description)} (${(w.steps || []).length} steps)</div></div>
+        <button class="btn sm" data-action="run-tpl" data-id="${escHtml(w.id)}" data-name="${escHtml(w.name)}">Run Now</button>
       </div>`).join('');
-    document.getElementById('sched-wf-id').innerHTML = wfs.map(w => `<option value="${w.id}">${w.name}</option>`).join('');
+    document.getElementById('sched-wf-id').innerHTML = wfs.map(w =>
+      `<option value="${escHtml(w.id)}">${escHtml(w.name)}</option>`
+    ).join('');
 
     const apprs = await api('/api/rpa/approvals');
     document.querySelector('#approvals-tbl tbody').innerHTML = apprs.slice(0, 30).map(a => `
       <tr>
-        <td><b>${a.title}</b><div style="font-size:12px;color:var(--muted)">${a.description}</div></td>
-        <td>${a.risk_level}</td>
-        <td><span class="pill ${a.status}">${a.status}</span></td>
-        <td>${a.status === 'PENDING' ? `<button class="btn sm btn-ok" onclick="approve('${a.id}',true)">Approve</button> <button class="btn sm btn-danger" onclick="approve('${a.id}',false)">Reject</button>` : (a.decided_at || '')}</td>
+        <td><b>${escHtml(a.title)}</b><div style="font-size:12px;color:var(--muted)">${escHtml(a.description)}</div></td>
+        <td>${escHtml(a.risk_level)}</td>
+        <td><span class="pill ${escHtml(a.status)}">${escHtml(a.status)}</span></td>
+        <td>${a.status === 'PENDING'
+          ? `<button class="btn sm btn-ok" data-action="approve" data-id="${escHtml(a.id)}" data-ok="true">Approve</button> <button class="btn sm btn-danger" data-action="approve" data-id="${escHtml(a.id)}" data-ok="false">Reject</button>`
+          : escHtml(a.decided_at || '')}</td>
       </tr>`).join('');
 
     const scheds = await api('/api/rpa/schedules');
     document.querySelector('#schedules-tbl tbody').innerHTML = scheds.map(s => `
       <tr>
-        <td><b>${s.name}</b></td><td>${s.interval_seconds}s</td><td style="font-size:12px">${s.next_run_at}</td>
+        <td><b>${escHtml(s.name)}</b></td><td>${escHtml(s.interval_seconds)}s</td><td style="font-size:12px">${escHtml(s.next_run_at)}</td>
         <td>${s.enabled ? 'YES' : 'NO'}</td>
-        <td><button class="btn sm btn-sec" onclick="toggleSched('${s.id}',${!s.enabled})">Toggle</button> <button class="btn sm btn-danger" onclick="delSched('${s.id}')">Delete</button></td>
+        <td>
+          <button class="btn sm btn-sec" data-action="sched-toggle" data-id="${escHtml(s.id)}" data-enabled="${!s.enabled}">Toggle</button>
+          <button class="btn sm btn-danger" data-action="sched-del" data-id="${escHtml(s.id)}">Delete</button>
+        </td>
       </tr>`).join('');
 
     const bSess = await api('/api/rpa/browser/sessions');
-    document.getElementById('browser-sessions-list').innerHTML = bSess.slice(0,5).map(s => `
-      <div class="log-line">${s.id} | ${s.status} | ${s.current_url}</div>`).join('');
+    document.getElementById('browser-sessions-list').innerHTML = bSess.slice(0, 5).map(s =>
+      `<div class="log-line">${escHtml(s.id)} | ${escHtml(s.status)} | ${escHtml(s.current_url)}</div>`
+    ).join('');
     if (bSess[0] && !document.getElementById('br-sid').value) document.getElementById('br-sid').value = bSess[0].id;
 
     document.getElementById('desktop-status-box').textContent = JSON.stringify(await api('/api/rpa/desktop/status'), null, 2);
     document.getElementById('mcp-box').textContent = JSON.stringify(await api('/api/rpa/mcp/connections'), null, 2);
     document.getElementById('mem-box').textContent = JSON.stringify(await api('/api/memory'), null, 2);
+
+    if (document.getElementById('tab-inbox').classList.contains('active')) {
+      await Promise.all([syncGmail(false), syncLinkedIn(false)]);
+    }
   } catch (e) { console.error(e); }
 }
+
+document.addEventListener('click', async (ev) => {
+  const navBtn = ev.target.closest('.nav-btn[data-tab]');
+  if (navBtn) {
+    showTab(navBtn.dataset.tab);
+    return;
+  }
+  const btn = ev.target.closest('button');
+  if (!btn) return;
+
+  try {
+    if (btn.id === 'btn-save-token') {
+      sessionStorage.setItem('meiyon_api_token', document.getElementById('api-token-input').value.trim());
+      connectWs();
+      refreshAll();
+    } else if (btn.id === 'btn-refresh-all') {
+      refreshAll();
+    } else if (btn.id === 'btn-launch-goal') {
+      const goal = document.getElementById('quick-goal').value.trim();
+      if (!goal) return;
+      await api('/api/rpa/tasks', 'POST', { goal, auto_execute: true });
+      document.getElementById('quick-goal').value = '';
+      refreshAll();
+    } else if (btn.id === 'btn-sync-gmail') {
+      btn.disabled = true;
+      await syncGmail(true);
+      btn.disabled = false;
+    } else if (btn.id === 'btn-sync-linkedin') {
+      btn.disabled = true;
+      await syncLinkedIn(true);
+      btn.disabled = false;
+    } else if (btn.id === 'btn-save-creds') {
+      await saveCredentials();
+    } else if (btn.id === 'btn-save-wf') {
+      const name = document.getElementById('wf-name').value.trim();
+      const description = document.getElementById('wf-desc').value.trim();
+      const steps = JSON.parse(document.getElementById('wf-steps').value);
+      await api('/api/rpa/workflows', 'POST', { name, description, steps, is_template: false });
+      refreshAll();
+    } else if (btn.id === 'btn-br-start') {
+      const s = await api('/api/rpa/browser/sessions', 'POST', {});
+      document.getElementById('br-sid').value = s.id || '';
+      refreshAll();
+    } else if (btn.id === 'btn-br-nav') {
+      const res = await api('/api/rpa/browser/navigate', 'POST', {
+        session_id: document.getElementById('br-sid').value || null,
+        url: document.getElementById('br-url').value
+      });
+      if (res.session_id) document.getElementById('br-sid').value = res.session_id;
+      showBrowserOut(res);
+      refreshAll();
+    } else if (btn.id === 'btn-br-inspect') {
+      const res = await api('/api/rpa/browser/inspect', 'POST', {
+        session_id: document.getElementById('br-sid').value,
+        url: document.getElementById('br-url').value || null
+      });
+      showBrowserOut(res);
+    } else if (btn.id === 'btn-br-shot') {
+      const res = await api('/api/rpa/browser/screenshot', 'POST', {
+        session_id: document.getElementById('br-sid').value
+      });
+      showBrowserOut(res);
+      if (res.url && String(res.url).startsWith('/static/')) {
+        const img = document.getElementById('browser-shot-img');
+        img.src = res.url + '?t=' + Date.now();
+        img.style.display = 'block';
+      }
+    } else if (btn.id === 'btn-desk-launch') {
+      const res = await api('/api/rpa/desktop/launch', 'POST', { app: document.getElementById('desk-app').value });
+      alert(JSON.stringify(res));
+      refreshAll();
+    } else if (btn.id === 'btn-desk-type') {
+      const res = await api('/api/rpa/desktop/type', 'POST', { text: document.getElementById('desk-txt').value });
+      alert(JSON.stringify(res));
+      refreshAll();
+    } else if (btn.id === 'btn-sched-create') {
+      await api('/api/rpa/schedules', 'POST', {
+        workflow_id: document.getElementById('sched-wf-id').value,
+        name: document.getElementById('sched-name').value || 'Scheduled Job',
+        interval_seconds: Number(document.getElementById('sched-interval').value || 3600),
+        enabled: true
+      });
+      refreshAll();
+    } else if (btn.id === 'btn-mem-save') {
+      const fact = document.getElementById('mem-fact').value.trim();
+      if (!fact) return;
+      await api('/api/memory', 'POST', { fact });
+      document.getElementById('mem-fact').value = '';
+      refreshAll();
+    } else if (btn.id === 'btn-mem-clear') {
+      await api('/api/memory', 'DELETE');
+      refreshAll();
+    } else if (btn.dataset.action === 'stage-reply') {
+      const res = await api(`/api/communication/emails/${encodeURIComponent(btn.dataset.id)}/reply`, 'POST', {});
+      alert(res.approval_id ? `Reply staged for HITL approval: ${res.approval_id}` : JSON.stringify(res));
+      refreshAll();
+    } else if (btn.dataset.action === 'task-inspect') {
+      await inspectTask(btn.dataset.id);
+    } else if (btn.dataset.action === 'task-report') {
+      await inspectTask(btn.dataset.id);
+      showTab('tasks');
+    } else if (btn.dataset.action === 'task-act') {
+      await api(`/api/rpa/tasks/${encodeURIComponent(btn.dataset.id)}/${encodeURIComponent(btn.dataset.act)}`, 'POST', {});
+      refreshAll();
+    } else if (btn.dataset.action === 'run-tpl') {
+      await api('/api/rpa/tasks', 'POST', { goal: btn.dataset.name, workflow_id: btn.dataset.id, auto_execute: true });
+      showTab('tasks');
+    } else if (btn.dataset.action === 'approve') {
+      const ok = btn.dataset.ok === 'true';
+      await api(`/api/rpa/approvals/${encodeURIComponent(btn.dataset.id)}/${ok ? 'approve' : 'reject'}`, 'POST', {});
+      refreshAll();
+    } else if (btn.dataset.action === 'sched-toggle') {
+      await api(`/api/rpa/schedules/${encodeURIComponent(btn.dataset.id)}/toggle`, 'POST', { enabled: btn.dataset.enabled === 'true' });
+      refreshAll();
+    } else if (btn.dataset.action === 'sched-del') {
+      await api(`/api/rpa/schedules/${encodeURIComponent(btn.dataset.id)}`, 'DELETE');
+      refreshAll();
+    }
+  } catch (err) {
+    console.error(err);
+  }
+});
 
 connectWs();
 refreshAll();

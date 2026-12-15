@@ -14,6 +14,11 @@ data/rpa_browser_profiles/
 .env.*
 *.env
 !.env.example
+data/.*
+data/*.key
+data/*.secret
+*.key
+*.secret
 
 # Training outputs & model checkpoints
 outputs/

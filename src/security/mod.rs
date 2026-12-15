@@ -7,4 +7,7 @@ pub use policy::{
     IsolatedContent, ToolPolicyCheck,
 };
 pub use ssrf::{validate_external_url, UnsafeUrlError};
-pub use vault::{decrypt_secret, encrypt_secret, VaultError};
+pub use vault::{
+    constant_time_secret_matches, decrypt_secret, encrypt_secret, verify_twilio_signature,
+    VaultError,
+};
