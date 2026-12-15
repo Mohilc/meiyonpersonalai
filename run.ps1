@@ -1,20 +1,10 @@
-# Personal AI Manager - Quick Launch Script for Windows PowerShell
+# Meiyon Unified Pure-Rust Executive Personal AI & Agentic RPA Platform
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "             MEIYON - EXECUTIVE PERSONAL AI               " -ForegroundColor Yellow
+Write-Host "      MEIYON - PURE-RUST PERSONAL AI & RPA PLATFORM       " -ForegroundColor Yellow
 Write-Host "==========================================================" -ForegroundColor Cyan
-
-$VENV_PYTHON = ".venv\Scripts\python.exe"
-
-if (-not (Test-Path $VENV_PYTHON)) {
-    Write-Host "[!] Virtual environment not detected. Creating with uv..." -ForegroundColor Yellow
-    uv venv .venv --python C:\Users\MOHIL\.local\bin\python3.11.exe
-    uv pip install fastapi uvicorn pydantic pydantic-settings apscheduler pytest httpx python-multipart twilio
-}
-
-Write-Host "[+] Starting Meiyon on http://127.0.0.1:8000 ..." -ForegroundColor Green
-Write-Host "[*] Operating Timezone: Asia/Kolkata" -ForegroundColor Gray
+Write-Host "[+] Compiling & Starting Unified Rust Server..." -ForegroundColor Green
+Write-Host "[*] RPA Control Center: http://127.0.0.1:8000/control-center" -ForegroundColor Gray
 Write-Host "[*] Database: SQLite WAL mode at data/manager.db" -ForegroundColor Gray
-Write-Host "[*] Press Ctrl+C to stop the server." -ForegroundColor Yellow
 Write-Host "----------------------------------------------------------" -ForegroundColor DarkGray
 
-& $VENV_PYTHON -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+cargo run --release --bin meiyon

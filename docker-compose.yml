@@ -1,37 +1,21 @@
 version: "3.8"
 
 services:
-  meiyongate:
-    build:
-      context: ./meiyongate
-      dockerfile: Dockerfile
-    container_name: meiyongate-rust
-    restart: unless-stopped
-    ports:
-      - "8080:8080"
-    env_file:
-      - .env
-    environment:
-      - MEIYONGATE_PORT=8080
-      - MEIYONGATE_CONFIG=/app/config.toml
-
   meiyon-ai:
     build: .
-    container_name: meiyon-personal-ai
+    container_name: meiyon-pure-rust-rpa
     restart: unless-stopped
-    depends_on:
-      - meiyongate
     ports:
-      - "8000:8000"
+      - "7860:7860"
     env_file:
       - .env
     volumes:
       - ./data:/app/data
+      - ./knowledge:/app/knowledge:ro
     environment:
       - HOST=0.0.0.0
-      - PORT=8000
-      - MEIYONGATE_ENABLED=true
-      - MEIYONGATE_URL=http://meiyongate:8080/v1
+      - PORT=7860
+      - RUST_LOG=info
 
   prometheus:
     image: prom/prometheus:latest
@@ -40,7 +24,7 @@ services:
     ports:
       - "9090:9090"
     volumes:
-      - ./meiyongate/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
 
   grafana:
     image: grafana/grafana:latest
@@ -54,5 +38,5 @@ services:
       - GF_SECURITY_ADMIN_USER=admin
       - GF_SECURITY_ADMIN_PASSWORD=meiyon
     volumes:
-      - ./meiyongate/observability/grafana-provisioning.yml:/etc/grafana/provisioning/dashboards/meiyongate.yml:ro
-      - ./meiyongate/observability/grafana-dashboard.json:/var/lib/grafana/dashboards/meiyongate-dashboard.json:ro
+      - ./observability/grafana-provisioning.yml:/etc/grafana/provisioning/dashboards/meiyongate.yml:ro
+      - ./observability/grafana-dashboard.json:/var/lib/grafana/dashboards/meiyongate-dashboard.json:ro

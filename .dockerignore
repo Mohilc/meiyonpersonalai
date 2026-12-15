@@ -1,8 +1,5 @@
-__pycache__
+__pycache__/
 *.pyc
-*.pyo
-*.pyd
-.Python
 .venv/
 venv/
 .env
@@ -12,8 +9,7 @@ venv/
 tests/
 *.log
 .DS_Store
-meiyongate/target/
 target/
 outputs/
 *.gguf
-
+data/*.db*

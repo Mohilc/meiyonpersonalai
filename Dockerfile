@@ -1,43 +1,47 @@
-# Stage 1: Compile MeiyonGate Rust LLM Gateway (--release with rustls, zero OpenSSL C dependency)
+# Stage 1: Build Unified Pure-Rust Meiyon + MeiyonGate + Agentic RPA Binary
 FROM rust:1-slim-bookworm AS rust-builder
 
-WORKDIR /build/meiyongate
-COPY meiyongate/Cargo.toml meiyongate/Cargo.lock* ./
-COPY meiyongate/src ./src
-RUN cargo build --release && strip /build/meiyongate/target/release/meiyongate
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libxdo-dev \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
 
-# Stage 2: Combined Python FastAPI + Rust MeiyonGate runtime for Hugging Face Spaces & Render
-FROM python:3.11-slim-bookworm
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --release --bin meiyon && strip /build/target/release/meiyon
 
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
+# Stage 2: Minimal Pure-Rust Production Runtime + Headless Chromium CDP + libxdo
+FROM debian:bookworm-slim
+
+ENV HOST=0.0.0.0
 ENV PORT=7860
-ENV MEIYONGATE_PORT=8080
-ENV MEIYONGATE_ENABLED=true
-ENV MEIYONGATE_URL=http://127.0.0.1:8080/v1
+ENV RUST_LOG=info
+ENV CHROME_BIN=/usr/bin/chromium
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
     ca-certificates \
+    curl \
+    chromium \
+    libxdo3 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -u 1000 appuser
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-COPY --chown=appuser:appuser . .
-COPY --from=rust-builder --chown=appuser:appuser /build/meiyongate/target/release/meiyongate /app/bin/meiyongate
-RUN sed -i 's/\r$//' /app/start.sh && chmod +x /app/bin/meiyongate /app/start.sh
-
-RUN mkdir -p /app/data/backups /app/data/reports && chown -R appuser:appuser /app
+COPY --from=rust-builder --chown=appuser:appuser /build/target/release/meiyon /app/bin/meiyon
+COPY --chown=appuser:appuser knowledge ./knowledge
+COPY --chown=appuser:appuser start.sh .env.example ./
+RUN sed -i 's/\r$//' /app/start.sh && chmod +x /app/bin/meiyon /app/start.sh \
+    && mkdir -p /app/data/backups /app/data/reports /app/data/rpa_workspace \
+    && chown -R appuser:appuser /app
 
 USER appuser
 
-EXPOSE 7860 8080
+EXPOSE 7860
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD curl -f http://localhost:${PORT}/api/webhooks/status || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -f http://localhost:${PORT}/api/rpa/health || exit 1
 
 CMD ["/app/start.sh"]

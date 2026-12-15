@@ -1,0 +1,654 @@
+//! 3-Tier SQLite WAL Storage & Hybrid Vector+Recency+Importance Retrieval for Meiyon Memory.
+
+use crate::db::Db;
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::OnceLock;
+use uuid::Uuid;
+
+pub const VALID_CATEGORIES: &[&str] = &["preference", "fact", "rule", "task_outcome"];
+const EMBED_DIM: usize = 256;
+
+const STOPWORDS: &[&str] = &[
+    "the", "is", "are", "was", "were", "a", "an", "and", "or", "for", "to", "of", "in",
+    "on", "at", "by", "with", "me", "my", "i", "you", "your", "it", "this", "that",
+    "from", "be", "have", "has", "do", "does", "did", "can", "could", "will", "would",
+    "should", "please", "tell", "about", "what", "which", "who", "how", "when", "where",
+    "actually", "remember", "forget", "save", "note", "user", "using", "use", "uses",
+];
+
+const CONCEPT_CLUSTERS: &[(&str, &[&str])] = &[
+    ("_c_backend_service", &["backend", "server", "api", "service", "microservice", "endpoint", "gateway"]),
+    ("_c_tech_stack", &["stack", "framework", "tech", "language", "runtime", "library", "engine"]),
+    ("_c_backend_tech", &["fastapi", "rust", "python", "axum", "tokio", "django", "flask", "node", "express", "typescript", "go"]),
+    ("_c_database", &["supabase", "postgres", "postgresql", "pgvector", "sqlite", "mysql", "redis", "mongodb", "database", "db"]),
+    ("_c_preference_rule", &["prefer", "preference", "favorite", "always", "never", "rule", "style", "tone", "constraint", "avoid"]),
+    ("_c_task_outcome", &["task", "completed", "finished", "failed", "deployed", "outcome", "result", "fixed", "shipped"]),
+    ("_c_academic", &["college", "attendance", "exam", "assignment", "subject", "semester", "mbccet", "btech"]),
+    ("_c_career", &["job", "internship", "resume", "application", "recruiter", "interview", "company", "offer"]),
+    ("_c_robotics", &["drone", "uav", "yolo", "tensorrt", "robotics", "vision", "gstreamer", "telemetry", "edge"]),
+];
+
+fn tok_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[a-z0-9]+").unwrap())
+}
+
+pub fn tokenize_terms(text: &str) -> Vec<String> {
+    let low = text.to_lowercase();
+    tok_re()
+        .find_iter(&low)
+        .map(|m| m.as_str().to_string())
+        .filter(|t| t.len() >= 2 && !STOPWORDS.contains(&t.as_str()))
+        .collect()
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn embed_text(text: &str) -> Vec<f32> {
+    let mut vec = vec![0.0_f32; EMBED_DIM];
+    let tokens = tokenize_terms(text);
+    let tok_set: HashSet<&str> = tokens.iter().map(|s| s.as_str()).collect();
+
+    let mut add_feat = |feat: &str, weight: f32| {
+        let h = fnv1a(feat.as_bytes());
+        let sign = if (h >> 8) & 1 == 0 { 1.0 } else { -1.0 };
+        vec[(h as usize) % EMBED_DIM] += sign * weight;
+    };
+
+    for i in 0..tokens.len() {
+        let tok = &tokens[i];
+        add_feat(&format!("w:{}", tok), 2.4);
+        let chars: Vec<char> = tok.chars().collect();
+        if chars.len() >= 4 {
+            for win in chars.windows(3) {
+                let g: String = win.iter().collect();
+                add_feat(&format!("g:{}", g), 0.55);
+            }
+        }
+        if i + 1 < tokens.len() {
+            add_feat(&format!("b:{}_{}", tok, tokens[i + 1]), 1.5);
+        }
+    }
+
+    for (tag, kws) in CONCEPT_CLUSTERS {
+        if kws.iter().any(|k| tok_set.contains(k)) {
+            add_feat(&format!("c:{}", tag), 2.8);
+        }
+    }
+
+    let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for v in &mut vec {
+            *v = ((*v / norm) * 1_000_000.0).round() / 1_000_000.0;
+        }
+    }
+    vec
+}
+
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let sim: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    sim.clamp(0.0, 1.0)
+}
+
+fn recency_decay(updated_at: &str, half_life_days: f64) -> f64 {
+    let Ok(dt) = DateTime::parse_from_rfc3339(updated_at) else {
+        return 0.5;
+    };
+    let age_secs = (Utc::now() - dt.with_timezone(&Utc)).num_seconds().max(0) as f64;
+    let age_days = age_secs / 86400.0;
+    (-age_days / half_life_days).exp().clamp(0.0, 1.0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreMemory {
+    pub id: String,
+    pub user_id: String,
+    pub key: String,
+    pub value: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodicMemory {
+    pub id: String,
+    pub user_id: String,
+    pub fact: String,
+    pub category: String,
+    pub importance: i64,
+    pub source_session_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoredEpisodicMemory {
+    pub id: String,
+    pub user_id: String,
+    pub fact: String,
+    pub category: String,
+    pub importance: i64,
+    pub source_session_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub cosine_similarity: f64,
+    pub recency_decay: f64,
+    pub normalized_importance: f64,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub user_id: String,
+    pub summary: String,
+    pub last_summarized_msg_id: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionTurn {
+    pub id: i64,
+    pub session_id: String,
+    pub user_id: String,
+    pub role: String,
+    pub content: String,
+    pub created_at: String,
+}
+
+#[derive(Clone)]
+pub struct MemoryStore {
+    pub db: Db,
+}
+
+impl MemoryStore {
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    fn clean_uid(uid: &str) -> String {
+        let t = uid.trim();
+        if t.is_empty() { "default".to_string() } else { t.to_string() }
+    }
+
+    fn clean_sid(sid: &str) -> String {
+        let t = sid.trim();
+        if t.is_empty() { "default".to_string() } else { t.to_string() }
+    }
+
+    pub fn upsert_core_memory(&self, user_id: &str, key: &str, value: &str) -> Result<CoreMemory, String> {
+        let uid = Self::clean_uid(user_id);
+        let slug_re = Regex::new(r"[^a-z0-9_.-]+").unwrap();
+        let ck = slug_re.replace_all(&key.trim().to_lowercase(), "_").trim_matches('_').to_string();
+        let clean_key = if ck.is_empty() { "rule".to_string() } else { ck };
+        let clean_val = value.trim().to_string();
+        if clean_val.is_empty() {
+            return Err("Core memory value cannot be empty.".into());
+        }
+        let now = Utc::now().to_rfc3339();
+        let conn = self.db.open().map_err(|e| e.to_string())?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM core_memories WHERE user_id = ?1 AND key = ?2;",
+                params![uid, clean_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let mem_id = if let Some(id) = existing {
+            conn.execute(
+                "UPDATE core_memories SET value = ?1, updated_at = ?2 WHERE id = ?3;",
+                params![clean_val, now, id],
+            )
+            .map_err(|e| e.to_string())?;
+            id
+        } else {
+            let id = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO core_memories (id, user_id, key, value, updated_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+                params![id, uid, clean_key, clean_val, now],
+            )
+            .map_err(|e| e.to_string())?;
+            id
+        };
+
+        Ok(CoreMemory { id: mem_id, user_id: uid, key: clean_key, value: clean_val, updated_at: now })
+    }
+
+    pub fn get_core_memories(&self, user_id: &str) -> Vec<CoreMemory> {
+        let uid = Self::clean_uid(user_id);
+        let Ok(conn) = self.db.open() else { return Vec::new(); };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, user_id, key, value, updated_at FROM core_memories WHERE user_id = ?1 ORDER BY updated_at ASC;"
+        ) else { return Vec::new(); };
+        let Ok(rows) = stmt.query_map(params![uid], |r| {
+            Ok(CoreMemory {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                key: r.get(2)?,
+                value: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        }) else { return Vec::new(); };
+        rows.filter_map(|x| x.ok()).collect()
+    }
+
+    pub fn delete_core_memory(&self, id_or_key: &str, user_id: Option<&str>) -> bool {
+        let target = id_or_key.trim();
+        if target.is_empty() { return false; }
+        let Ok(conn) = self.db.open() else { return false; };
+        let res = if let Some(uid) = user_id {
+            conn.execute(
+                "DELETE FROM core_memories WHERE user_id = ?1 AND (id = ?2 OR LOWER(key) = LOWER(?2));",
+                params![uid, target],
+            )
+        } else {
+            conn.execute(
+                "DELETE FROM core_memories WHERE id = ?1 OR LOWER(key) = LOWER(?1);",
+                params![target],
+            )
+        };
+        res.map(|n| n > 0).unwrap_or(false)
+    }
+
+    pub fn add_episodic_memory(
+        &self,
+        user_id: &str,
+        fact: &str,
+        category: &str,
+        importance: i64,
+        source_session_id: Option<&str>,
+    ) -> Result<EpisodicMemory, String> {
+        let uid = Self::clean_uid(user_id);
+        let clean_fact = fact.trim().to_string();
+        if clean_fact.is_empty() {
+            return Err("Episodic memory fact cannot be empty.".into());
+        }
+        let cat_low = category.trim().to_lowercase();
+        let clean_cat = if VALID_CATEGORIES.contains(&cat_low.as_str()) {
+            cat_low
+        } else {
+            "fact".to_string()
+        };
+        let clean_imp = importance.clamp(1, 5);
+        let emb_json = serde_json::to_string(&embed_text(&clean_fact)).unwrap_or_else(|_| "[]".into());
+        let now = Utc::now().to_rfc3339();
+        let mem_id = Uuid::new_v4().to_string();
+
+        let conn = self.db.open().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO episodic_memories (id, user_id, fact, category, importance, embedding, source_session_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+            params![mem_id, uid, clean_fact, clean_cat, clean_imp, emb_json, source_session_id, now, now],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(EpisodicMemory {
+            id: mem_id,
+            user_id: uid,
+            fact: clean_fact,
+            category: clean_cat,
+            importance: clean_imp,
+            source_session_id: source_session_id.map(str::to_string),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn update_episodic_memory(
+        &self,
+        memory_id: &str,
+        user_id: &str,
+        new_fact: &str,
+        category: Option<&str>,
+        importance: Option<i64>,
+        source_session_id: Option<&str>,
+    ) -> Result<Option<EpisodicMemory>, String> {
+        let uid = Self::clean_uid(user_id);
+        let clean_fact = new_fact.trim().to_string();
+        if clean_fact.is_empty() {
+            return Err("Updated fact cannot be empty.".into());
+        }
+        let conn = self.db.open().map_err(|e| e.to_string())?;
+        let existing: Option<(String, i64, Option<String>, String)> = conn
+            .query_row(
+                "SELECT category, importance, source_session_id, created_at FROM episodic_memories WHERE id = ?1 AND user_id = ?2;",
+                params![memory_id, uid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some((old_cat, old_imp, old_src, created_at)) = existing else {
+            return Ok(None);
+        };
+        let final_cat = category
+            .map(|c| c.trim().to_lowercase())
+            .filter(|c| VALID_CATEGORIES.contains(&c.as_str()))
+            .unwrap_or(old_cat);
+        let final_imp = importance.unwrap_or(old_imp).clamp(1, 5);
+        let final_src = source_session_id.map(str::to_string).or(old_src);
+        let emb_json = serde_json::to_string(&embed_text(&clean_fact)).unwrap_or_else(|_| "[]".into());
+        let now = Utc::now().to_rfc3339();
+
+        conn.execute(
+            "UPDATE episodic_memories SET fact = ?1, category = ?2, importance = ?3, embedding = ?4, source_session_id = ?5, updated_at = ?6
+             WHERE id = ?7 AND user_id = ?8;",
+            params![clean_fact, final_cat, final_imp, emb_json, final_src, now, memory_id, uid],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(Some(EpisodicMemory {
+            id: memory_id.to_string(),
+            user_id: uid,
+            fact: clean_fact,
+            category: final_cat,
+            importance: final_imp,
+            source_session_id: final_src,
+            created_at,
+            updated_at: now,
+        }))
+    }
+
+    pub fn delete_episodic_memory(&self, memory_id: &str, user_id: Option<&str>) -> bool {
+        let target = memory_id.trim();
+        if target.is_empty() { return false; }
+        let Ok(conn) = self.db.open() else { return false; };
+        let prefix = format!("{}%", target);
+        let res = if let Some(uid) = user_id {
+            conn.execute(
+                "DELETE FROM episodic_memories WHERE user_id = ?1 AND (id = ?2 OR id LIKE ?3);",
+                params![uid, target, prefix],
+            )
+        } else {
+            conn.execute(
+                "DELETE FROM episodic_memories WHERE id = ?1 OR id LIKE ?2;",
+                params![target, prefix],
+            )
+        };
+        res.map(|n| n > 0).unwrap_or(false)
+    }
+
+    pub fn delete_memory_by_id(&self, id_or_key: &str, user_id: Option<&str>) -> bool {
+        self.delete_episodic_memory(id_or_key, user_id) || self.delete_core_memory(id_or_key, user_id)
+    }
+
+    pub fn list_episodic_memories(&self, user_id: &str, category: Option<&str>, limit: i64) -> Vec<EpisodicMemory> {
+        let uid = Self::clean_uid(user_id);
+        let lim = limit.clamp(1, 500);
+        let Ok(conn) = self.db.open() else { return Vec::new(); };
+        if let Some(cat) = category.filter(|c| VALID_CATEGORIES.contains(&c.to_lowercase().as_str())) {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, user_id, fact, category, importance, source_session_id, created_at, updated_at
+                 FROM episodic_memories WHERE user_id = ?1 AND category = ?2 ORDER BY updated_at DESC LIMIT ?3;"
+            ) else { return Vec::new(); };
+            let Ok(rows) = stmt.query_map(params![uid, cat.to_lowercase(), lim], map_episodic_row) else { return Vec::new(); };
+            return rows.filter_map(|x| x.ok()).collect();
+        }
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, user_id, fact, category, importance, source_session_id, created_at, updated_at
+             FROM episodic_memories WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT ?2;"
+        ) else { return Vec::new(); };
+        let Ok(rows) = stmt.query_map(params![uid, lim], map_episodic_row) else { return Vec::new(); };
+        rows.filter_map(|x| x.ok()).collect()
+    }
+
+    pub fn search_episodic_memories(
+        &self,
+        user_id: &str,
+        query: &str,
+        top_k: usize,
+        similarity_threshold: f64,
+        min_cosine: f64,
+    ) -> Vec<ScoredEpisodicMemory> {
+        let uid = Self::clean_uid(user_id);
+        let clean_q = query.trim();
+        if clean_q.is_empty() { return Vec::new(); }
+
+        let q_vec = embed_text(clean_q);
+        let q_terms: HashSet<String> = tokenize_terms(clean_q).into_iter().collect();
+        let Ok(conn) = self.db.open() else { return Vec::new(); };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, user_id, fact, category, importance, embedding, source_session_id, created_at, updated_at
+             FROM episodic_memories WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT 500;"
+        ) else { return Vec::new(); };
+
+        let Ok(rows) = stmt.query_map(params![uid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        }) else { return Vec::new(); };
+
+        let mut scored = Vec::new();
+        for row in rows.filter_map(|r| r.ok()) {
+            let (id, row_uid, fact, category, importance, emb_str, src_sid, created_at, updated_at) = row;
+            let mem_vec: Vec<f32> = serde_json::from_str(&emb_str).unwrap_or_else(|_| embed_text(&fact));
+            let cos = cosine_similarity(&q_vec, &mem_vec) as f64;
+            let cos_eff = if !q_terms.is_empty() {
+                let f_terms: HashSet<String> = tokenize_terms(&fact).into_iter().collect();
+                let inter = q_terms.intersection(&f_terms).count() as f64;
+                let denom = q_terms.len().min(f_terms.len()).max(1) as f64;
+                let lex = inter / denom;
+                cos.max((0.72 * cos + 0.28 * lex).min(1.0))
+            } else {
+                cos
+            };
+
+            let recency = recency_decay(&updated_at, 30.0);
+            let norm_imp = (importance as f64 / 5.0).clamp(0.0, 1.0);
+            let score = ((0.65 * cos_eff + 0.20 * recency + 0.15 * norm_imp) * 10_000.0).round() / 10_000.0;
+
+            if score >= similarity_threshold && cos_eff >= min_cosine {
+                scored.push(ScoredEpisodicMemory {
+                    id,
+                    user_id: row_uid,
+                    fact,
+                    category,
+                    importance,
+                    source_session_id: src_sid,
+                    created_at,
+                    updated_at,
+                    cosine_similarity: (cos_eff * 10_000.0).round() / 10_000.0,
+                    recency_decay: (recency * 10_000.0).round() / 10_000.0,
+                    normalized_importance: norm_imp,
+                    score,
+                });
+            }
+        }
+
+        scored.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.cosine_similarity.total_cmp(&a.cosine_similarity)));
+        scored.truncate(top_k.max(1));
+        scored
+    }
+
+    pub fn append_session_message(&self, user_id: &str, session_id: &str, role: &str, content: &str) -> i64 {
+        let uid = Self::clean_uid(user_id);
+        let sid = Self::clean_sid(session_id);
+        let clean_role = if matches!(role, "user" | "assistant" | "system") { role } else { "user" };
+        let clean_txt = content.trim();
+        if clean_txt.is_empty() { return 0; }
+        let now = Utc::now().to_rfc3339();
+        let Ok(conn) = self.db.open() else { return 0; };
+        if conn.execute(
+            "INSERT INTO session_turns (session_id, user_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+            params![sid, uid, clean_role, clean_txt, now],
+        ).is_ok() {
+            conn.last_insert_rowid()
+        } else {
+            0
+        }
+    }
+
+    pub fn get_recent_session_messages(&self, user_id: &str, session_id: &str, limit: usize) -> Vec<SessionTurn> {
+        let uid = Self::clean_uid(user_id);
+        let sid = Self::clean_sid(session_id);
+        let Ok(conn) = self.db.open() else { return Vec::new(); };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, session_id, user_id, role, content, created_at
+             FROM session_turns WHERE user_id = ?1 AND session_id = ?2 ORDER BY id DESC LIMIT ?3;"
+        ) else { return Vec::new(); };
+        let Ok(rows) = stmt.query_map(params![uid, sid, limit.max(1) as i64], |r| {
+            Ok(SessionTurn {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                user_id: r.get(2)?,
+                role: r.get(3)?,
+                content: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        }) else { return Vec::new(); };
+        let mut items: Vec<SessionTurn> = rows.filter_map(|x| x.ok()).collect();
+        items.reverse();
+        items
+    }
+
+    pub fn get_session_messages_to_summarize(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        window_size: usize,
+    ) -> (SessionSummary, Vec<SessionTurn>) {
+        let uid = Self::clean_uid(user_id);
+        let sid = Self::clean_sid(session_id);
+        let sum_rec = self.get_session_summary(&uid, &sid);
+        let Ok(conn) = self.db.open() else { return (sum_rec, Vec::new()); };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, session_id, user_id, role, content, created_at
+             FROM session_turns WHERE user_id = ?1 AND session_id = ?2 ORDER BY id ASC;"
+        ) else { return (sum_rec, Vec::new()); };
+        let Ok(rows) = stmt.query_map(params![uid, sid], |r| {
+            Ok(SessionTurn {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                user_id: r.get(2)?,
+                role: r.get(3)?,
+                content: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        }) else { return (sum_rec, Vec::new()); };
+        let all_turns: Vec<SessionTurn> = rows.filter_map(|x| x.ok()).collect();
+        if all_turns.len() <= window_size {
+            return (sum_rec, Vec::new());
+        }
+        let cutoff = all_turns.len() - window_size;
+        let last_id = sum_rec.last_summarized_msg_id;
+        let overflow = all_turns[..cutoff].iter().filter(|t| t.id > last_id).cloned().collect();
+        (sum_rec, overflow)
+    }
+
+    pub fn get_session_summary(&self, user_id: &str, session_id: &str) -> SessionSummary {
+        let uid = Self::clean_uid(user_id);
+        let sid = Self::clean_sid(session_id);
+        let fallback = SessionSummary {
+            session_id: sid.clone(),
+            user_id: uid.clone(),
+            summary: String::new(),
+            last_summarized_msg_id: 0,
+            updated_at: String::new(),
+        };
+        let Ok(conn) = self.db.open() else { return fallback; };
+        conn.query_row(
+            "SELECT session_id, user_id, summary, last_summarized_msg_id, updated_at
+             FROM session_summaries WHERE user_id = ?1 AND session_id = ?2;",
+            params![uid, sid],
+            |r| {
+                Ok(SessionSummary {
+                    session_id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    summary: r.get(2)?,
+                    last_summarized_msg_id: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            },
+        )
+        .unwrap_or(fallback)
+    }
+
+    pub fn upsert_session_summary(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        summary: &str,
+        last_summarized_msg_id: i64,
+    ) -> SessionSummary {
+        let uid = Self::clean_uid(user_id);
+        let sid = Self::clean_sid(session_id);
+        let now = Utc::now().to_rfc3339();
+        let clean_sum = summary.trim().to_string();
+        if let Ok(conn) = self.db.open() {
+            let _ = conn.execute(
+                "INSERT INTO session_summaries (session_id, user_id, summary, last_summarized_msg_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(user_id, session_id) DO UPDATE SET
+                   summary = excluded.summary,
+                   last_summarized_msg_id = excluded.last_summarized_msg_id,
+                   updated_at = excluded.updated_at;",
+                params![sid, uid, clean_sum, last_summarized_msg_id, now],
+            );
+        }
+        SessionSummary {
+            session_id: sid,
+            user_id: uid,
+            summary: clean_sum,
+            last_summarized_msg_id,
+            updated_at: now,
+        }
+    }
+
+    pub fn clear_user_memories(&self, user_id: &str, session_id: Option<&str>) -> serde_json::Value {
+        let uid = Self::clean_uid(user_id);
+        let Ok(conn) = self.db.open() else {
+            return serde_json::json!({"core_deleted": 0, "episodic_deleted": 0, "turns_deleted": 0, "summaries_deleted": 0});
+        };
+        if let Some(sid) = session_id {
+            let t_del = conn.execute("DELETE FROM session_turns WHERE user_id = ?1 AND session_id = ?2;", params![uid, sid]).unwrap_or(0);
+            let s_del = conn.execute("DELETE FROM session_summaries WHERE user_id = ?1 AND session_id = ?2;", params![uid, sid]).unwrap_or(0);
+            return serde_json::json!({"core_deleted": 0, "episodic_deleted": 0, "turns_deleted": t_del, "summaries_deleted": s_del});
+        }
+        let c_del = conn.execute("DELETE FROM core_memories WHERE user_id = ?1;", params![uid]).unwrap_or(0);
+        let e_del = conn.execute("DELETE FROM episodic_memories WHERE user_id = ?1;", params![uid]).unwrap_or(0);
+        let t_del = conn.execute("DELETE FROM session_turns WHERE user_id = ?1;", params![uid]).unwrap_or(0);
+        let s_del = conn.execute("DELETE FROM session_summaries WHERE user_id = ?1;", params![uid]).unwrap_or(0);
+        serde_json::json!({
+            "core_deleted": c_del,
+            "episodic_deleted": e_del,
+            "turns_deleted": t_del,
+            "summaries_deleted": s_del
+        })
+    }
+}
+
+fn map_episodic_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodicMemory> {
+    Ok(EpisodicMemory {
+        id: r.get(0)?,
+        user_id: r.get(1)?,
+        fact: r.get(2)?,
+        category: r.get(3)?,
+        importance: r.get(4)?,
+        source_session_id: r.get(5)?,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+    })
+}

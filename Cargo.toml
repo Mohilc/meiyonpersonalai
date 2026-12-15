@@ -1,0 +1,57 @@
+[package]
+name = "meiyon"
+version = "0.2.0"
+edition = "2021"
+description = "Meiyon Personal AI Manager & Agentic RPA Platform — Unified Rust Runtime (Axum + Tokio + MeiyonGate + SQLite WAL + Chromium CDP + MCP)."
+
+[dependencies]
+# Async Web, WebSocket & Multipart API Server
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tokio = { version = "1.43", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+futures-util = "0.3"
+bytes = "1.7"
+
+# HTTP Client & Failover Gateway Dependencies
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
+dashmap = "6.1"
+toml = "0.8"
+
+# Persistence (SQLite WAL bundled — zero external DB install needed)
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+
+# Serialization, Time & IDs
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4"] }
+
+# Security, Cryptography & Auth
+regex = "1.11"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+aes-gcm = "0.10"
+
+# Web Parsing, Email (Pure Rust TLS SMTP + IMAP), PDF & RPA Automation
+url = "2.5"
+scraper = "0.22"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+tokio-rustls = "0.26"
+rustls-pki-types = "1.10"
+webpki-roots = "0.26"
+printpdf = "0.7"
+chromiumoxide = { version = "0.7", default-features = false, features = ["tokio-runtime"] }
+enigo = "0.3"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

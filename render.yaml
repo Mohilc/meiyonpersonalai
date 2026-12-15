@@ -1,29 +1,24 @@
 services:
   - type: web
     name: meiyon-personal-ai
-    env: python
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    runtime: docker
     plan: free
+    healthCheckPath: /api/rpa/health
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.11.0
       - key: APP_NAME
         value: "Meiyon Personal AI"
       - key: AUTONOMY_MODE
-        value: "SUPERVISED"
+        value: "MODE_B_SUPERVISED"
       - key: TIMEZONE
         value: "Asia/Kolkata"
       - key: HOST
         value: "0.0.0.0"
-      # Telegram Bot (set these in Render Dashboard > Environment)
       - key: TELEGRAM_ENABLED
         sync: false
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_ALLOWED_CHAT_ID
         sync: false
-      # AI Provider Keys (set in Render Dashboard > Environment)
       - key: AI_PROVIDER
         sync: false
       - key: NVIDIA_BASE_URL
@@ -34,53 +29,33 @@ services:
         sync: false
       - key: NVIDIA_VISION_KEY
         sync: false
-      - key: NVIDIA_MUSE_KEY
-        sync: false
-      - key: NVIDIA_MISTRAL_KEY
-        sync: false
-      - key: NVIDIA_OCR_KEY
-        sync: false
       - key: GEMINI_API_KEY
         sync: false
-      # Google Search via SerpApi
       - key: SERPAPI_API_KEY
         sync: false
-      - key: SERPAPI_DEFAULT_LOCATION
-        value: "India"
-      - key: SERPAPI_DEFAULT_GL
-        value: "in"
-      - key: SERPAPI_DEFAULT_HL
-        value: "en"
-      # Supabase Cloud Storage & Database Persistence
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_KEY
         sync: false
-      - key: SUPABASE_STORAGE_BUCKET
-        value: "meiyon-storage"
-      - key: SUPABASE_AUTO_SYNC
-        value: "true"
-      # Gmail MCP
       - key: GMAIL_ADDRESS
         sync: false
       - key: GMAIL_APP_PASSWORD
         sync: false
-      - key: ZAPIER_GMAIL_MCP_ID
+      - key: GMAIL_OAUTH_ACCESS_TOKEN
+        sync: false
+      - key: GMAIL_OAUTH_REFRESH_TOKEN
+        sync: false
+      - key: GMAIL_OAUTH_CLIENT_ID
+        sync: false
+      - key: GMAIL_OAUTH_CLIENT_SECRET
         sync: false
       - key: ZAPIER_GMAIL_MCP_URL
         sync: false
-      # LinkedIn MCP
-      - key: LINKEDIN_LI_AT_COOKIE
+      - key: ZAPIER_LINKEDIN_MCP_URL
         sync: false
-      # Zapier Tasks & Important Data MCP
-      - key: ZAPIER_TASKS_MCP_ID
+      - key: LINKEDIN_ACCESS_TOKEN
         sync: false
-      - key: ZAPIER_TASKS_MCP_URL
+      - key: RPA_VAULT_KEY
         sync: false
-      # WhatsApp / Twilio (optional)
-      - key: WHATSAPP_ENABLED
-        sync: false
-      - key: TWILIO_ACCOUNT_SID
-        sync: false
-      - key: TWILIO_AUTH_TOKEN
-        sync: false
+      - key: DESKTOP_ALLOWED_APPS
+        value: "notepad,calc,code"

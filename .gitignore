@@ -7,6 +7,8 @@ data/*.db-shm
 data/*.db-wal
 data/backups/
 data/reports/
+data/rpa_workspace/
+data/rpa_browser_profiles/
 # Environment files & secrets
 .env
 .env.*
