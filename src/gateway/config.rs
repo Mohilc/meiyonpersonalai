@@ -333,6 +333,12 @@ impl GatewayConfig {
                     output_cost_per_1m: 0.75,
                 });
             }
+            fast_chain.push(RouteTarget {
+                provider: "nvidia_nim".to_string(),
+                model: "minimaxai/minimax-m3.1-flash".to_string(),
+                input_cost_per_1m: 0.15,
+                output_cost_per_1m: 0.45,
+            });
 
             let mut reasoning_chain = vec![RouteTarget {
                 provider: "nvidia_nim".to_string(),
@@ -348,6 +354,12 @@ impl GatewayConfig {
                     output_cost_per_1m: 0.45,
                 });
             }
+            reasoning_chain.push(RouteTarget {
+                provider: "nvidia_nim".to_string(),
+                model: "minimaxai/minimax-m3.1-flash".to_string(),
+                input_cost_per_1m: 0.15,
+                output_cost_per_1m: 0.45,
+            });
 
             cfg.routes.insert("meiyon-fast".to_string(), fast_chain.clone());
             cfg.routes.insert("meiyon-auto".to_string(), fast_chain);

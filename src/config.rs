@@ -384,6 +384,8 @@ pub fn persist_env_vars(
         "ZAPIER_LINKEDIN_MCP_URL",
         "ZAPIER_TASKS_MCP_URL",
         "SERPAPI_API_KEY",
+        "TELEGRAM_ALLOWED_CHAT_ID",
+        "WHATSAPP_ALLOWED_NUMBER",
     ];
     let mut cleaned: HashMap<String, String> = HashMap::new();
     for (k, v) in updates {
@@ -414,6 +416,8 @@ pub fn persist_env_vars(
                 "ZAPIER_LINKEDIN_MCP_URL" => s.zapier_linkedin_mcp_url = v.clone(),
                 "ZAPIER_TASKS_MCP_URL" => s.zapier_tasks_mcp_url = v.clone(),
                 "SERPAPI_API_KEY" => s.serpapi_api_key = v.clone(),
+                "TELEGRAM_ALLOWED_CHAT_ID" => s.telegram_allowed_chat_id = v.clone(),
+                "WHATSAPP_ALLOWED_NUMBER" => s.whatsapp_allowed_number = v.clone(),
                 _ => {}
             }
             unsafe {

@@ -164,6 +164,14 @@
           <label class="kpi-lbl">Zapier LinkedIn MCP URL (Optional)</label>
           <input id="cfg-li-zapier" type="password" placeholder="https://mcp.zapier.com/..." style="margin-top:4px" />
         </div>
+        <div>
+          <label class="kpi-lbl">Telegram Owner Chat ID</label>
+          <input id="cfg-tg-chat-id" placeholder="e.g. 7735841586" style="margin-top:4px" />
+        </div>
+        <div>
+          <label class="kpi-lbl">WhatsApp Allowed Number</label>
+          <input id="cfg-wa-number" placeholder="+91..." style="margin-top:4px" />
+        </div>
       </div>
       <div class="row">
         <button id="btn-save-creds" class="btn">Save &amp; Reconnect</button>
@@ -439,10 +447,14 @@ async function saveCredentials() {
   const gPass = document.getElementById('cfg-gmail-pass').value.trim();
   const liCookie = document.getElementById('cfg-li-cookie').value.trim();
   const liZap = document.getElementById('cfg-li-zapier').value.trim();
+  const tgChat = document.getElementById('cfg-tg-chat-id').value.trim();
+  const waNum = document.getElementById('cfg-wa-number').value.trim();
   if (gAddr) payload.GMAIL_ADDRESS = gAddr;
   if (gPass) payload.GMAIL_APP_PASSWORD = gPass;
   if (liCookie) payload.LINKEDIN_LI_AT_COOKIE = liCookie;
   if (liZap) payload.ZAPIER_LINKEDIN_MCP_URL = liZap;
+  if (tgChat) payload.TELEGRAM_ALLOWED_CHAT_ID = tgChat;
+  if (waNum) payload.WHATSAPP_ALLOWED_NUMBER = waNum;
   if (Object.keys(payload).length === 0) {
     document.getElementById('cfg-save-status').textContent = 'Enter at least one credential field to update.';
     return;

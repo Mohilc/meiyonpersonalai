@@ -35,6 +35,7 @@ async fn main() {
     let rpa = Arc::new(RpaRuntime::new(db.clone(), shared_settings.clone(), gateway.clone()));
     rpa.spawn_workers();
 
+    bots::log_pairing_status(&shared_settings.read().unwrap());
     // Start concurrent Telegram long-poller when enabled
     let poller_db = db.clone();
     let poller_cfg = shared_settings.clone();

@@ -618,24 +618,36 @@ fn run_specialist_fast<'a>(
             return deterministic_agent_response(db, settings, gateway, ctx, spec.id, query).await;
         }
 
+        let include_personal_mem = !casual
+            || ["who am i", "my ", "remember", "stack", "college", "about me"]
+                .iter()
+                .any(|k| query.to_lowercase().contains(k));
+
+        let mem_section = if include_personal_mem {
+            mem_bundle.memory_xml.clone()
+        } else {
+            String::new()
+        };
+
         let sys_prompt = format!(
-            "You are Meiyon, {}'s warm, quick-witted, genuinely human personal assistant (handling '{}' tasks: {}).\n\
+            "You are Meiyon, {}'s warm, sharp, genuinely human personal assistant ({}: {}).\n\
             {}\n\
-            Voice Rules:\n\
-            - Talk naturally like a bright, caring friend/chief-of-staff texting {} (contractions like I've/you're/here's, zero corporate stiffness, zero 'As an AI...', zero internal tool/DB/HITL labels unless asked).\n\
-            - Get straight to the point fast without fluff or repeated disclaimers.\n\
-            - Never invent emails, URLs, or dates; if something needs sign-in (like an expired LinkedIn cookie) or go-ahead before sending/posting, mention it naturally.\n\n{}{}",
+            Voice & Efficiency Rules:\n\
+            - Reply ONLY to what was asked cleanly and naturally — zero corporate fluff, zero 'As an AI...', zero unsolicited topics (never bring up attendance, jobs, `.env`, internal codes like `NO_EVIDENCE`/`sandbox`, or approvals unless directly relevant).\n\
+            - Speak like a trusted friend/colleague texting {} with natural contractions and complete sentences.\n\
+            - Never invent emails, URLs, or facts; pause naturally if an external send/post needs go-ahead.\n\n{}{}",
             prof_name,
             spec.short_role,
             spec.description,
             rl_guidance,
             prof_name,
-            mem_bundle.memory_xml,
+            mem_section,
             if rag_block.is_empty() { String::new() } else { format!("\n{}", rag_block) }
         );
 
         let mut messages: Vec<Value> = vec![json!({"role": "system", "content": sys_prompt})];
-        for turn in mem_bundle.recent_messages.iter().rev().take(6).rev() {
+        let hist_limit = if casual { 2 } else { 6 };
+        for turn in mem_bundle.recent_messages.iter().rev().take(hist_limit).rev() {
             messages.push(json!({"role": turn.role, "content": turn.content}));
         }
         messages.push(json!({"role": "user", "content": query}));

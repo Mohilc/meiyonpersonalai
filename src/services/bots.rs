@@ -12,10 +12,38 @@ use crate::services::{
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
+use rusqlite::{params, OptionalExtension};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 static LAST_TG_OFFSET: AtomicI64 = AtomicI64::new(0);
+static PAIRING_CODE: OnceLock<String> = OnceLock::new();
+
+pub fn get_or_init_pairing_code() -> &'static str {
+    PAIRING_CODE.get_or_init(|| {
+        uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect::<String>()
+            .to_uppercase()
+    })
+}
+
+pub fn log_pairing_status(settings: &AppSettings) {
+    if settings.telegram_enabled
+        && !settings.telegram_bot_token.trim().is_empty()
+        && settings.telegram_allowed_chat_id.trim().is_empty()
+        && !settings.telegram_allow_open_dm
+    {
+        tracing::warn!(
+            "Telegram owner chat ID is not configured yet. Set TELEGRAM_ALLOWED_CHAT_ID or send `/pair {}` from your Telegram account.",
+            get_or_init_pairing_code()
+        );
+    }
+}
 
 fn digits_only(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_digit()).collect()
@@ -50,6 +78,28 @@ pub fn is_authorized_sender(settings: &AppSettings, sender_id: &str, platform: &
     true
 }
 
+fn is_paired_in_db(db: &Db, sender_id: &str, platform: &str) -> bool {
+    if platform != "telegram" {
+        return false;
+    }
+    let sid = sender_id.trim();
+    if sid.is_empty() {
+        return false;
+    }
+    let Ok(conn) = db.open() else { return false; };
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM system_settings WHERE key = 'paired_telegram_chat_id';",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    stored
+        .map(|val| val.split(',').any(|x| !x.trim().is_empty() && x.trim() == sid))
+        .unwrap_or(false)
+}
+
 /// Core text command router shared between Telegram, WhatsApp, and API chat triggers.
 pub async fn handle_incoming_text(
     db: &Db,
@@ -59,18 +109,29 @@ pub async fn handle_incoming_text(
     platform: &str,
     text: &str,
 ) -> String {
-    if !is_authorized_sender(settings, sender_id, platform) {
-        if platform == "telegram" && settings.telegram_allowed_chat_id.trim().is_empty() {
-            return format!(
-                "🔒 Bot Pairing Required: No owner chat ID configured yet. Add `TELEGRAM_ALLOWED_CHAT_ID={}` to .env (or Control Center) to authorize this chat.",
-                sender_id.trim()
-            );
-        }
-        return "🔒 Unauthorized: This Personal AI Manager is strictly locked to its executive owner.".into();
-    }
     let clean = text.trim();
+    if platform == "telegram" && settings.telegram_allowed_chat_id.trim().is_empty() {
+        if let Some(code) = clean.strip_prefix("/pair ").or_else(|| clean.strip_prefix("/pair")) {
+            let expected = get_or_init_pairing_code();
+            if crate::security::constant_time_secret_matches(code.trim(), expected) {
+                if let Ok(conn) = db.open() {
+                    let _ = conn.execute(
+                        "INSERT INTO system_settings (key, value) VALUES ('paired_telegram_chat_id', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                        params![sender_id.trim()],
+                    );
+                }
+                return "Paired and ready! What can I help you with?".into();
+            }
+            return "That pairing code didn't match.".into();
+        }
+    }
+
+    if !is_authorized_sender(settings, sender_id, platform) && !is_paired_in_db(db, sender_id, platform) {
+        return "Hi — this assistant is private and currently locked to its owner.".into();
+    }
     if clean.is_empty() {
-        return "Hey! Send me a question, an email to check, or `/help` if you'd like quick shortcuts.".into();
+        return "Hey! What can I help you with?".into();
     }
     let cmd = clean.to_lowercase();
     let sid = format!("{}_{}", platform, sender_id);
@@ -201,7 +262,6 @@ pub async fn handle_incoming_text(
     ) {
         let res = gmail::list_unread_emails(db, settings, "", 5, true).await;
         let msgs = communication::list_email_messages(db, 5, "");
-        let source = res.get("source").and_then(|v| v.as_str()).unwrap_or("sqlite_cache");
         let live_ok = res.get("live_synced").and_then(|v| v.as_bool()).unwrap_or(false);
         let errs: Vec<String> = res
             .get("transport_errors")
@@ -211,18 +271,14 @@ pub async fn handle_incoming_text(
 
         if msgs.is_empty() {
             if errs.is_empty() {
-                return "Your Gmail inbox is clear — nothing unread sitting there right now.".into();
+                return "Your Gmail inbox is clear — nothing new sitting there right now.".into();
             }
-            return format!(
-                "I couldn't fetch your Gmail inbox right now ({}). Here's why:\n- {}",
-                source,
-                errs.join("\n- ")
-            );
+            return "Couldn't reach Gmail right now — you might want to refresh your sign-in credentials.".into();
         }
         let mut lines = vec![if live_ok {
-            "Here's what's at the top of your Gmail inbox right now:".to_string()
+            "Here's what's in your Gmail inbox:".to_string()
         } else {
-            format!("Couldn't reach live Gmail cleanly just now, so here are your latest saved messages ({}):", errs.join(" | "))
+            "Couldn't sync live Gmail just now, so here's what I saved from earlier:".to_string()
         }];
         let top_msgs: Vec<_> = msgs.iter().take(5).collect();
         let jev_results = futures_util::future::join_all(
@@ -231,38 +287,43 @@ pub async fn handle_incoming_text(
                 .map(|em| rag_jev::evaluate_email_with_jev(db, settings, &em.sender, &em.subject, &em.body)),
         )
         .await;
-        for (idx, (em, jev)) in top_msgs.iter().zip(jev_results.iter()).enumerate() {
+        for (idx, (em, _jev)) in top_msgs.iter().zip(jev_results.iter()).enumerate() {
             let snip: String = em.body.replace(['\r', '\n'], " ").chars().take(110).collect();
             let flag = if em.phishing_risk == "HIGH" {
-                " ⚠️ Look closely — high phishing risk"
+                " [Warning: likely phishing]"
+            } else if em.detected_intent == "INTERVIEW" {
+                " [Interview]"
             } else {
                 ""
             };
-            let jev_verdict = jev.get("jev_verdict").and_then(|v| v.as_str()).unwrap_or("OK");
+            let short_sender = em.sender.split('<').next().unwrap_or(&em.sender).trim().trim_matches('"');
             lines.push(format!(
-                "*{}*. *{}* — from {}{}\n   _{}_\n   (`{}` • Verification: `{}` | `/email {}` | `/reply {}`)",
+                "*{}*. *{}*{}\n   From: {}\n   _{}_",
                 idx + 1,
                 em.subject,
-                em.sender,
                 flag,
-                snip,
-                em.detected_intent,
-                jev_verdict,
-                idx + 1,
-                idx + 1
+                short_sender,
+                snip
             ));
         }
+        lines.push("Send `read 1` to open one or `/reply 1` to draft a reply.".into());
         return lines.join("\n\n");
     }
 
-    if let Some(rest) = cmd.strip_prefix("/email ").or_else(|| cmd.strip_prefix("read email ")) {
+    if let Some(rest) = cmd
+        .strip_prefix("/email ")
+        .or_else(|| cmd.strip_prefix("read email "))
+        .or_else(|| cmd.strip_prefix("read "))
+    {
         return match gmail::read_email(db, settings, rest.trim()).await {
             Ok(em) => {
                 let body_clip: String = em.body.chars().take(1200).collect();
-                format!(
-                    "*{}*\nFrom: {}\nRisk: {} • Category: {}\n\n{}",
-                    em.subject, em.sender, em.phishing_risk, em.detected_intent, body_clip
-                )
+                let warn = if em.phishing_risk == "HIGH" {
+                    "\n⚠️ Heads up: this looks suspicious — avoid clicking links or sending info."
+                } else {
+                    ""
+                };
+                format!("*{}*\nFrom: {}{}\n\n{}", em.subject, em.sender, warn, body_clip)
             }
             Err(e) => format!("Couldn't find that email ({}).", e),
         };
@@ -292,20 +353,11 @@ pub async fn handle_incoming_text(
     if matches!(cmd.as_str(), "/linkedin" | "linkedin" | "check linkedin") {
         let li = linkedin::list_recent_messages(db, settings, 5).await;
         let arr = li.get("interactions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let source = li.get("source").and_then(|v| v.as_str()).unwrap_or("sqlite");
         let auth_status = li.get("auth_status").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
-        let errs: Vec<String> = li
-            .get("transport_errors")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
 
         if arr.is_empty() {
             if auth_status == "AUTH_REQUIRED" {
-                return format!(
-                    "I tried syncing your LinkedIn inbox, but your session cookie has expired right now. Drop a fresh `li_at` cookie or Zapier URL into Control Center -> Gmail & LinkedIn and I'll check again.\n({})",
-                    errs.join(" | ")
-                );
+                return "My LinkedIn session expired — refresh your login cookie when you get a chance and I'll check again.".into();
             }
             return "All quiet on LinkedIn right now — no new recruiter messages.".into();
         }
@@ -314,7 +366,7 @@ pub async fn handle_incoming_text(
             .enumerate()
             .map(|(i, x)| {
                 format!(
-                    "*{}*. *{}* ({} at {})\n   _{}_",
+                    "*{}*. *{}* — {}, {}\n   _{}_",
                     i + 1,
                     x.get("sender_name").and_then(|v| v.as_str()).unwrap_or(""),
                     x.get("sender_title").and_then(|v| v.as_str()).unwrap_or(""),
@@ -323,20 +375,12 @@ pub async fn handle_incoming_text(
                 )
             })
             .collect();
-        let banner = if auth_status == "AUTH_REQUIRED" {
-            format!(
-                "\n\nHeads up — live sync needs a fresh sign-in (`{}`). Refresh `LINKEDIN_LI_AT_COOKIE` or Zapier in Control Center -> Gmail & LinkedIn.",
-                errs.join(" | ")
-            )
+        let note = if auth_status == "AUTH_REQUIRED" {
+            "\n\n(Note: live LinkedIn session expired, so this is from your saved inbox.)"
         } else {
-            String::new()
+            ""
         };
-        return format!(
-            "Here's what's in your LinkedIn inbox ({}):{}\n\n{}",
-            source,
-            banner,
-            lines.join("\n\n")
-        );
+        return format!("Here's your LinkedIn inbox:{}\n\n{}", note, lines.join("\n\n"));
     }
 
     // 7. /attendance, /tasks, /reminders, /memory

@@ -755,4 +755,42 @@ async fn test_rl_feedback_human_tone_and_fast_parallel_agents() {
         .await
         .unwrap();
     assert_eq!(export["status"], "EXPORTED");
+
+    // 5. Telegram bot never leaks .env / variable names when locked, and one-time `/pair <code>` works cleanly
+    let cfg_snap = h.state.settings.read().unwrap().clone();
+    let locked_msg = meiyon::services::bots::handle_incoming_text(
+        &h.state.db,
+        &cfg_snap,
+        &h.state.gateway,
+        "7735841586",
+        "telegram",
+        "hi",
+    )
+    .await;
+    assert!(!locked_msg.contains(".env"));
+    assert!(!locked_msg.contains("TELEGRAM_ALLOWED_CHAT_ID"));
+
+    let code = meiyon::services::bots::get_or_init_pairing_code();
+    let pair_res = meiyon::services::bots::handle_incoming_text(
+        &h.state.db,
+        &cfg_snap,
+        &h.state.gateway,
+        "7735841586",
+        "telegram",
+        &format!("/pair {}", code),
+    )
+    .await;
+    assert!(pair_res.contains("Paired and ready"));
+
+    let clean_emails = meiyon::services::bots::handle_incoming_text(
+        &h.state.db,
+        &cfg_snap,
+        &h.state.gateway,
+        "7735841586",
+        "telegram",
+        "/emails",
+    )
+    .await;
+    assert!(!clean_emails.contains("NO_EVIDENCE"));
+    assert!(!clean_emails.contains("imap_tls_993"));
 }
