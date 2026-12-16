@@ -275,6 +275,85 @@ impl GatewayConfig {
             }
         }
 
+        // Auto-populate real virtual route aliases from env vars when routes are unset
+        if cfg.routes.is_empty() {
+            let env_or = |k: &str, def: &str| -> String {
+                env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| def.to_string())
+            };
+            let is_deprecated_nim = |m: &str| -> bool {
+                matches!(
+                    m,
+                    "nvidia/nemotron-3.5-bolt-e4b"
+                        | "mistralai/mistral-large-4-1t-a52b"
+                        | "meta/muse-glimmer-30b"
+                )
+            };
+            let active_fast_default = "qwen/qwen4-35b-a3b";
+            let active_reasoning_default = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning";
+
+            let raw_gen = env_or("NVIDIA_GENERAL_MODEL", active_fast_default);
+            let raw_reas = env_or("NVIDIA_REASONING_MODEL", active_reasoning_default);
+            let gen_model = if is_deprecated_nim(&raw_gen) {
+                active_fast_default.to_string()
+            } else {
+                raw_gen
+            };
+            let reas_model = if is_deprecated_nim(&raw_reas) {
+                active_reasoning_default.to_string()
+            } else {
+                raw_reas
+            };
+            let ft_enabled = env_or("FINE_TUNED_MODEL_ENABLED", "false").eq_ignore_ascii_case("true");
+            let ft_model = env_or("FINE_TUNED_MODEL_NAME", "meiyon:latest");
+
+            let mut fast_chain = Vec::new();
+            if ft_enabled {
+                fast_chain.push(RouteTarget {
+                    provider: "ollama_local".to_string(),
+                    model: ft_model,
+                    input_cost_per_1m: 0.0,
+                    output_cost_per_1m: 0.0,
+                });
+            }
+            fast_chain.push(RouteTarget {
+                provider: "nvidia_nim".to_string(),
+                model: gen_model.clone(),
+                input_cost_per_1m: 0.15,
+                output_cost_per_1m: 0.45,
+            });
+            if reas_model != gen_model {
+                fast_chain.push(RouteTarget {
+                    provider: "nvidia_nim".to_string(),
+                    model: reas_model.clone(),
+                    input_cost_per_1m: 0.25,
+                    output_cost_per_1m: 0.75,
+                });
+            }
+
+            let mut reasoning_chain = vec![RouteTarget {
+                provider: "nvidia_nim".to_string(),
+                model: reas_model.clone(),
+                input_cost_per_1m: 0.25,
+                output_cost_per_1m: 0.75,
+            }];
+            if gen_model != reas_model {
+                reasoning_chain.push(RouteTarget {
+                    provider: "nvidia_nim".to_string(),
+                    model: gen_model,
+                    input_cost_per_1m: 0.15,
+                    output_cost_per_1m: 0.45,
+                });
+            }
+
+            cfg.routes.insert("meiyon-fast".to_string(), fast_chain.clone());
+            cfg.routes.insert("meiyon-auto".to_string(), fast_chain);
+            cfg.routes.insert("meiyon-reasoning".to_string(), reasoning_chain);
+        }
+
         // Optional single override URL (ideal for local benchmarks and staging tests)
         if let Ok(override_url) = env::var("MEIYONGATE_UPSTREAM_OVERRIDE_URL") {
             let clean = override_url.trim().trim_end_matches('/').to_string();

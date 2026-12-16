@@ -5,6 +5,7 @@ use crate::config::AppSettings;
 use crate::db::Db;
 use crate::gateway::GatewayState;
 use crate::mcp::registry;
+use crate::memory::retriever::RetrievedMemoryBundle;
 use crate::memory::MemoryManager;
 use crate::models::{AssignmentCreate, LearnedMemoryCreate, ReminderCreate, TaskCreate};
 use crate::services::{
@@ -12,7 +13,7 @@ use crate::services::{
     profile, rag_jev, reminders, rl, search, tasks, verification_rag,
 };
 use chrono::Utc;
-use futures_util::future::BoxFuture;
+use futures_util::future::{join_all, BoxFuture};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -539,6 +540,37 @@ pub fn execute_agent_tool<'a>(
     })
 }
 
+fn is_casual_conversational(query: &str) -> bool {
+    let norm: String = query
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.is_empty() || words.len() > 12 {
+        return false;
+    }
+    let joined = words.join(" ");
+    [
+        "hi", "hello", "hey", "yo", "good morning", "good afternoon", "good evening",
+        "how are you", "what s up", "whats up", "thanks", "thank you", "thx", "ty",
+        "who are you", "awesome", "perfect", "cool", "nice", "great job",
+    ]
+    .iter()
+    .any(|p| joined == *p || joined.starts_with(&format!("{} ", p)) || joined.contains("how are you"))
+}
+
+fn should_load_heavy_rag(agent_id: &str, query: &str) -> bool {
+    if matches!(agent_id, "security_rag" | "research" | "career") {
+        return true;
+    }
+    let low = query.to_lowercase();
+    ["verify", "scam", "phish", "okf", "rag", "jev", "knowledge", "policy", "resume", "why"]
+        .iter()
+        .any(|k| low.contains(k))
+}
+
 fn run_specialist<'a>(
     db: &'a Db,
     settings: &'a AppSettings,
@@ -547,36 +579,80 @@ fn run_specialist<'a>(
     agent_id: &'a str,
     query: &'a str,
 ) -> BoxFuture<'a, String> {
+    let mem_mgr = MemoryManager::new(db.clone());
+    let mem_ctx = mem_mgr.prepare_context("default", &ctx.session_id, query, 5, 0.35);
+    let default_rl = rl::select_policy_action(db, rl::classify_context_bucket(query));
+    run_specialist_fast(db, settings, gateway, ctx, agent_id, query, mem_ctx.bundle, default_rl)
+}
+
+fn run_specialist_fast<'a>(
+    db: &'a Db,
+    settings: &'a AppSettings,
+    gateway: &'a GatewayState,
+    ctx: &'a mut WorkflowRunCtx,
+    agent_id: &'a str,
+    query: &'a str,
+    mem_bundle: RetrievedMemoryBundle,
+    rl_choice: Value,
+) -> BoxFuture<'a, String> {
     Box::pin(async move {
         let spec = get_agent_spec(agent_id);
-        let mem_mgr = MemoryManager::new(db.clone());
-        let mem_ctx = mem_mgr.prepare_context("default", &ctx.session_id, query, 5, 0.35);
-        let rag_block = rag_jev::format_rag_jev_context(db, settings, query, 4).await;
-        let prof_name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
+        let casual = agent_id == "supervisor" && is_casual_conversational(query);
 
-        // Fast deterministic offline synthesis or tool-augmented LLM loop when key available
+        // Fast-path: load heavy RAG+JEV index ONLY when query/domain requires knowledge verification
+        let rag_block = if !casual && should_load_heavy_rag(agent_id, query) {
+            rag_jev::format_rag_jev_context(db, settings, query, 3).await
+        } else {
+            String::new()
+        };
+
+        let prof_name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
+        let rl_guidance = rl::build_rl_prompt_guidance(&rl_choice);
+        let rl_action = rl_choice
+            .get("action_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("warm_concise");
+
         let has_llm = settings.ai_provider == "nvidia_nim" && !settings.nvidia_key_pool("general").is_empty();
         if !has_llm {
             return deterministic_agent_response(db, settings, gateway, ctx, spec.id, query).await;
         }
 
         let sys_prompt = format!(
-            "You are {} ({}), part of Meiyon's 8-Agent Personal Executive & RPA Team for {}.\nRole: {}\nStrict Rules:\n- Never invent facts, emails, or URLs; cite real tool results only.\n- Use `ask_agent_for_help` when another specialist (comms, academic, career, planner, research, security_rag, perception) owns part of the request.\n- Sensitive external actions (sending emails, LinkedIn posts, job applications) require explicit HITL approval.\n\n{}\n{}",
-            spec.name, spec.short_role, prof_name, spec.description, mem_ctx.bundle.memory_xml, rag_block
+            "You are Meiyon, {}'s warm, quick-witted, genuinely human personal assistant (handling '{}' tasks: {}).\n\
+            {}\n\
+            Voice Rules:\n\
+            - Talk naturally like a bright, caring friend/chief-of-staff texting {} (contractions like I've/you're/here's, zero corporate stiffness, zero 'As an AI...', zero internal tool/DB/HITL labels unless asked).\n\
+            - Get straight to the point fast without fluff or repeated disclaimers.\n\
+            - Never invent emails, URLs, or dates; if something needs sign-in (like an expired LinkedIn cookie) or go-ahead before sending/posting, mention it naturally.\n\n{}{}",
+            prof_name,
+            spec.short_role,
+            spec.description,
+            rl_guidance,
+            prof_name,
+            mem_bundle.memory_xml,
+            if rag_block.is_empty() { String::new() } else { format!("\n{}", rag_block) }
         );
 
         let mut messages: Vec<Value> = vec![json!({"role": "system", "content": sys_prompt})];
-        for turn in mem_ctx.bundle.recent_messages.iter().rev().take(6).rev() {
+        for turn in mem_bundle.recent_messages.iter().rev().take(6).rev() {
             messages.push(json!({"role": turn.role, "content": turn.content}));
         }
         messages.push(json!({"role": "user", "content": query}));
 
-        let tool_defs = openai_tool_schemas(spec.tools);
+        let tool_defs = if casual { Vec::new() } else { openai_tool_schemas(spec.tools) };
+        let route_model = if matches!(spec.id, "research" | "security_rag") && !casual {
+            "meiyon-auto"
+        } else {
+            "meiyon-fast"
+        };
+        let max_tok = if casual || rl_action == "warm_concise" { 320 } else { 550 };
+        let max_hops = if casual { 1 } else { 3 };
 
-        for _hop in 0..4 {
+        for _hop in 0..max_hops {
             let extra = {
                 let mut m = serde_json::Map::new();
-                m.insert("max_tokens".into(), json!(650));
+                m.insert("max_tokens".into(), json!(max_tok));
                 if !tool_defs.is_empty() {
                     m.insert("tools".into(), Value::Array(tool_defs.clone()));
                     m.insert("tool_choice".into(), json!("auto"));
@@ -584,10 +660,10 @@ fn run_specialist<'a>(
                 m
             };
             let req = crate::gateway::ChatCompletionRequest {
-                model: "meiyon-auto".into(),
+                model: route_model.into(),
                 messages: messages.clone(),
                 stream: false,
-                temperature: Some(0.35),
+                temperature: Some(0.60),
                 extra,
             };
             let Ok(resp) = crate::gateway::execute_non_streaming(gateway, "internal", req, false, &axum::http::HeaderMap::new()).await else {
@@ -637,42 +713,151 @@ async fn deterministic_agent_response(
     let ql = query.to_lowercase();
     match agent_id {
         "comms" => {
-            if ql.contains("linkedin") {
-                let res = execute_agent_tool(db, settings, gateway, ctx, "comms", "check_linkedin_inbox", &json!({"limit": 5})).await;
-                let cnt = res.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                format!("💼 *LinkedIn MCP ({})*: Found {} recruiter/network interactions ready for review.", res.get("source").and_then(|v| v.as_str()).unwrap_or("sqlite"), cnt)
-            } else {
+            let wants_li = ql.contains("linkedin");
+            let wants_mail = ["gmail", "email", "mail", "inbox"].iter().any(|w| ql.contains(w)) || !wants_li;
+            let mut parts = Vec::new();
+
+            if wants_mail {
                 let res = execute_agent_tool(db, settings, gateway, ctx, "comms", "get_recent_inbox_emails", &json!({"limit": 5, "sync_live": true})).await;
-                let cnt = res.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                format!("📬 *Gmail MCP ({})*: Synced inbox — found {} emails. Ask `read email 1` or `stage reply` anytime.", res.get("source").and_then(|v| v.as_str()).unwrap_or("cache"), cnt)
+                let live_ok = res.get("live_synced").and_then(|v| v.as_bool()).unwrap_or(false);
+                let msgs = res.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let top: Vec<String> = msgs
+                    .iter()
+                    .take(2)
+                    .map(|m| {
+                        let sender = m.get("sender").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        let subj = m.get("subject").and_then(|v| v.as_str()).unwrap_or("(No Subject)");
+                        format!("{} — \"{}\"", sender.split('<').next().unwrap_or(sender).trim(), subj)
+                    })
+                    .collect();
+                if top.is_empty() {
+                    parts.push("Just checked your Gmail — your inbox looks clear right now.".to_string());
+                } else if live_ok {
+                    parts.push(format!(
+                        "I synced your Gmail live just now and pulled {} recent messages. At the top: {}. Let me know if you want me to read one aloud or draft a reply.",
+                        msgs.len(),
+                        top.join("; ")
+                    ));
+                } else {
+                    parts.push(format!(
+                        "I couldn't reach live Gmail right this second, so here's what I already have saved ({} emails), led by {}. Check Control Center -> Gmail & LinkedIn if you want to verify credentials.",
+                        msgs.len(),
+                        top.join("; ")
+                    ));
+                }
             }
+
+            if wants_li {
+                let res = execute_agent_tool(db, settings, gateway, ctx, "comms", "check_linkedin_inbox", &json!({"limit": 5})).await;
+                let auth = res.get("auth_status").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
+                let items = res.get("interactions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let preview: Vec<String> = items
+                    .iter()
+                    .take(2)
+                    .map(|x| {
+                        let who = x.get("sender_name").and_then(|v| v.as_str()).unwrap_or("someone");
+                        let comp = x.get("company").and_then(|v| v.as_str()).unwrap_or("");
+                        if comp.is_empty() { who.to_string() } else { format!("{} ({})", who, comp) }
+                    })
+                    .collect();
+                if auth == "AUTH_REQUIRED" {
+                    if preview.is_empty() {
+                        parts.push("On LinkedIn, your session cookie has expired right now so live sync is paused. Paste a fresh `li_at` cookie in Control Center -> Gmail & LinkedIn and I'll check right away.".to_string());
+                    } else {
+                        parts.push(format!(
+                            "On LinkedIn, your session cookie expired so live sync is paused, though your saved inbox still shows {} messages (like {}). Drop a fresh `li_at` cookie in Control Center -> Gmail & LinkedIn whenever you'd like me to refresh it.",
+                            items.len(),
+                            preview.join(" and ")
+                        ));
+                    }
+                } else if preview.is_empty() {
+                    parts.push("Checked your LinkedIn — everything is quiet right now, no new recruiter messages.".to_string());
+                } else {
+                    parts.push(format!(
+                        "On LinkedIn, I found {} recent conversations, including {}. Want me to pull up the full details?",
+                        items.len(),
+                        preview.join(" and ")
+                    ));
+                }
+            }
+
+            parts.join("\n\n")
         }
         "academic" => {
             let sum = academic::get_attendance_summary(db);
             let pending = academic::list_assignments(db, Some("PENDING"));
-            format!("🎓 *Academic Copilot*: Attendance {:.1}% ({}), {} pending assignments.", sum.overall_percentage, if sum.is_safe { "Safe" } else { "Alert <75%" }, pending.len())
+            if sum.is_safe {
+                format!(
+                    "Your attendance sits at {:.1}% overall — comfortably above 75% — and you have {} pending assignment{}. Want me to list what's due next?",
+                    sum.overall_percentage,
+                    pending.len(),
+                    if pending.len() == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "Quick heads-up on college: overall attendance has dipped to {:.1}% (below 75%), alongside {} pending assignment{}. Let's plan which classes to catch up on first.",
+                    sum.overall_percentage,
+                    pending.len(),
+                    if pending.len() == 1 { "" } else { "s" }
+                )
+            }
         }
         "career" => {
             let jobs = career::discover_jobs(db, settings, query).await;
-            format!("🚀 *Career Agent*: Analyzed/discovered {} matching AI/ML opportunities with ATS verification and factual resume matching.", jobs.len())
+            if jobs.is_empty() {
+                "I searched for matching AI/ML openings but didn't hit a solid match on that exact query yet — want me to broaden the search?".into()
+            } else {
+                let first = format!("{} at {}", jobs[0].title, jobs[0].company);
+                format!(
+                    "I pulled {} matching AI/ML roles for you — starting with {}. Want me to tailor your resume or draft an application for any of them?",
+                    jobs.len(),
+                    first
+                )
+            }
         }
         "planner" => {
             let b = briefing::generate_daily_briefing(db);
-            format!("🗓️ *Planner Agent*: {} — {} overdue tasks, {} pending HITL approvals.", b.greeting, b.overdue_items.len(), b.pending_approvals_count)
+            if b.overdue_items.is_empty() && b.pending_approvals_count == 0 {
+                format!("{} Everything looks calm today — no overdue tasks or pending approvals waiting on you.", b.greeting)
+            } else {
+                format!(
+                    "{} Here's your quick snapshot: {} overdue task(s), {} scheduled for today, and {} item(s) waiting for your approval.",
+                    b.greeting, b.overdue_items.len(), b.todays_schedule.len(), b.pending_approvals_count
+                )
+            }
         }
         "security_rag" => {
             let jev = rag_jev::joint_evidence_verify(db, settings, query, None, None, None, false, 4).await;
-            format!("🛡️ *Security & OKF+RAG+JEV*: Verdict `{}` (score {:.2}).", jev.get("jev_verdict").and_then(|v| v.as_str()).unwrap_or("NO_EVIDENCE"), jev.get("jev_score").and_then(|v| v.as_f64()).unwrap_or(0.0))
+            let verdict = jev.get("jev_verdict").and_then(|v| v.as_str()).unwrap_or("NO_EVIDENCE");
+            let score = jev.get("jev_score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            format!(
+                "I cross-checked that against your saved knowledge base and sender trust records — it came back as `{}` (confidence {:.0}%). Let me know if you want me to dig deeper.",
+                verdict,
+                score * 100.0
+            )
         }
-        "research" => {
-            let sum = search::search_and_summarize(settings, query, 3).await;
-            format!("🔎 *Research Agent*: {}", sum)
-        }
+        "research" => search::search_and_summarize(settings, query, 3).await,
         _ => crate::services::llm::generate_contextual_fallback(db, query),
     }
 }
 
-/// Main unified Multi-Agent orchestrator entrypoint (Supervisor + cross-domain peer collaboration).
+fn is_write_or_complex_query(query: &str) -> bool {
+    let low = query.to_lowercase();
+    [
+        "add ", "create ", "mark ", "send ", "reply", "schedule ", "remind ",
+        "snooze", "dismiss", "complete ", "finish ", "post ", "publish",
+        "connect", "invite", "remember", "forget", "apply", "tailor",
+        "autofill", "search ", "google", "discover", "verify", "http://", "https://",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+fn can_fast_fact_gather(agent_id: &str, query: &str) -> bool {
+    matches!(agent_id, "comms" | "academic" | "planner") && !is_write_or_complex_query(query)
+}
+
+/// Main unified Multi-Agent orchestrator entrypoint (Supervisor + parallel peer collaboration + active RL).
 pub async fn run_collaborative_agent(
     db: &Db,
     settings: &AppSettings,
@@ -681,68 +866,218 @@ pub async fn run_collaborative_agent(
     platform: &str,
     session_id: &str,
 ) -> Value {
+    let t0 = std::time::Instant::now();
+
+    // 1. Capture implicit RL praise/correction feedback from the previous turn immediately
+    let feedback_evt = rl::detect_and_apply_user_feedback(db, session_id, query);
     let mem_mgr = MemoryManager::new(db.clone());
     let pre = mem_mgr.prepare_context("default", session_id, query, 5, 0.35);
+    let mem_ids: Vec<String> = pre
+        .bundle
+        .episodic_memories
+        .iter()
+        .map(|m| m.id.clone())
+        .collect();
+
+    let bucket = rl::classify_context_bucket(query);
+    let rl_choice = rl::select_policy_action(db, bucket);
+    let rl_action = rl_choice
+        .get("action_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("warm_concise");
+
+    // Pure tone/speed correction short-circuit: adapt immediately and reply warmly
+    if let Some(ref fb) = feedback_evt {
+        let is_pure_feedback = query.split_whitespace().count() <= 10
+            && fb.get("feedback_kind").and_then(|v| v.as_str()) == Some("correction");
+        if is_pure_feedback {
+            let ack = "Fair point — I'll keep things tighter, faster, and much more natural from here on out. What should we look at next?";
+            let _ = mem_mgr.process_turn("default", session_id, query, ack, pre.explicit_trigger, true);
+            return json!({
+                "status": "SUCCESS",
+                "workflow_id": Uuid::new_v4().to_string(),
+                "primary_agent": "supervisor",
+                "routed_agents": ["supervisor"],
+                "tools_invoked": [],
+                "handoffs": [],
+                "rl_policy": rl_choice,
+                "rl_feedback_applied": fb,
+                "latency_ms": t0.elapsed().as_millis() as u64,
+                "model_used": "rl-adaptive-fast",
+                "reply": ack,
+            });
+        }
+    }
 
     let targets = classify_target_agents(query);
     let primary = targets[0];
     let mut ctx = WorkflowRunCtx::new(session_id, platform, primary);
+    let has_llm = settings.ai_provider == "nvidia_nim" && !settings.nvidia_key_pool("general").is_empty();
+    let prof_name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
 
-    let bucket = rl::classify_context_bucket(query);
-    let rl_choice = rl::select_policy_action(db, bucket);
-
-    let final_reply = if targets.len() == 1 {
-        run_specialist(db, settings, gateway, &mut ctx, primary, query).await
-    } else {
-        // Multi-domain workflow: coordinate primary + secondary peer specialists cleanly
-        let mut domain_notes = Vec::new();
-        for &agent in targets.iter().take(3) {
-            ctx.call_stack = vec!["supervisor".into(), agent.into()];
-            let part = run_specialist(db, settings, gateway, &mut ctx, agent, query).await;
-            domain_notes.push(format!("[{}]: {}", agent.to_uppercase(), part));
+    let final_reply = if targets.len() == 1 && can_fast_fact_gather(primary, query) {
+        // Ultra-fast single-pass: fetch deterministic real facts (<20ms DB / live sync), then polish once on meiyon-fast
+        let fact = deterministic_agent_response(db, settings, gateway, &mut ctx, primary, query).await;
+        if has_llm {
+            let polish_prompt = format!(
+                "{} asked: \"{}\"\n\nReal data fetched:\n{}\n\n{}\nReply directly to {} in 1-3 warm, natural human sentences ending cleanly (never cut off mid-sentence).",
+                prof_name, query, fact, rl::build_rl_prompt_guidance(&rl_choice), prof_name
+            );
+            ctx.last_model = settings.nvidia_general_model.clone();
+            crate::services::llm::generate_completion(
+                gateway,
+                settings,
+                &polish_prompt,
+                Some("You are Meiyon, replying directly to Mohil like a warm, helpful friend/colleague. Use natural contractions, zero robot headers."),
+                &[],
+                "fast",
+                500,
+                0.55,
+            )
+            .await
+            .unwrap_or(fact)
+        } else {
+            fact
         }
-        domain_notes.join("\n\n")
+    } else if targets.len() == 1 {
+        run_specialist_fast(
+            db,
+            settings,
+            gateway,
+            &mut ctx,
+            primary,
+            query,
+            pre.bundle.clone(),
+            rl_choice.clone(),
+        )
+        .await
+    } else {
+        // Multi-domain collaboration: run all branches IN PARALLEL; fast-fact branches skip redundant LLM tool hops
+        let futures: Vec<_> = targets
+            .iter()
+            .take(3)
+            .map(|&agent| {
+                let mut sub_ctx = WorkflowRunCtx::new(session_id, platform, agent);
+                sub_ctx.call_stack = vec!["supervisor".into(), agent.into()];
+                let bundle_clone = pre.bundle.clone();
+                let rl_clone = rl_choice.clone();
+                async move {
+                    let ans = if can_fast_fact_gather(agent, query) {
+                        deterministic_agent_response(db, settings, gateway, &mut sub_ctx, agent, query).await
+                    } else {
+                        run_specialist_fast(
+                            db,
+                            settings,
+                            gateway,
+                            &mut sub_ctx,
+                            agent,
+                            query,
+                            bundle_clone,
+                            rl_clone,
+                        )
+                        .await
+                    };
+                    (agent, ans, sub_ctx.tools_invoked, sub_ctx.last_model)
+                }
+            })
+            .collect();
+
+        let results = join_all(futures).await;
+        let mut domain_notes = Vec::new();
+        for (agent, part, tools, model) in results {
+            for t in tools {
+                ctx.tools_invoked.push(t);
+            }
+            if model != "pure-rust-agent" {
+                ctx.last_model = model;
+            }
+            ctx.handoffs.push(json!({"caller": "supervisor", "callee": agent, "parallel": true}));
+            if !part.trim().is_empty() {
+                domain_notes.push(part);
+            }
+        }
+        let combined = domain_notes.join("\n\n");
+        if has_llm && domain_notes.len() > 1 {
+            let synth_prompt = format!(
+                "{} asked: \"{}\"\n\nReal updates gathered:\n{}\n\n{}\nWeave all points into one short, warm, conversational response (2-4 crisp sentences, finish every sentence cleanly).",
+                prof_name,
+                query,
+                combined,
+                rl::build_rl_prompt_guidance(&rl_choice)
+            );
+            ctx.last_model = settings.nvidia_general_model.clone();
+            crate::services::llm::generate_completion(
+                gateway,
+                settings,
+                &synth_prompt,
+                Some("Weave these updates into one concise, warm, conversational human reply. Zero headers or robot tags; complete every sentence."),
+                &[],
+                "fast",
+                550,
+                0.55,
+            )
+            .await
+            .unwrap_or(combined)
+        } else {
+            combined
+        }
     };
 
-    let _ = mem_mgr.process_turn(
-        "default",
-        session_id,
-        query,
-        &final_reply,
-        pre.explicit_trigger,
-        true,
-    );
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let used_tools = !ctx.tools_invoked.is_empty();
+    let speed_adj = if elapsed_ms < 1200 {
+        0.15
+    } else if elapsed_ms > 5500 {
+        -0.15
+    } else {
+        0.0
+    };
+    let reward: f64 = ((if used_tools { 0.85_f64 } else { 0.55_f64 }) + speed_adj).clamp(0.1, 1.2);
 
-    let reward = if !ctx.tools_invoked.is_empty() { 1.0 } else { 0.45 };
-    rl::record_episode(
-        db,
-        session_id,
-        platform,
-        bucket,
-        rl_choice.get("action_name").and_then(|v| v.as_str()).unwrap_or("proactive_tool_first"),
-        query,
-        &final_reply,
-        reward,
-        &ctx.last_model,
-        !ctx.tools_invoked.is_empty(),
-        "auto_workflow",
-    );
-
-    if let Ok(conn) = db.open() {
-        let _ = conn.execute(
-            "INSERT INTO agent_interactions (id, session_id, platform, user_message, assistant_response, tools_invoked, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
-            params![
-                Uuid::new_v4().to_string(),
-                session_id,
-                platform,
-                query,
-                final_reply,
-                serde_json::to_string(&ctx.tools_invoked).unwrap_or_else(|_| "[]".into()),
-                Utc::now().to_rfc3339(),
-            ],
+    // Non-blocking background persistence for turn logging, RL rewards & memory Q-updates
+    let db_bg = db.clone();
+    let mm_bg = mem_mgr.clone();
+    let q_bg = query.to_string();
+    let rep_bg = final_reply.clone();
+    let sid_bg = session_id.to_string();
+    let plat_bg = platform.to_string();
+    let bkt_bg = bucket.to_string();
+    let act_bg = rl_action.to_string();
+    let mod_bg = ctx.last_model.clone();
+    let tools_bg = serde_json::to_string(&ctx.tools_invoked).unwrap_or_else(|_| "[]".into());
+    let exp_trig = pre.explicit_trigger;
+    tokio::spawn(async move {
+        let _ = mm_bg.process_turn("default", &sid_bg, &q_bg, &rep_bg, exp_trig, true);
+        rl::record_episode(
+            &db_bg,
+            &sid_bg,
+            &plat_bg,
+            &bkt_bg,
+            &act_bg,
+            &q_bg,
+            &rep_bg,
+            reward,
+            &mod_bg,
+            used_tools,
+            "auto_speed_utility",
         );
-    }
+        rl::record_memory_feedback(&db_bg, &mem_ids, reward);
+        if let Ok(conn) = db_bg.open() {
+            let _ = conn.execute(
+                "INSERT INTO agent_interactions (id, session_id, platform, user_message, assistant_response, tools_invoked, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+                params![
+                    Uuid::new_v4().to_string(),
+                    sid_bg,
+                    plat_bg,
+                    q_bg,
+                    rep_bg,
+                    tools_bg,
+                    Utc::now().to_rfc3339(),
+                ],
+            );
+        }
+    });
 
     json!({
         "status": "SUCCESS",
@@ -751,6 +1086,9 @@ pub async fn run_collaborative_agent(
         "routed_agents": targets,
         "tools_invoked": ctx.tools_invoked,
         "handoffs": ctx.handoffs,
+        "rl_policy": rl_choice,
+        "rl_feedback_applied": feedback_evt,
+        "latency_ms": elapsed_ms,
         "model_used": ctx.last_model,
         "reply": final_reply,
     })

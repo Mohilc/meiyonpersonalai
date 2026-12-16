@@ -39,6 +39,8 @@ pub async fn generate_completion(
 
     let route_alias = if matches!(task_type, "reasoning" | "vision") {
         "meiyon-reasoning"
+    } else if matches!(task_type, "fast" | "general") {
+        "meiyon-fast"
     } else {
         "meiyon-auto"
     };
@@ -58,24 +60,67 @@ pub async fn generate_completion(
 }
 
 pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
-    let name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
+    use chrono::Timelike;
+    let name = profile::get_profile(db)
+        .map(|p| p.full_name)
+        .unwrap_or_else(|_| "Mohil".into());
     let low = prompt.trim().to_lowercase();
+    let hour = (chrono::Utc::now() + chrono::Duration::minutes(330)).hour();
+    let day_greeting = if hour < 12 {
+        "Good morning"
+    } else if hour < 17 {
+        "Good afternoon"
+    } else {
+        "Good evening"
+    };
 
-    if ["hi", "hello", "hey", "good morning", "good evening", "how are you", "what's up"]
-        .iter()
-        .any(|w| low.contains(w))
+    if [
+        "thank", "thanks", "ty", "awesome", "perfect", "great job", "nice", "cool",
+    ]
+    .iter()
+    .any(|w| low == *w || low.contains(w))
     {
         return format!(
-            "Hey {}! Pure-Rust Meiyon is ready — want me to check Gmail, search AI/ML jobs, check attendance, or launch an RPA workflow?",
+            "Anytime, {}! Let me know whenever you want me to check your inbox, line up tasks, or take care of something else.",
             name
         );
     }
-    if ["attendance", "absent", "present", "subject"].iter().any(|w| low.contains(w)) {
-        let sum = academic::get_attendance_summary(db);
-        let st = if sum.is_safe { "Safe" } else { "Critical (<75%)" };
+    if [
+        "who are you", "what can you do", "help me", "introduce yourself",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
+    {
         return format!(
-            "College Attendance: {:.1}% ({}) — Attended {}/{} classes ({} absences).",
-            sum.overall_percentage, st, sum.total_attended, sum.total_classes, sum.total_absent
+            "Hey {}, I'm Meiyon — your personal assistant. I keep an eye on your Gmail and LinkedIn, flag suspicious placement emails, track your college attendance and deadlines, help find and apply to AI/ML roles, and handle reminders or browser tasks whenever you give the go-ahead. Just message me naturally like you're texting a teammate!",
+            name
+        );
+    }
+    if [
+        "hi", "hello", "hey", "good morning", "good afternoon", "good evening", "how are you", "what's up", "whats up", "yo",
+    ]
+    .iter()
+    .any(|w| low == *w || low.starts_with(&format!("{} ", w)) || low.contains("how are you"))
+    {
+        return format!(
+            "{}, {}! Hope your day is going well. Want me to pull up your unread emails, check attendance, give you today's rundown, or dig into AI/ML openings?",
+            day_greeting, name
+        );
+    }
+    if ["attendance", "absent", "present", "subject"]
+        .iter()
+        .any(|w| low.contains(w))
+    {
+        let sum = academic::get_attendance_summary(db);
+        if sum.is_safe {
+            return format!(
+                "You're looking good on attendance — currently at {:.1}% overall ({} out of {} classes attended). Plenty of breathing room above the 75% mark.",
+                sum.overall_percentage, sum.total_attended, sum.total_classes
+            );
+        }
+        return format!(
+            "Heads up, {}: your attendance is at {:.1}% ({}/{} classes), which puts you under 75%. Let's prioritize your upcoming lectures so it bounces back quickly.",
+            name, sum.overall_percentage, sum.total_attended, sum.total_classes
         );
     }
     if ["internship", "job", "career", "resume", "placement", "ai/ml"]
@@ -83,12 +128,12 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
         .any(|w| low.contains(w))
     {
         return format!(
-            "Ready to assist, {}! I can run the AI/ML job discovery + Gmail placement scan workflow, tailor your B.Tech AI resume, and stage drafts for your HITL approval.",
+            "Sure thing, {}. I can scan recent AI/ML openings alongside your placement emails, match them with your background, and put together draft replies or tailored resumes for you to look over before anything goes out.",
             name
         );
     }
     format!(
-        "Got it, {}. Send an exact command or natural-language RPA workflow task and I'll plan, validate, and execute it cleanly.",
+        "Got it, {}. Tell me what you'd like handled — whether that's reading Gmail, checking LinkedIn, setting a reminder, or researching a role — and I'll jump right on it.",
         name
     )
 }

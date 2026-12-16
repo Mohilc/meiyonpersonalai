@@ -646,3 +646,113 @@ async fn test_security_hardening_and_inbox_diagnostics() {
         .unwrap();
     assert_eq!(api_auth.status().as_u16(), 200);
 }
+
+#[tokio::test]
+async fn test_rl_feedback_human_tone_and_fast_parallel_agents() {
+    let h = setup_test_server().await;
+
+    // 1. Gateway automatically exposes populated virtual route aliases (meiyon-fast / meiyon-auto / meiyon-reasoning)
+    let models: Value = h
+        .client
+        .get(format!("{}/v1/models", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let model_ids: Vec<&str> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(model_ids.contains(&"meiyon-fast"));
+    assert!(model_ids.contains(&"meiyon-auto"));
+    assert!(model_ids.contains(&"meiyon-reasoning"));
+
+    // 2. Parallel multi-domain agent execution produces natural prose without `[COMMS]:` robot tags
+    let multi: Value = h
+        .client
+        .post(format!("{}/api/communication/agent/chat", h.base_url))
+        .json(&json!({
+            "message": "check my gmail, attendance and tasks",
+            "platform": "api",
+            "session_id": "rl_sess_1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(multi["status"], "SUCCESS");
+    let reply = multi["reply"].as_str().unwrap();
+    assert!(!reply.contains("[COMMS]:"));
+    assert!(!reply.contains("[ACADEMIC]:"));
+    assert!(multi["routed_agents"].as_array().unwrap().len() >= 2);
+    assert!(multi["rl_policy"]["action_name"].as_str().is_some());
+
+    // Wait briefly for background RL persistence to settle
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // 3. Implicit negative tone correction triggers immediate RL reward update & warm adaptation
+    let corr: Value = h
+        .client
+        .post(format!("{}/api/communication/agent/chat", h.base_url))
+        .json(&json!({
+            "message": "too robotic, sound human",
+            "platform": "api",
+            "session_id": "rl_sess_1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(corr["rl_feedback_applied"]["feedback_kind"], "correction");
+    assert_eq!(corr["rl_feedback_applied"]["adapted_policy"], "warm_concise");
+    assert_eq!(corr["model_used"], "rl-adaptive-fast");
+    assert!(corr["latency_ms"].as_u64().unwrap() < 2000);
+
+    // 4. Positive turn reinforces rewards & RL export creates real GRPO + DPO files
+    let praise: Value = h
+        .client
+        .post(format!("{}/api/communication/agent/chat", h.base_url))
+        .json(&json!({
+            "message": "thanks, sounds great!",
+            "platform": "api",
+            "session_id": "rl_sess_1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(praise["rl_feedback_applied"]["feedback_kind"], "positive");
+
+    let rl_st: Value = h
+        .client
+        .get(format!("{}/api/learning/rl/status", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rl_st["total_episodes"].as_i64().unwrap() >= 1);
+
+    let export: Value = h
+        .client
+        .post(format!("{}/api/training/export-rl", h.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(export["status"], "EXPORTED");
+}

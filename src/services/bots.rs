@@ -70,7 +70,7 @@ pub async fn handle_incoming_text(
     }
     let clean = text.trim();
     if clean.is_empty() {
-        return "Send a command or natural-language request (type `/help` for quick commands).".into();
+        return "Hey! Send me a question, an email to check, or `/help` if you'd like quick shortcuts.".into();
     }
     let cmd = clean.to_lowercase();
     let sid = format!("{}_{}", platform, sender_id);
@@ -79,17 +79,15 @@ pub async fn handle_incoming_text(
     if matches!(cmd.as_str(), "/start" | "/help" | "help") {
         let name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
         return format!(
-            "🤖 *Meiyon Pure-Rust Executive AI & RPA*\nWelcome back, {}!\n\n\
-            *Quick Commands:*\n\
-            • `/briefing` — Daily Executive Briefing\n\
-            • `/emails` — Live Gmail MCP Inbox (Zapier/OAuth/IMAP)\n\
-            • `/email 1` / `/reply 1` — Read email or stage HITL reply\n\
-            • `/linkedin` — LinkedIn interactions & profile\n\
-            • `/attendance` — College 75% attendance check\n\
-            • `/tasks` / `/reminders` — Commitments & IST alarms\n\
-            • `/approvals` — Pending HITL approvals (`yes <id>` / `no <id>`)\n\
-            • `/agents` — 8-Agent Collaborative Network status\n\
-            • Or send any natural-language task (e.g. *\"find AI/ML fresher jobs & check placement emails\"*).",
+            "Hey {}! Good to have you here. You can talk to me completely naturally — like texting a teammate — or use quick shortcuts whenever you want something fast:\n\n\
+            • `/briefing` — Your daily snapshot & priorities\n\
+            • `/emails` — Check Gmail & scan for interview leads\n\
+            • `/email 1` or `/reply 1` — Open an email or draft a reply for your go-ahead\n\
+            • `/linkedin` — Recruiter messages & session check\n\
+            • `/attendance` — College 75% attendance status\n\
+            • `/tasks` / `/reminders` — To-dos & IST reminders\n\
+            • `/approvals` — Items waiting on your `yes <id>` / `no <id>`\n\n\
+            What should we tackle first?",
             name
         );
     }
@@ -105,10 +103,9 @@ pub async fn handle_incoming_text(
                     .enumerate()
                     .map(|(i, a)| {
                         format!(
-                            "{}. *{}* (`{}`) — {}",
+                            "{}. *{}* — {}",
                             i + 1,
                             a.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-                            a.get("id").and_then(|v| v.as_str()).unwrap_or(""),
                             a.get("short_role").and_then(|v| v.as_str()).unwrap_or("")
                         )
                     })
@@ -116,24 +113,24 @@ pub async fn handle_incoming_text(
                     .join("\n")
             })
             .unwrap_or_default();
-        return format!("🕸️ *Meiyon 8-Agent Collaborative Network*\n\n{}", list);
+        return format!("I work with {} specialist teammates behind the scenes who hand tasks off to each other when needed:\n\n{}", st.get("agent_count").and_then(|v| v.as_u64()).unwrap_or(8), list);
     }
 
     // 3. /briefing
     if matches!(cmd.as_str(), "/briefing" | "briefing" | "daily briefing") {
         let b = briefing::generate_daily_briefing(db);
         let prio = if b.top_priorities.is_empty() {
-            "No urgent pending priorities".to_string()
+            "Nothing urgent sitting on top right now".to_string()
         } else {
             b.top_priorities
                 .iter()
-                .map(|t| format!("{} [{}]", t.title, t.priority))
+                .map(|t| format!("{} ({})", t.title, t.priority))
                 .collect::<Vec<_>>()
                 .join("\n• ")
         };
         return format!(
-            "📊 *DAILY EXECUTIVE BRIEFING*\n_{}_\n\n🎯 *Top Priorities:*\n• {}\n\n🔴 Overdue: {} | Pending Approvals: {}\n\n💡 {}",
-            b.greeting, prio, b.overdue_items.len(), b.pending_approvals_count, b.executive_summary
+            "{}\n\n{}\n\n*Top things on your plate:*\n• {}\n\nOverdue: {} | Waiting for your approval: {}",
+            b.greeting, b.executive_summary, prio, b.overdue_items.len(), b.pending_approvals_count
         );
     }
 
@@ -141,23 +138,22 @@ pub async fn handle_incoming_text(
     if matches!(cmd.as_str(), "/approvals" | "approvals" | "pending approvals") {
         let pending = audit::list_approvals(db, Some("PENDING"));
         if pending.is_empty() {
-            return "✅ Zero pending HITL approvals right now.".into();
+            return "All clear — nothing is waiting for your approval right now.".into();
         }
         let lines: Vec<String> = pending
             .iter()
             .take(8)
             .map(|a| {
                 format!(
-                    "• `{}` [{}] *{}*\n  Reply `yes {}` to approve or `no {}` to reject.",
-                    &a.id[..a.id.len().min(8)],
-                    a.risk_level,
+                    "• *{}* ({} risk)\n  Reply `yes {}` to send/run it, or `no {}` to skip.",
                     a.title,
+                    a.risk_level.to_lowercase(),
                     &a.id[..a.id.len().min(8)],
                     &a.id[..a.id.len().min(8)]
                 )
             })
             .collect();
-        return format!("🔐 *Pending Human Approvals:*\n\n{}", lines.join("\n"));
+        return format!("Here's what's waiting on your go-ahead:\n\n{}", lines.join("\n\n"));
     }
 
     let app_re = Regex::new(r"(?i)^(yes|approve|ok|no|reject|deny)\s+([a-zA-Z0-9\-]{4,36})$").unwrap();
@@ -215,34 +211,43 @@ pub async fn handle_incoming_text(
 
         if msgs.is_empty() {
             if errs.is_empty() {
-                return format!("📬 *Gmail MCP:* Inbox is clean! (Source: `{}`)", source);
+                return "Your Gmail inbox is clear — nothing unread sitting there right now.".into();
             }
             return format!(
-                "⚠️ *Gmail Sync Notice* (`{}`):\nNo emails loaded. Transport issues:\n- {}",
+                "I couldn't fetch your Gmail inbox right now ({}). Here's why:\n- {}",
                 source,
                 errs.join("\n- ")
             );
         }
-        let mut lines = vec![format!(
-            "📬 *GMAIL INBOX* (`{}`{}):",
-            source,
-            if live_ok { " • LIVE" } else { " • CACHED" }
-        )];
-        if !live_ok && !errs.is_empty() {
-            lines.push(format!("⚠️ *Sync Warning:* {}", errs.join(" | ")));
-        }
-        for (idx, em) in msgs.iter().enumerate() {
-            let jev = rag_jev::evaluate_email_with_jev(db, settings, &em.sender, &em.subject, &em.body).await;
-            let snip: String = em.body.replace(['\r', '\n'], " ").chars().take(100).collect();
+        let mut lines = vec![if live_ok {
+            "Here's what's at the top of your Gmail inbox right now:".to_string()
+        } else {
+            format!("Couldn't reach live Gmail cleanly just now, so here are your latest saved messages ({}):", errs.join(" | "))
+        }];
+        let top_msgs: Vec<_> = msgs.iter().take(5).collect();
+        let jev_results = futures_util::future::join_all(
+            top_msgs
+                .iter()
+                .map(|em| rag_jev::evaluate_email_with_jev(db, settings, &em.sender, &em.subject, &em.body)),
+        )
+        .await;
+        for (idx, (em, jev)) in top_msgs.iter().zip(jev_results.iter()).enumerate() {
+            let snip: String = em.body.replace(['\r', '\n'], " ").chars().take(110).collect();
+            let flag = if em.phishing_risk == "HIGH" {
+                " ⚠️ Look closely — high phishing risk"
+            } else {
+                ""
+            };
+            let jev_verdict = jev.get("jev_verdict").and_then(|v| v.as_str()).unwrap_or("OK");
             lines.push(format!(
-                "*{}*. From `{}`\n   *Subject:* {}\n   *Risk:* `{}` ({}) | *JEV:* `{}`\n   _{}_\n   👉 `/email {}` | `/reply {}`",
+                "*{}*. *{}* — from {}{}\n   _{}_\n   (`{}` • Verification: `{}` | `/email {}` | `/reply {}`)",
                 idx + 1,
-                em.sender,
                 em.subject,
-                em.phishing_risk,
-                em.detected_intent,
-                jev.get("jev_verdict").and_then(|v| v.as_str()).unwrap_or("OK"),
+                em.sender,
+                flag,
                 snip,
+                em.detected_intent,
+                jev_verdict,
                 idx + 1,
                 idx + 1
             ));
@@ -255,11 +260,11 @@ pub async fn handle_incoming_text(
             Ok(em) => {
                 let body_clip: String = em.body.chars().take(1200).collect();
                 format!(
-                    "📧 *{}*\n*From:* `{}`\n*Risk:* `{}` | *Intent:* `{}`\n\n{}",
+                    "*{}*\nFrom: {}\nRisk: {} • Category: {}\n\n{}",
                     em.subject, em.sender, em.phishing_risk, em.detected_intent, body_clip
                 )
             }
-            Err(e) => format!("❌ {}", e),
+            Err(e) => format!("Couldn't find that email ({}).", e),
         };
     }
 
@@ -273,13 +278,13 @@ pub async fn handle_incoming_text(
                     let aid = v.get("approval_id").and_then(|x| x.as_str()).unwrap_or("");
                     let preview = v.get("reply_preview").and_then(|x| x.as_str()).unwrap_or("");
                     format!(
-                        "📝 *HITL Draft Staged for {}*\n\n{}\n\nReply `yes {}` to send or `no {}` to cancel.",
+                        "I've drafted this reply to {}:\n\n{}\n\nJust reply `yes {}` when you want me to send it, or `no {}` to cancel.",
                         em.sender, preview, &aid[..aid.len().min(8)], &aid[..aid.len().min(8)]
                     )
                 }
-                Err(e) => format!("⚠️ {}", e),
+                Err(e) => format!("Ran into a problem staging that reply: {}", e),
             },
-            Err(e) => format!("❌ {}", e),
+            Err(e) => format!("Couldn't find email #{} ({}).", id, e),
         };
     }
 
@@ -298,21 +303,19 @@ pub async fn handle_incoming_text(
         if arr.is_empty() {
             if auth_status == "AUTH_REQUIRED" {
                 return format!(
-                    "🔐 *LinkedIn Auth Required* (`{}`):\nYour LinkedIn `li_at` cookie or Zapier session is expired/invalid.\nUpdate `LINKEDIN_LI_AT_COOKIE` or `ZAPIER_LINKEDIN_MCP_URL` in Control Center -> Gmail & LinkedIn.\nDetails: {}",
-                    source,
+                    "I tried syncing your LinkedIn inbox, but your session cookie has expired right now. Drop a fresh `li_at` cookie or Zapier URL into Control Center -> Gmail & LinkedIn and I'll check again.\n({})",
                     errs.join(" | ")
                 );
             }
-            return "💼 *LinkedIn MCP*: No new recruiter interactions right now.".into();
+            return "All quiet on LinkedIn right now — no new recruiter messages.".into();
         }
         let lines: Vec<String> = arr
             .iter()
             .enumerate()
             .map(|(i, x)| {
                 format!(
-                    "*{}*. [{}] *{}* ({} @ {})\n   _{}_",
+                    "*{}*. *{}* ({} at {})\n   _{}_",
                     i + 1,
-                    x.get("interaction_type").and_then(|v| v.as_str()).unwrap_or("MSG"),
                     x.get("sender_name").and_then(|v| v.as_str()).unwrap_or(""),
                     x.get("sender_title").and_then(|v| v.as_str()).unwrap_or(""),
                     x.get("company").and_then(|v| v.as_str()).unwrap_or(""),
@@ -322,16 +325,15 @@ pub async fn handle_incoming_text(
             .collect();
         let banner = if auth_status == "AUTH_REQUIRED" {
             format!(
-                "\n🔐 *Re-Auth Needed:* LinkedIn live session expired ({}). Refresh `LINKEDIN_LI_AT_COOKIE` / Zapier in Control Center.\n",
+                "\n\nHeads up — live sync needs a fresh sign-in (`{}`). Refresh `LINKEDIN_LI_AT_COOKIE` or Zapier in Control Center -> Gmail & LinkedIn.",
                 errs.join(" | ")
             )
         } else {
             String::new()
         };
         return format!(
-            "💼 *LINKEDIN INBOX* (`{}` • `{}`){}\n\n{}",
+            "Here's what's in your LinkedIn inbox ({}):{}\n\n{}",
             source,
-            auth_status,
             banner,
             lines.join("\n\n")
         );
@@ -346,19 +348,19 @@ pub async fn handle_incoming_text(
             .map(|x| format!("• *{}*: {:.1}% ({}/{})", x.subject, x.percentage, x.attended, x.total_classes))
             .collect();
         return format!(
-            "🎓 *Attendance Summary*: {:.1}% ({})\n{}",
+            "You're at *{:.1}%* attendance overall ({}):\n\n{}",
             s.overall_percentage,
-            if s.is_safe { "🟢 Safe" } else { "🔴 Alert <75%" },
+            if s.is_safe { "comfortably above 75%" } else { "below 75% — let's keep an eye on this" },
             subs.join("\n")
         );
     }
     if matches!(cmd.as_str(), "/tasks" | "tasks") {
         let t = tasks::list_tasks(db, None, 10);
         if t.is_empty() {
-            return "✅ No active tasks in queue.".into();
+            return "Your task list is completely clear right now.".into();
         }
-        let lines: Vec<String> = t.iter().map(|x| format!("• [{} | {}] {}", x.priority, x.status, x.title)).collect();
-        return format!("📋 *Tasks ({})*\n{}", lines.len(), lines.join("\n"));
+        let lines: Vec<String> = t.iter().map(|x| format!("• {} ({} — {})", x.title, x.priority, x.status)).collect();
+        return format!("Here's what's on your task list ({}):\n\n{}", lines.len(), lines.join("\n"));
     }
     if matches!(cmd.as_str(), "/reminders" | "reminders" | "/memory" | "memories") {
         return learning::build_one_by_one_reminder_and_memory_list(db);
@@ -501,8 +503,10 @@ pub async fn handle_telegram_message_payload(
     }
 
     if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
-        send_telegram_chat_action(client, settings, &chat_id).await;
-        let reply = handle_incoming_text(db, settings, gateway, &chat_id, "telegram", text).await;
+        let (_, reply) = tokio::join!(
+            send_telegram_chat_action(client, settings, &chat_id),
+            handle_incoming_text(db, settings, gateway, &chat_id, "telegram", text)
+        );
         send_telegram_message(client, settings, &chat_id, &reply).await;
         return Some(reply);
     }

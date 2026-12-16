@@ -182,6 +182,15 @@ pub fn decide_approval(
             );
         }
     }
+    drop(conn);
+
+    // Feed real HITL approval/rejection outcome directly into Reinforcement Learning
+    crate::services::rl::apply_outcome_reward(
+        db,
+        "outbound_comms",
+        if dec == "APPROVED" { 1.0 } else { -0.75 },
+        &format!("hitl_{}", dec.to_lowercase()),
+    );
 
     get_approval(db, &cur.id)
 }

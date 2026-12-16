@@ -51,26 +51,26 @@ pub fn generate_daily_briefing(db: &Db) -> DailyBriefing {
 
     let mut parts = Vec::new();
     if !overdue.is_empty() {
-        parts.push(format!("Attention needed: {} overdue task(s).", overdue.len()));
+        parts.push(format!("{} task(s) are overdue and worth tackling first.", overdue.len()));
     }
     if !today_list.is_empty() {
-        parts.push(format!("You have {} task(s) scheduled today.", today_list.len()));
+        parts.push(format!("You have {} item(s) on today's schedule.", today_list.len()));
     }
     if !pending_approvals.is_empty() {
-        parts.push(format!("{} approval(s) await your decision.", pending_approvals.len()));
+        parts.push(format!("{} action(s) are paused waiting for your go-ahead.", pending_approvals.len()));
     }
     if parts.is_empty() {
-        parts.push("Your schedule is clear with zero overdue items.".to_string());
+        parts.push("Everything looks calm and clear today — nothing overdue on your plate.".to_string());
     }
 
     let mut advice = Vec::new();
     if !overdue.is_empty() {
-        advice.push(format!("Triage top overdue task first: {}", overdue[0].title));
+        advice.push(format!("Start by clearing your overdue task: \"{}\".", overdue[0].title));
     }
     if !pending_approvals.is_empty() {
-        advice.push("Review pending HITL approvals in `/api/approvals` or `/control-center`.".into());
+        advice.push("Take a quick look at your pending approvals whenever you're ready.".into());
     }
-    advice.push("Keep attendance >= 75% and advance top AI/ML career tasks daily.".into());
+    advice.push("Keep attendance above 75% and carve out time for your top AI/ML applications today.".into());
 
     DailyBriefing {
         generated_at: Utc::now().to_rfc3339(),

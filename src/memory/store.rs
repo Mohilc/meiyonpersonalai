@@ -423,8 +423,10 @@ impl MemoryStore {
         let q_terms: HashSet<String> = tokenize_terms(clean_q).into_iter().collect();
         let Ok(conn) = self.db.open() else { return Vec::new(); };
         let Ok(mut stmt) = conn.prepare(
-            "SELECT id, user_id, fact, category, importance, embedding, source_session_id, created_at, updated_at
-             FROM episodic_memories WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT 500;"
+            "SELECT e.id, e.user_id, e.fact, e.category, e.importance, e.embedding, e.source_session_id, e.created_at, e.updated_at, COALESCE(r.q_score, 0.5)
+             FROM episodic_memories e
+             LEFT JOIN rl_memory_scores r ON r.memory_id = e.id
+             WHERE e.user_id = ?1 ORDER BY e.updated_at DESC LIMIT 500;"
         ) else { return Vec::new(); };
 
         let Ok(rows) = stmt.query_map(params![uid], |r| {
@@ -438,12 +440,13 @@ impl MemoryStore {
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
+                r.get::<_, f64>(9)?,
             ))
         }) else { return Vec::new(); };
 
         let mut scored = Vec::new();
         for row in rows.filter_map(|r| r.ok()) {
-            let (id, row_uid, fact, category, importance, emb_str, src_sid, created_at, updated_at) = row;
+            let (id, row_uid, fact, category, importance, emb_str, src_sid, created_at, updated_at, rl_q) = row;
             let mem_vec: Vec<f32> = serde_json::from_str(&emb_str).unwrap_or_else(|_| embed_text(&fact));
             let cos = cosine_similarity(&q_vec, &mem_vec) as f64;
             let cos_eff = if !q_terms.is_empty() {
@@ -458,7 +461,9 @@ impl MemoryStore {
 
             let recency = recency_decay(&updated_at, 30.0);
             let norm_imp = (importance as f64 / 5.0).clamp(0.0, 1.0);
-            let score = ((0.65 * cos_eff + 0.20 * recency + 0.15 * norm_imp) * 10_000.0).round() / 10_000.0;
+            let rl_bonus = (rl_q - 0.5) * 0.08;
+            let raw_score = (0.65 * cos_eff + 0.20 * recency + 0.15 * norm_imp + rl_bonus).clamp(0.0, 1.0);
+            let score = (raw_score * 10_000.0).round() / 10_000.0;
 
             if score >= similarity_threshold && cos_eff >= min_cosine {
                 scored.push(ScoredEpisodicMemory {

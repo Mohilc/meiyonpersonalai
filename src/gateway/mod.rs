@@ -341,9 +341,30 @@ pub async fn execute_non_streaming(
 
             match res {
                 Ok(resp) if resp.status().is_success() => {
-                    let st = state.breakers.record_success(&breaker_key);
-                    state.metrics.set_circuit_state(&target.provider, st.as_code());
                     if let Ok(json_resp) = resp.json::<Value>().await {
+                        let has_content = json_resp
+                            .pointer("/choices/0/message/content")
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                        let has_tools_resp = json_resp
+                            .pointer("/choices/0/message/tool_calls")
+                            .and_then(|v| v.as_array())
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false);
+                        let has_emb = json_resp
+                            .get("data")
+                            .and_then(|v| v.as_array())
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false);
+                        if !has_content && !has_tools_resp && !has_emb {
+                            last_error = format!("Model '{}' returned empty completion", target.model);
+                            let st = state.breakers.record_failure(&breaker_key);
+                            state.metrics.set_circuit_state(&target.provider, st.as_code());
+                            break;
+                        }
+                        let st = state.breakers.record_success(&breaker_key);
+                        state.metrics.set_circuit_state(&target.provider, st.as_code());
                         let elapsed = start.elapsed();
                         let in_toks = json_resp.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64())
                             .unwrap_or_else(|| providers::estimate_tokens_from_text(&prompt_text_buf));
