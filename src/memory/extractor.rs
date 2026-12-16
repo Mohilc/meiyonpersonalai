@@ -269,6 +269,12 @@ impl MemoryExtractor {
         if raw_fact.is_empty() {
             return results;
         }
+        if crate::gateway::security::scan_text(&raw_fact).flagged
+            || crate::gateway::security::scan_text(clean_user).flagged
+        {
+            results.push(json!({"action": "BLOCKED", "reason": "Memory poisoning attempt blocked by security scanner"}));
+            return results;
+        }
 
         let (cat, imp, is_core, core_key) = infer_category_and_importance(&raw_fact, &intent_info.intent);
         if is_core && !core_key.is_empty() {

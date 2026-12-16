@@ -117,6 +117,13 @@ impl MemoryManager {
         key: &str,
         session_id: Option<&str>,
     ) -> Result<Value, String> {
+        let sec = crate::gateway::security::scan_text(fact);
+        if sec.flagged {
+            return Err(format!(
+                "Security Policy Violation: Memory write blocked due to injection patterns ({:?}).",
+                sec.matched_rules
+            ));
+        }
         if is_core {
             let ck = if key.trim().is_empty() { &fact[..fact.len().min(32)] } else { key };
             let rec = self.store.upsert_core_memory(user_id, ck, fact)?;

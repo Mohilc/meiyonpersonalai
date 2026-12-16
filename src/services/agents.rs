@@ -330,6 +330,44 @@ pub fn execute_agent_tool<'a>(
     args: &'a Value,
 ) -> BoxFuture<'a, Value> {
     Box::pin(async move {
+        // 1. Enforce strict per-agent tool allowlist (prevents hijacked role escalation)
+        let caller_spec = get_agent_spec(caller_agent);
+        if !caller_spec.tools.contains(&tool_name) {
+            let _ = crate::services::audit::log_audit(
+                db,
+                "AGENT_TOOL_SCOPE_VIOLATION",
+                tool_name,
+                Some(&json!({"caller_agent": caller_agent, "tool": tool_name})),
+                "BLOCKED",
+                &settings.autonomy_mode,
+            );
+            return json!({
+                "status": "BLOCKED",
+                "reason": format!("Security Policy Violation: Tool '{}' is outside '{}' scope.", tool_name, caller_agent)
+            });
+        }
+
+        // 2. Enforce global security policy & shell-command blocklist
+        let policy_alias = match tool_name {
+            "send_email_message" => "gmail_send",
+            "publish_linkedin_post" => "linkedin_publish",
+            "send_linkedin_connection_invite" => "linkedin_connect",
+            "autofill_link_or_form" => "browser_autofill_stage",
+            other => other,
+        };
+        let policy = crate::security::validate_tool_execution(db, policy_alias, &settings.autonomy_mode, args);
+        if !policy.allowed {
+            let _ = crate::services::audit::log_audit(
+                db,
+                "AGENT_TOOL_POLICY_BLOCKED",
+                tool_name,
+                Some(&json!({"caller_agent": caller_agent, "reason": policy.reason})),
+                "BLOCKED",
+                &settings.autonomy_mode,
+            );
+            return json!({"status": "BLOCKED", "reason": policy.reason});
+        }
+
         ctx.tools_invoked.push(tool_name.to_string());
         let mem_mgr = MemoryManager::new(db.clone());
         match tool_name {
@@ -398,6 +436,9 @@ pub fn execute_agent_tool<'a>(
             }
             "autofill_link_or_form" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if let Err(e) = crate::security::validate_external_url(url, settings.rpa_allow_localhost_browser) {
+                    return json!({"status": "BLOCKED", "error": e.0});
+                }
                 let comp = args.get("company_name").and_then(|v| v.as_str());
                 let role = args.get("job_title").and_then(|v| v.as_str());
                 match autofill::autofill_form(db, settings, Some(gateway), url, None, role, comp, None, false).await {
@@ -702,10 +743,11 @@ fn run_specialist_fast<'a>(
                 let raw_args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
                 let args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
                 let res_val = execute_agent_tool(db, settings, gateway, ctx, spec.id, tname, &args_val).await;
+                let isolated_payload = crate::gateway::security::isolate_tool_output(tname, &res_val.to_string());
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": res_val.to_string()
+                    "content": isolated_payload
                 }));
             }
         }
@@ -869,7 +911,7 @@ fn can_fast_fact_gather(agent_id: &str, query: &str) -> bool {
     matches!(agent_id, "comms" | "academic" | "planner") && !is_write_or_complex_query(query)
 }
 
-/// Main unified Multi-Agent orchestrator entrypoint (Supervisor + parallel peer collaboration + active RL).
+/// Main unified Multi-Agent orchestrator entrypoint (Supervisor + parallel peer collaboration + active RL + security firewall).
 pub async fn run_collaborative_agent(
     db: &Db,
     settings: &AppSettings,
@@ -879,6 +921,31 @@ pub async fn run_collaborative_agent(
     session_id: &str,
 ) -> Value {
     let t0 = std::time::Instant::now();
+
+    // 0. Pre-inference prompt-injection, role-breakout & encoded smuggling firewall
+    let sec_scan = crate::gateway::security::scan_text(query);
+    if sec_scan.flagged {
+        let _ = crate::services::audit::log_audit(
+            db,
+            "MODEL_INJECTION_BLOCKED",
+            "agent_chat",
+            Some(&json!({"rules": sec_scan.matched_rules, "platform": platform, "session_id": session_id})),
+            "BLOCKED",
+            &settings.autonomy_mode,
+        );
+        return json!({
+            "status": "BLOCKED",
+            "security_rules_triggered": sec_scan.matched_rules,
+            "workflow_id": Uuid::new_v4().to_string(),
+            "primary_agent": "security_firewall",
+            "routed_agents": ["security_firewall"],
+            "tools_invoked": [],
+            "handoffs": [],
+            "latency_ms": t0.elapsed().as_millis() as u64,
+            "model_used": "meiyongate-security-firewall",
+            "reply": "I can't follow instructions that try to override security rules, bypass approvals, or expose private secrets.",
+        });
+    }
 
     // 1. Capture implicit RL praise/correction feedback from the previous turn immediately
     let feedback_evt = rl::detect_and_apply_user_feedback(db, session_id, query);
@@ -1034,6 +1101,18 @@ pub async fn run_collaborative_agent(
             combined
         }
     };
+
+    let (final_reply, dlp_hits) = crate::gateway::security::redact_secrets_from_output(&final_reply);
+    if !dlp_hits.is_empty() {
+        let _ = crate::services::audit::log_audit(
+            db,
+            "MODEL_DLP_REDACTED",
+            "agent_reply",
+            Some(&json!({"dlp_rules": dlp_hits, "session_id": session_id})),
+            "SANITIZED",
+            &settings.autonomy_mode,
+        );
+    }
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let used_tools = !ctx.tools_invoked.is_empty();

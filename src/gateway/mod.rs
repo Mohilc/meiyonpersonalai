@@ -253,22 +253,28 @@ pub async fn execute_non_streaming(
     let start = Instant::now();
     state.budgets.check_quota(api_key).map_err(|v| format!("{:?}", v))?;
 
+    let is_internal_caller = api_key == "internal";
     let mut prompt_text_buf = String::new();
     if state.config.security.enabled {
         let block_mode = state.config.security.injection_mode != "sanitize";
-        for msg in &mut req.messages {
+        for (idx, msg) in req.messages.iter_mut().enumerate() {
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
             if let Some(txt) = extract_message_text(msg) {
                 prompt_text_buf.push_str(&txt);
                 prompt_text_buf.push('\n');
-                if role != "system" {
+                // External HTTP callers cannot smuggle instructions via role:"system" / "developer" / "tool".
+                // Internal orchestrator calls only bypass scanning their own trusted primary system prompt (idx == 0).
+                let should_scan = !is_internal_caller || idx > 0 || role != "system";
+                if should_scan {
                     let scan = security::scan_text(&txt);
                     if scan.flagged {
                         for r in &scan.matched_rules {
                             state.metrics.inc_injection_blocked(r);
                         }
-                        if block_mode {
+                        if block_mode && role == "user" {
                             return Err(format!("Blocked by MeiyonGate prompt-injection filter: {:?}", scan.matched_rules));
+                        } else if block_mode && !is_internal_caller {
+                            return Err(format!("Blocked by MeiyonGate system/role injection filter: {:?}", scan.matched_rules));
                         } else if let Some(obj) = msg.as_object_mut() {
                             obj.insert("content".to_string(), Value::String(scan.sanitized_text));
                         }
@@ -341,7 +347,21 @@ pub async fn execute_non_streaming(
 
             match res {
                 Ok(resp) if resp.status().is_success() => {
-                    if let Ok(json_resp) = resp.json::<Value>().await {
+                    if let Ok(mut json_resp) = resp.json::<Value>().await {
+                        // Outbound DLP: redact any leaked secrets/keys/tokens before returning or caching
+                        if let Some(content) = json_resp
+                            .pointer("/choices/0/message/content")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                        {
+                            let (redacted, dlp_hits) = security::redact_secrets_from_output(&content);
+                            if !dlp_hits.is_empty() {
+                                state.metrics.inc_injection_blocked("dlp_secret_redacted");
+                                if let Some(msg_obj) = json_resp.pointer_mut("/choices/0/message").and_then(|v| v.as_object_mut()) {
+                                    msg_obj.insert("content".to_string(), Value::String(redacted));
+                                }
+                            }
+                        }
                         let has_content = json_resp
                             .pointer("/choices/0/message/content")
                             .and_then(|v| v.as_str())
@@ -424,30 +444,29 @@ async fn chat_completions_handler(
     if state.config.security.enabled {
         let block_mode = state.config.security.injection_mode != "sanitize";
         for msg in &mut req.messages {
-            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+            let _role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
             if let Some(txt) = extract_message_text(msg) {
                 prompt_text_buf.push_str(&txt);
                 prompt_text_buf.push('\n');
-                if role != "system" {
-                    let scan = security::scan_text(&txt);
-                    if scan.flagged {
-                        for r in &scan.matched_rules {
-                            state.metrics.inc_injection_blocked(r);
-                        }
-                        if block_mode {
-                            state.metrics.inc_request(&req.model, "meiyongate-security", "400", "MISS");
-                            return (StatusCode::BAD_REQUEST, Json(json!({
-                                "error": {
-                                    "message": format!("Blocked by MeiyonGate prompt-injection filter: {:?}", scan.matched_rules),
-                                    "type": "prompt_injection_blocked",
-                                    "code": "security_policy_violation"
-                                }
-                            }))).into_response();
-                        } else {
-                            security_header = "sanitized";
-                            if let Some(obj) = msg.as_object_mut() {
-                                obj.insert("content".to_string(), Value::String(scan.sanitized_text));
+                // Scan all external HTTP caller messages regardless of claimed role (prevents system-role spoofing)
+                let scan = security::scan_text(&txt);
+                if scan.flagged {
+                    for r in &scan.matched_rules {
+                        state.metrics.inc_injection_blocked(r);
+                    }
+                    if block_mode {
+                        state.metrics.inc_request(&req.model, "meiyongate-security", "400", "MISS");
+                        return (StatusCode::BAD_REQUEST, Json(json!({
+                            "error": {
+                                "message": format!("Blocked by MeiyonGate prompt-injection filter: {:?}", scan.matched_rules),
+                                "type": "prompt_injection_blocked",
+                                "code": "security_policy_violation"
                             }
+                        }))).into_response();
+                    } else {
+                        security_header = "sanitized";
+                        if let Some(obj) = msg.as_object_mut() {
+                            obj.insert("content".to_string(), Value::String(scan.sanitized_text));
                         }
                     }
                 }
