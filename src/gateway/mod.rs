@@ -410,7 +410,7 @@ pub async fn execute_non_streaming(
                 Ok(resp) => {
                     let sc = resp.status().as_u16();
                     let err_txt = resp.text().await.unwrap_or_default();
-                    last_error = format!("HTTP {}: {}", sc, &err_txt[..err_txt.len().min(120)]);
+                    last_error = format!("HTTP {}: {}", sc, err_txt.chars().take(120).collect::<String>());
                     state.metrics.inc_request(&target.model, &target.provider, &sc.to_string(), "MISS");
                     if matches!(sc, 401 | 403 | 429) { continue; }
                     let st = state.breakers.record_failure(&breaker_key);

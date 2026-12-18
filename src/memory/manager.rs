@@ -125,7 +125,8 @@ impl MemoryManager {
             ));
         }
         if is_core {
-            let ck = if key.trim().is_empty() { &fact[..fact.len().min(32)] } else { key };
+            let auto_key: String;
+            let ck = if key.trim().is_empty() { auto_key = fact.chars().take(32).collect(); auto_key.as_str() } else { key };
             let rec = self.store.upsert_core_memory(user_id, ck, fact)?;
             return Ok(json!({"action": "ADD", "tier": "core", "memory": rec}));
         }

@@ -121,8 +121,11 @@ impl BudgetManager {
                 let k = r.key();
                 let st = r.value();
                 let rule = self.rule_for(k);
-                let label = if k.len() > 8 {
-                    format!("{}...{}", &k[..4], &k[k.len() - 4..])
+                let char_count = k.chars().count();
+                let label = if char_count > 8 {
+                    let prefix: String = k.chars().take(4).collect();
+                    let suffix: String = k.chars().skip(char_count - 4).collect();
+                    format!("{}...{}", prefix, suffix)
                 } else {
                     k.clone()
                 };

@@ -863,7 +863,10 @@ pub async fn send_email(
                     body
                 );
                 let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_mime.as_bytes());
-                let client = reqwest::Client::new();
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(12))
+                    .build()
+                    .unwrap_or_default();
                 if let Ok(resp) = client
                     .post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send")
                     .bearer_auth(&tok)

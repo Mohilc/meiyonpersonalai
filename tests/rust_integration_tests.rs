@@ -891,3 +891,172 @@ async fn test_adversarial_model_security_firewall_dlp_and_tool_scope() {
     assert!(iso.contains("[REDACTED_SECRET]"));
     assert!(!iso.contains("AbCdEfGhIjKlMnOpQrStUvWxYz1234"));
 }
+
+#[tokio::test]
+async fn test_utf8_safety_rag_sql_and_agent_handoff_persistence() {
+    let h = setup_test_server().await;
+
+    // 1. UTF-8 multi-byte / emoji (>240 bytes) safety across Memory & BudgetManager masking
+    h.state
+        .gateway
+        .budgets
+        .record_usage("🚀🔥🇮🇳₹—secret-unicode-api-key-🎯✨", 10, 20, 0.01);
+    let snaps = h.state.gateway.budgets.snapshot();
+    assert!(!snaps.is_empty());
+    assert!(snaps[0].key_label.contains("..."));
+
+    let mm = MemoryManager::new(h.state.db.clone());
+    let emoji_chunk = "🚀🇮🇳₹—DeepAI•Telemetry✅ ".repeat(14); // > 400 UTF-8 bytes
+    for i in 1..=16 {
+        mm.process_turn(
+            "utf8_user",
+            "utf8_sess",
+            &format!("Remember turn {}: {}", i, emoji_chunk),
+            &format!("Saved constraint {}: {}", i, emoji_chunk),
+            true,
+            false,
+        );
+    }
+    let summary = mm.store.get_session_summary("utf8_user", "utf8_sess");
+    assert!(!summary.summary.is_empty());
+
+    let core_utf8 = h
+        .client
+        .post(format!("{}/api/memory", h.base_url))
+        .json(&json!({
+            "user_id": "utf8_user",
+            "fact": format!("🚀🔥🇮🇳₹—CoreRule—{}", emoji_chunk),
+            "key": "",
+            "is_core": true,
+            "session_id": "utf8_sess"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(core_utf8.status().as_u16(), 201);
+
+    // 2. rag_jev::retrieve_rag_context indexes job_listings, reminders (inc. NULL), & linkedin_interactions (inc. NULL sender_name)
+    let job = meiyon::services::career::create_or_update_job(
+        &h.state.db,
+        &meiyon::models::JobListingCreate {
+            title: "QuantumLattice77 AI/ML Engineer".into(),
+            company: "LatticeWorks".into(),
+            location: "Bengaluru, India".into(),
+            is_remote: true,
+            job_type: "FULL_TIME".into(),
+            source_url: "https://boards.greenhouse.io/latticeworks/jobs/777".into(),
+            source_name: "Greenhouse".into(),
+            description: "QuantumLattice77 role requiring Rust, Python, and PyTorch.".into(),
+            salary_info: None,
+            application_deadline: None,
+        },
+    )
+    .unwrap();
+
+    let parent_task = meiyon::services::tasks::create_task(
+        &h.state.db,
+        &meiyon::models::TaskCreate {
+            title: "QuantumLattice77 Follow-Up Parent".into(),
+            description: None,
+            due_date: None,
+            priority: "P2_HIGH".into(),
+            category: "CAREER".into(),
+            source: "TEST".into(),
+            related_entity_type: None,
+            related_entity_id: None,
+            recurrence: None,
+            is_confirmed: true,
+            reminder_minutes_before: None,
+        },
+    )
+    .unwrap();
+
+    let rem = meiyon::services::reminders::create_reminder(
+        &h.state.db,
+        &meiyon::models::ReminderCreate {
+            task_id: parent_task.id.clone(),
+            remind_at: "2026-12-30T10:00:00Z".into(),
+            channel: "DASHBOARD".into(),
+            delivery_message: Some("QuantumLattice77 follow-up reminder".into()),
+        },
+    )
+    .unwrap();
+
+    let li_id = Uuid::new_v4().to_string();
+    let null_rem_id = Uuid::new_v4().to_string();
+    {
+        let conn = h.state.db.open().unwrap();
+        conn.execute(
+            "INSERT INTO linkedin_interactions (id, interaction_type, sender_name, sender_title, company, content, status, created_at)
+             VALUES (?1, 'MESSAGE', NULL, 'Tech Recruiter', 'LatticeWorks', 'QuantumLattice77 interview invite', 'UNREAD', ?2);",
+            rusqlite::params![li_id, "2026-12-17T10:00:00Z"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reminders (id, task_id, remind_at, status, channel, delivery_message, created_at)
+             VALUES (?1, ?2, '2026-12-31T10:00:00Z', 'SCHEDULED', 'DASHBOARD', NULL, ?3);",
+            rusqlite::params![null_rem_id, parent_task.id, "2026-12-17T10:00:00Z"],
+        )
+        .unwrap();
+    }
+
+    let cites = meiyon::services::rag_jev::retrieve_rag_context(&h.state.db, "QuantumLattice77", 15, None, 0.01);
+    assert!(cites.iter().any(|c| c.id == job.id), "Expected job_listings row in RAG results");
+    assert!(cites.iter().any(|c| c.id == rem.id), "Expected reminders row in RAG results");
+    assert!(cites.iter().any(|c| c.id == li_id), "Expected linkedin_interactions row in RAG results");
+
+    let rem_cites = meiyon::services::rag_jev::retrieve_rag_context(&h.state.db, "Reminder", 15, None, 0.01);
+    assert!(
+        rem_cites.iter().any(|c| c.id == null_rem_id),
+        "Expected NULL delivery_message reminder COALESCE fallback in RAG results"
+    );
+
+    // 3. agent_handoffs & agent_interactions persist cleanly and surface in get_network_status
+    let cfg = h.state.settings.read().unwrap().clone();
+    let mut ctx = meiyon::services::agents::WorkflowRunCtx::new("handoff_sess", "api", "supervisor");
+    let handoff_out = meiyon::services::agents::execute_agent_tool(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        &mut ctx,
+        "supervisor",
+        "ask_agent_for_help",
+        &json!({
+            "target_agent": "planner",
+            "task_or_question": "List pending tasks",
+            "reason": "Regression test handoff"
+        }),
+    )
+    .await;
+    assert_eq!(handoff_out["status"], "SUCCESS", "Expected SUCCESS from ask_agent_for_help: {:?}", handoff_out);
+
+    let net = meiyon::services::agents::get_network_status(&h.state.db);
+    let handoffs = net["recent_handoffs"].as_array().unwrap();
+    assert!(
+        handoffs
+            .iter()
+            .any(|x| x["caller_agent"] == "supervisor" && x["callee_agent"] == "planner" && x["status"] == "COMPLETED"),
+        "Expected persisted agent_handoffs row in get_network_status: {:?}",
+        net
+    );
+
+    let chat_res = h
+        .client
+        .post(format!("{}/api/communication/agent/chat", h.base_url))
+        .json(&json!({"message": "check my pending tasks", "platform": "api", "session_id": "handoff_sess"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_res.status().as_u16(), 200);
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let interaction_count: i64 = {
+        let conn = h.state.db.open().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM agent_interactions WHERE session_id = 'handoff_sess';",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(interaction_count >= 1, "Expected persisted agent_interactions row");
+}

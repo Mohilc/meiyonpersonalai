@@ -552,6 +552,19 @@ CREATE TABLE IF NOT EXISTS rpa_credentials_vault (
     updated_at TEXT NOT NULL,
     UNIQUE (provider, account_label)
 );
+
+CREATE TABLE IF NOT EXISTS agent_interactions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    user_message TEXT NOT NULL,
+    assistant_response TEXT NOT NULL,
+    tools_invoked TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_interactions_session
+    ON agent_interactions (session_id, created_at DESC);
 "#;
 
 fn seed_defaults(conn: &Connection, autonomy_mode: &str) -> rusqlite::Result<()> {

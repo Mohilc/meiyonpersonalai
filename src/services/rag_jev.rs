@@ -130,7 +130,7 @@ fn collect_rag_corpus(db: &Db, limit_per_source: usize) -> Vec<RagDoc> {
 
     if let Ok(conn) = db.open() {
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, interaction_type, sender_name, COALESCE(sender_title,''), COALESCE(company,''), content, COALESCE(profile_url,'')
+            "SELECT id, interaction_type, COALESCE(sender_name,''), COALESCE(sender_title,''), COALESCE(company,''), content, COALESCE(profile_url,'')
              FROM linkedin_interactions ORDER BY created_at DESC LIMIT ?1;",
         ) {
             if let Ok(rows) = stmt.query_map(params_i64(limit_per_source), |r| {
@@ -187,7 +187,7 @@ fn collect_rag_corpus(db: &Db, limit_per_source: usize) -> Vec<RagDoc> {
         }
 
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, delivery_message, remind_at, status FROM reminders ORDER BY remind_at DESC LIMIT ?1;",
+            "SELECT id, COALESCE(delivery_message, 'Reminder'), remind_at, status FROM reminders ORDER BY remind_at DESC LIMIT ?1;",
         ) {
             if let Ok(rows) = stmt.query_map(params_i64(limit_per_source), |r| {
                 Ok((
@@ -212,7 +212,7 @@ fn collect_rag_corpus(db: &Db, limit_per_source: usize) -> Vec<RagDoc> {
         }
 
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, title, company, source_url, verification_status, fraud_flags FROM jobs ORDER BY created_at DESC LIMIT ?1;",
+            "SELECT id, title, company, source_url, verification_status, COALESCE(verification_report, '') FROM job_listings ORDER BY created_at DESC LIMIT ?1;",
         ) {
             if let Ok(rows) = stmt.query_map(params_i64(limit_per_source), |r| {
                 Ok((

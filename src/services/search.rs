@@ -10,7 +10,7 @@ const FREE_WEBMAIL: &[&str] = &["gmail.com", "yahoo.com", "outlook.com", "hotmai
 
 pub async fn search_google(settings: &AppSettings, query: &str, num: usize) -> Value {
     if !settings.serpapi_api_key.trim().is_empty() {
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).build().unwrap_or_default();
         if let Ok(resp) = client
             .get("https://serpapi.com/search.json")
             .query(&[
@@ -86,7 +86,7 @@ pub async fn search_and_summarize(settings: &AppSettings, query: &str, max_resul
         let t = it.get("title").and_then(|v| v.as_str()).unwrap_or("");
         let l = it.get("link").and_then(|v| v.as_str()).unwrap_or("");
         let s = it.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
-        lines.push(format!("{}. {} ({})\n   {}", idx + 1, t, l, &s[..s.len().min(180)]));
+        lines.push(format!("{}. {} ({})\n   {}", idx + 1, t, l, s.chars().take(180).collect::<String>()));
     }
     lines.join("\n")
 }

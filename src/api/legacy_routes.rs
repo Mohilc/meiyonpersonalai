@@ -671,7 +671,7 @@ async fn telegram_webhook(
                 .into_response();
         }
     }
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).build().unwrap_or_default();
     let reply = if let Some(msg) = update.get("message") {
         bots::handle_telegram_message_payload(&http, &st.db, &cfg, &st.gateway, msg).await
     } else {

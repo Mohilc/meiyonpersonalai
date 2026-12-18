@@ -186,7 +186,7 @@ pub fn get_network_status(db: &Db) -> Value {
     let mut recent_handoffs = Vec::new();
     if let Ok(conn) = db.open() {
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, workflow_id, caller_agent, callee_agent, reason, status, depth, latency_ms, created_at
+            "SELECT id, workflow_id, from_agent, to_agent, reason, status, 0 AS depth, elapsed_ms, created_at
              FROM agent_handoffs ORDER BY created_at DESC LIMIT 15;",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
@@ -198,7 +198,7 @@ pub fn get_network_status(db: &Db) -> Value {
                     "reason": r.get::<_, String>(4)?,
                     "status": r.get::<_, String>(5)?,
                     "depth": r.get::<_, i64>(6)?,
-                    "latency_ms": r.get::<_, i64>(7)?,
+                    "latency_ms": r.get::<_, f64>(7)?.round() as i64,
                     "created_at": r.get::<_, String>(8)?,
                 }))
             }) {
@@ -237,13 +237,13 @@ fn log_handoff_db(
     query: &str,
     summary: &str,
     status: &str,
-    depth: usize,
+    _depth: usize,
     latency_ms: i64,
 ) {
     let Ok(conn) = db.open() else { return; };
     let _ = conn.execute(
-        "INSERT INTO agent_handoffs (id, workflow_id, caller_agent, callee_agent, reason, query_excerpt, response_excerpt, status, depth, latency_ms, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
+        "INSERT INTO agent_handoffs (id, workflow_id, from_agent, to_agent, reason, task_summary, result_preview, status, elapsed_ms, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
         params![
             Uuid::new_v4().to_string(),
             workflow_id,
@@ -253,7 +253,6 @@ fn log_handoff_db(
             query.chars().take(240).collect::<String>(),
             summary.chars().take(300).collect::<String>(),
             status,
-            depth as i64,
             latency_ms,
             Utc::now().to_rfc3339(),
         ],

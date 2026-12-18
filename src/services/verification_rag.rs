@@ -445,7 +445,10 @@ pub async fn sync_reference_documents(
         && !settings.gmail_oauth_access_token.trim().is_empty()
     {
         // Attempt official Google Drive REST v3 listing if OAuth access token is configured
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+            .unwrap_or_default();
         let list_url = format!(
             "https://www.googleapis.com/drive/v3/files?q='{}'+in+parents+and+trashed=false&fields=files(id,name,mimeType,modifiedTime)",
             target_folder

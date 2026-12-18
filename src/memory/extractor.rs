@@ -222,7 +222,7 @@ impl MemoryExtractor {
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
-            .map(|t| format!("{}: {}", t.role, &t.content[..t.content.len().min(220)]))
+            .map(|t| format!("{}: {}", t.role, t.content.chars().take(220).collect::<String>()))
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -257,7 +257,7 @@ impl MemoryExtractor {
             if ["completed", "deployed", "created", "scheduled", "submitted"].iter().any(|k| low_a.contains(k))
                 && ["deploy", "submit", "create", "finish", "complete", "fix"].iter().any(|k| low_u.contains(k))
             {
-                let fact_out = format!("User completed task request: {}.", &clean_user[..clean_user.len().min(120)]);
+                let fact_out = format!("User completed task request: {}.", clean_user.chars().take(120).collect::<String>());
                 if let Ok(added) = self.store.add_episodic_memory(user_id, &fact_out, "task_outcome", 3, Some(session_id)) {
                     results.push(json!({"action": "ADD", "tier": "episodic", "memory": added}));
                 }
@@ -368,9 +368,9 @@ impl MemoryExtractor {
             }
             let low = text.to_lowercase();
             if m.role.eq_ignore_ascii_case("user") && (salient.iter().any(|k| low.contains(k)) || text.split_whitespace().count() >= 4) {
-                push_line(&format!("- User noted: {}", &text[..text.len().min(160)]));
+                push_line(&format!("- User noted: {}", text.chars().take(160).collect::<String>()));
             } else if m.role.eq_ignore_ascii_case("assistant") && ["saved", "confirmed", "scheduled", "constraint", "updated"].iter().any(|k| low.contains(k)) {
-                push_line(&format!("- Assistant: {}", &text[..text.len().min(130)]));
+                push_line(&format!("- Assistant: {}", text.chars().take(130).collect::<String>()));
             }
         }
 
