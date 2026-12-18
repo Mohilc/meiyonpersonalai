@@ -243,6 +243,72 @@ async fn embeddings_handler(
     .into_response()
 }
 
+async fn normalize_input_audio_messages(messages: &mut [Value]) {
+    let has_audio = messages.iter().any(|msg| {
+        msg.get("content")
+            .and_then(|v| v.as_array())
+            .map(|parts| parts.iter().any(|p| p.get("input_audio").is_some() || p.get("type").and_then(|t| t.as_str()) == Some("input_audio")))
+            .unwrap_or(false)
+    });
+    if !has_audio {
+        return;
+    }
+
+    use base64::Engine as _;
+    let settings = crate::config::AppSettings::from_env();
+    for msg in messages.iter_mut() {
+        let Some(parts) = msg.get("content").and_then(|v| v.as_array()).cloned() else {
+            continue;
+        };
+        let mut new_parts: Vec<Value> = Vec::with_capacity(parts.len());
+        let mut changed = false;
+        for part in parts {
+            let is_audio = part.get("input_audio").is_some()
+                || part.get("type").and_then(|t| t.as_str()) == Some("input_audio");
+            if !is_audio {
+                new_parts.push(part);
+                continue;
+            }
+            let b64 = part.pointer("/input_audio/data").and_then(|v| v.as_str()).unwrap_or("");
+            let fmt = part.pointer("/input_audio/format").and_then(|v| v.as_str()).unwrap_or("ogg");
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                let fname = format!("gateway_voice.{}", fmt);
+                let asr = crate::services::multimodal::transcribe_audio_stateless(
+                    &settings,
+                    &bytes,
+                    None,
+                    Some(&fname),
+                    None,
+                )
+                .await;
+                if asr.get("status").and_then(|v| v.as_str()) == Some("SUCCESS") {
+                    let transcript = asr.get("transcript").and_then(|v| v.as_str()).unwrap_or("");
+                    let lang_name = asr.get("language_name").and_then(|v| v.as_str()).unwrap_or("Auto");
+                    let lang_code = asr.get("detected_language").and_then(|v| v.as_str()).unwrap_or("auto");
+                    new_parts.push(json!({
+                        "type": "text",
+                        "text": format!("[Voice audio transcript ({} / {}): {}]", lang_name, lang_code, transcript)
+                    }));
+                    changed = true;
+                    continue;
+                }
+            }
+            new_parts.push(part);
+        }
+        if changed {
+            if let Some(obj) = msg.as_object_mut() {
+                if new_parts.len() == 1 {
+                    if let Some(t) = new_parts[0].get("text").and_then(|v| v.as_str()) {
+                        obj.insert("content".into(), Value::String(t.to_string()));
+                        continue;
+                    }
+                }
+                obj.insert("content".into(), Value::Array(new_parts));
+            }
+        }
+    }
+}
+
 pub async fn execute_non_streaming(
     state: &GatewayState,
     api_key: &str,
@@ -252,6 +318,7 @@ pub async fn execute_non_streaming(
 ) -> Result<Value, String> {
     let start = Instant::now();
     state.budgets.check_quota(api_key).map_err(|v| format!("{:?}", v))?;
+    normalize_input_audio_messages(&mut req.messages).await;
 
     let is_internal_caller = api_key == "internal";
     let mut prompt_text_buf = String::new();

@@ -55,13 +55,18 @@ pub struct AppSettings {
     pub nvidia_ocr_model: String,
     pub nvidia_ocr_url: String,
 
-    // Gemini / Whisper Voice & Vision
+    // Gemini / Whisper / Groq / OpenAI / NVIDIA Voice & Vision
     pub gemini_api_key: String,
     pub gemini_vision_model: String,
     pub gemini_audio_model: String,
     pub whisper_api_url: String,
     pub whisper_api_key: String,
     pub whisper_model: String,
+    pub groq_api_key: String,
+    pub groq_whisper_model: String,
+    pub openai_api_key: String,
+    pub openai_whisper_model: String,
+    pub nvidia_audio_model: String,
 
     // Fine-tuned / Gateway
     pub fine_tuned_model_enabled: bool,
@@ -262,11 +267,16 @@ impl AppSettings {
             nvidia_ocr_url: env_str("NVIDIA_OCR_URL", "https://ai.api.nvidia.com/v1/cv/nvidia/nemotron-ocr-v2"),
 
             gemini_api_key: env_str("GEMINI_API_KEY", ""),
-            gemini_vision_model: env_str("GEMINI_VISION_MODEL", "gemini-3.8-flash"),
-            gemini_audio_model: env_str("GEMINI_AUDIO_MODEL", "gemini-3.5-transcribe"),
+            gemini_vision_model: env_str("GEMINI_VISION_MODEL", "gemini-2.5-flash"),
+            gemini_audio_model: env_str("GEMINI_AUDIO_MODEL", "gemini-2.5-flash"),
             whisper_api_url: env_str("WHISPER_API_URL", ""),
             whisper_api_key: env_str("WHISPER_API_KEY", ""),
             whisper_model: env_str("WHISPER_MODEL", "whisper-large-v3"),
+            groq_api_key: env_str("GROQ_API_KEY", ""),
+            groq_whisper_model: env_str("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo"),
+            openai_api_key: env_str("OPENAI_API_KEY", ""),
+            openai_whisper_model: env_str("OPENAI_WHISPER_MODEL", "whisper-1"),
+            nvidia_audio_model: env_str("NVIDIA_AUDIO_MODEL", ""),
 
             fine_tuned_model_enabled: env_bool("FINE_TUNED_MODEL_ENABLED", false),
             fine_tuned_model_url: env_str("FINE_TUNED_MODEL_URL", "http://localhost:11434/v1"),

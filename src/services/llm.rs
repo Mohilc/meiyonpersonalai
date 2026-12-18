@@ -3,7 +3,7 @@
 use crate::config::AppSettings;
 use crate::db::Db;
 use crate::gateway::GatewayState;
-use crate::services::{academic, profile};
+use crate::services::{academic, language, profile};
 use serde_json::{json, Value};
 
 pub async fn generate_completion(
@@ -74,6 +74,18 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
         "Good evening"
     };
 
+    let detected = language::detect_language(prompt, None);
+    if !detected.is_english {
+        return language::localize_offline_greeting(
+            &detected,
+            &name,
+            &format!(
+                "Got it, {}. Tell me what you'd like handled — Gmail, LinkedIn, tasks, reminders, or job search — and I'll jump right on it.",
+                name
+            ),
+        );
+    }
+
     if [
         "thank", "thanks", "ty", "awesome", "perfect", "great job", "nice", "cool",
     ]
@@ -85,6 +97,18 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
             name
         );
     }
+    let detected = language::detect_language(prompt, None);
+    if !detected.is_english {
+        return language::localize_offline_greeting(
+            &detected,
+            &name,
+            &format!(
+                "Got it, {}. Tell me what you'd like handled — Gmail, LinkedIn, tasks, reminders, or job search — and I'll jump right on it.",
+                name
+            ),
+        );
+    }
+
     if [
         "who are you", "what can you do", "help me", "introduce yourself",
     ]
@@ -96,6 +120,18 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
             name
         );
     }
+    let detected = language::detect_language(prompt, None);
+    if !detected.is_english {
+        return language::localize_offline_greeting(
+            &detected,
+            &name,
+            &format!(
+                "Got it, {}. Tell me what you'd like handled — Gmail, LinkedIn, tasks, reminders, or job search — and I'll jump right on it.",
+                name
+            ),
+        );
+    }
+
     if [
         "hi", "hello", "hey", "good morning", "good afternoon", "good evening", "how are you", "what's up", "whats up", "yo",
     ]
@@ -107,6 +143,18 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
             day_greeting, name
         );
     }
+    let detected = language::detect_language(prompt, None);
+    if !detected.is_english {
+        return language::localize_offline_greeting(
+            &detected,
+            &name,
+            &format!(
+                "Got it, {}. Tell me what you'd like handled — Gmail, LinkedIn, tasks, reminders, or job search — and I'll jump right on it.",
+                name
+            ),
+        );
+    }
+
     if ["attendance", "absent", "present", "subject"]
         .iter()
         .any(|w| low.contains(w))
@@ -123,6 +171,18 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
             name, sum.overall_percentage, sum.total_attended, sum.total_classes
         );
     }
+    let detected = language::detect_language(prompt, None);
+    if !detected.is_english {
+        return language::localize_offline_greeting(
+            &detected,
+            &name,
+            &format!(
+                "Got it, {}. Tell me what you'd like handled — Gmail, LinkedIn, tasks, reminders, or job search — and I'll jump right on it.",
+                name
+            ),
+        );
+    }
+
     if ["internship", "job", "career", "resume", "placement", "ai/ml"]
         .iter()
         .any(|w| low.contains(w))

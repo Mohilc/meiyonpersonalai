@@ -6,6 +6,8 @@ pub mod bots;
 pub mod briefing;
 pub mod career;
 pub mod communication;
+pub mod datasets;
+pub mod language;
 pub mod learning;
 pub mod llm;
 pub mod multimodal;

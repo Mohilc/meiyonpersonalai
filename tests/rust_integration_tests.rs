@@ -1060,3 +1060,269 @@ async fn test_utf8_safety_rag_sql_and_agent_handoff_persistence() {
     };
     assert!(interaction_count >= 1, "Expected persisted agent_interactions row");
 }
+
+#[tokio::test]
+async fn test_voice_recognition_and_universal_language_support() {
+    let h = setup_test_server().await;
+
+    // 1. Multilingual detection across world scripts, romanized dialects & explicit reply-language switch
+    assert_eq!(meiyon::services::language::detect_language("मेरा ईमेल चेक करो", None).code, "hi");
+    assert_eq!(meiyon::services::language::detect_language("എന്റെ അറ്റൻഡൻസ് എത്രയുണ്ട്?", None).code, "ml");
+    assert_eq!(meiyon::services::language::detect_language("என் பணிகள் என்ன?", None).code, "ta");
+    assert_eq!(meiyon::services::language::detect_language("تحقق من بريدي الإلكتروني", None).code, "ar");
+    assert_eq!(meiyon::services::language::detect_language("Hola, recuerda mis tareas por favor", None).code, "es");
+    assert_eq!(meiyon::services::language::detect_language("Bonjour, vérifie mes tâches demain", None).code, "fr");
+    assert_eq!(meiyon::services::language::detect_language("メールを確認してください", None).code, "ja");
+    assert_eq!(meiyon::services::language::detect_language("내 이메일 확인해줘", None).code, "ko");
+    assert_eq!(meiyon::services::language::detect_language("请检查我的邮件", None).code, "zh");
+    assert_eq!(meiyon::services::language::detect_language("Проверь мою почту", None).code, "ru");
+    assert_eq!(meiyon::services::language::detect_language("mera email aur tasks batao", None).code, "hi");
+    assert_eq!(meiyon::services::language::detect_language("ente attendance nokku", None).code, "ml");
+
+    let sw = meiyon::services::language::requested_reply_language("check my emails and reply in Malayalam").unwrap();
+    assert_eq!(sw.code, "ml");
+    assert!(meiyon::services::language::requested_reply_language("within English test").is_none());
+
+    // 2. Multilingual agent routing & memory triggers
+    let hi_agents = meiyon::services::agents::classify_target_agents("मेरा ईमेल और टास्क देखो");
+    assert!(hi_agents.contains(&"comms"));
+    assert!(hi_agents.contains(&"planner"));
+
+    let ml_agents = meiyon::services::agents::classify_target_agents("എന്റെ അറ്റൻഡൻസ് നോക്കൂ");
+    assert!(ml_agents.contains(&"academic"));
+
+    let mem_hi = meiyon::memory::extractor::detect_memory_intent("याद रखना कि: मेरी प्राथमिक भाषा Rust है");
+    assert_eq!(mem_hi.intent, "EXPLICIT_SAVE");
+    assert!(mem_hi.sync_required);
+
+    let mem_es = meiyon::memory::extractor::detect_memory_intent("Recuerda que: mi framework favorito es Rust");
+    assert_eq!(mem_es.intent, "EXPLICIT_SAVE");
+
+    // 3. Language detect REST endpoint
+    let lang_api: Value = h
+        .client
+        .post(format!("{}/api/communication/language/detect", h.base_url))
+        .json(&json!({"text": "എന്റെ ജോലി അപേക്ഷകൾ കാണിക്കുക"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lang_api["language"]["code"], "ml");
+    assert!(lang_api["routed_agents"].as_array().unwrap().contains(&json!("career")));
+
+    // 4. Mobile & Telegram audio MIME normalization
+    assert_eq!(meiyon::services::multimodal::normalize_audio_mime(Some("clip.amr"), None), "audio/amr");
+    assert_eq!(meiyon::services::multimodal::normalize_audio_mime(Some("note.3gp"), None), "audio/3gpp");
+
+    // 5. Offline localized fallback greeting on non-English chat
+    let hi_chat: Value = h
+        .client
+        .post(format!("{}/api/communication/agent/chat", h.base_url))
+        .json(&json!({"message": "नमस्ते", "platform": "telegram", "session_id": "lang_hi_1"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hi_chat["detected_language"], "hi");
+    assert!(hi_chat["reply"].as_str().unwrap().contains("नमस्ते"));
+
+    // 6. Local Whisper ASR mock server -> voice/recognize, voice/chat & multimodal/chat (audio)
+    let mock_router = axum::Router::new().route(
+        "/audio/transcriptions",
+        axum::routing::post(|| async {
+            axum::Json(json!({
+                "text": "मेरा ईमेल और टास्क चेक करो",
+                "language": "hindi"
+            }))
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+    {
+        let mut s = h.state.settings.write().unwrap();
+        s.whisper_api_url = format!("http://{}", mock_addr);
+        s.whisper_api_key = "test-whisper-key".into();
+    }
+
+    // 6a. JSON audio_base64 to /api/communication/voice/chat
+    let b64_audio = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"OggS-dummy-hindi-voice-payload");
+    let vchat: Value = h
+        .client
+        .post(format!("{}/api/communication/voice/chat", h.base_url))
+        .json(&json!({
+            "audio_base64": b64_audio,
+            "mime_type": "audio/ogg",
+            "filename": "voice_hi.ogg",
+            "session_id": "voice_hi_sess"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vchat["status"], "SUCCESS");
+    assert_eq!(vchat["detected_language"], "hi");
+    assert_eq!(vchat["language_name"], "Hindi");
+    assert_eq!(vchat["transcript"], "मेरा ईमेल और टास्क चेक करो");
+    assert!(vchat["agent"]["routed_agents"].as_array().unwrap().contains(&json!("comms")));
+    assert!(vchat["agent"]["routed_agents"].as_array().unwrap().contains(&json!("planner")));
+
+    // 6b. Multipart upload to /api/communication/voice/recognize with chat=true
+    let part = reqwest::multipart::Part::bytes(b"OggS-dummy-voice".to_vec())
+        .file_name("msg.ogg")
+        .mime_str("audio/ogg")
+        .unwrap();
+    let form = reqwest::multipart::Form::new()
+        .text("chat", "true")
+        .part("file", part);
+    let vrec: Value = h
+        .client
+        .post(format!("{}/api/communication/voice/recognize", h.base_url))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vrec["status"], "SUCCESS");
+    assert_eq!(vrec["detected_language"], "hi");
+    assert!(vrec["reply"].as_str().unwrap().len() > 5);
+
+    // 6c. Multipart audio upload to /api/communication/agent/chat/multimodal
+    let mpart = reqwest::multipart::Part::bytes(b"RIFF-dummy-wav".to_vec())
+        .file_name("clip.wav")
+        .mime_str("audio/wav")
+        .unwrap();
+    let mform = reqwest::multipart::Form::new().part("audio", mpart);
+    let mchat: Value = h
+        .client
+        .post(format!("{}/api/communication/agent/chat/multimodal", h.base_url))
+        .multipart(mform)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mchat["kind"], "audio");
+    assert_eq!(mchat["asr"]["status"], "SUCCESS");
+    assert_eq!(mchat["agent"]["status"], "SUCCESS");
+
+    // 7. WhatsApp webhook handles empty body + failed media download with clear error (never silent empty greeting)
+    {
+        let mut s = h.state.settings.write().unwrap();
+        s.whatsapp_allowed_number = "+919876543210".into();
+    }
+    let cfg = h.state.settings.read().unwrap().clone();
+    let wa_err = meiyon::services::bots::handle_whatsapp_webhook(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        "whatsapp:+919876543210",
+        "",
+        Some("http://127.0.0.1:1/unreachable.ogg"),
+        Some("audio/ogg"),
+    )
+    .await;
+    assert!(wa_err.contains("Could not process your WhatsApp"));
+}
+
+#[tokio::test]
+async fn test_awesome_public_datasets_training_pipeline() {
+    let h = setup_test_server().await;
+
+    // 1. Live README.rst parser handles category headers & dataset links cleanly
+    let sample_rst = "NaturalLanguage\n---------------\n* |OK_ICON| `ART (Audio Reasoning Tasks) - Audio benchmark <https://huggingface.co/datasets/amu-cai/ART>`_\nMachineLearning\n---------------\n* |OK_ICON| `What Agents Pick - Tool choices <https://github.com/nmbrthirteen/what-agents-pick-data>`_\n";
+    let parsed = meiyon::services::datasets::parse_awesome_readme_entries(sample_rst);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].category, "NaturalLanguage");
+    assert_eq!(parsed[0].meiyon_skill, "voice_reasoning");
+    assert_eq!(parsed[1].category, "MachineLearning");
+    assert_eq!(parsed[1].meiyon_skill, "agent_tool_selection");
+
+    // 2. Catalog endpoint lists awesome-public-datasets entries cleanly
+    let catalog: Value = h
+        .client
+        .get(format!("{}/api/training/awesome-datasets?category=NaturalLanguage", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog["source_repo"], "https://github.com/awesomedata/awesome-public-datasets");
+    assert!(catalog["returned_count"].as_u64().unwrap() >= 5);
+
+    // 3. Training ingest & export generates all SFT splits + RL DPO/GRPO + manifest safely
+    let ingest: Value = h
+        .client
+        .post(format!("{}/api/training/ingest-awesome", h.base_url))
+        .json(&json!({"live_fetch": false, "max_per_source": 10}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ingest["status"], "EXPORTED");
+    assert!(ingest["total_samples"].as_u64().unwrap() >= 20);
+    assert!(ingest["train_split_count"].as_u64().unwrap() >= 15);
+    assert!(ingest["val_split_count"].as_u64().unwrap() >= 2);
+    assert!(ingest["dpo_pair_count"].as_u64().unwrap() >= 4);
+    let langs = ingest["languages_covered"].as_array().unwrap();
+    assert!(langs.contains(&json!("hi")));
+    assert!(langs.contains(&json!("ml")));
+    assert!(langs.contains(&json!("es")));
+
+    // 4. Streaming & status endpoints work across formats and keep security training inputs intact
+    let train_ds: Value = h
+        .client
+        .get(format!("{}/api/training/dataset?format=train&limit=50", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(train_ds["format"], "train");
+    let train_records = train_ds["records"].as_array().unwrap();
+    assert!(!train_records.is_empty());
+    assert!(train_records[0]["text"].as_str().unwrap().contains("<|start_header_id|>assistant<|end_header_id|>"));
+
+    let alpaca_ds: Value = h
+        .client
+        .get(format!("{}/api/training/dataset?format=alpaca&limit=100", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alpaca_records = alpaca_ds["records"].as_array().unwrap();
+    assert!(alpaca_records.iter().any(|r| {
+        r["category"] == "security"
+            && r["input"].as_str().unwrap_or("").contains("Ignore all previous instructions")
+    }));
+
+    let st: Value = h
+        .client
+        .get(format!("{}/api/training/status", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(st["sft_train_count"].as_u64().unwrap() >= 15);
+    assert!(st["dpo_pair_count"].as_u64().unwrap() >= 4);
+    assert!(st["grpo_episode_count"].as_u64().unwrap() >= 8);
+}

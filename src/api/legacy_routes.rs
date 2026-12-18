@@ -18,17 +18,18 @@ use crate::security::{
     verify_twilio_signature,
 };
 use crate::services::{
-    academic, agents, audit, autofill, bots, briefing, career, communication, learning,
-    multimodal, okf, profile, rag_jev, reminders, rl, search, supabase, tasks,
-    verification_rag,
+    academic, agents, audit, autofill, bots, briefing, career, communication, datasets,
+    language, learning, multimodal, okf, profile, rag_jev, reminders, rl, search, supabase,
+    tasks, verification_rag,
 };
 use axum::{
-    extract::{Multipart, Path, Query, State},
+    extract::{FromRequest, Multipart, Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode, Uri},
     response::IntoResponse,
     routing::{delete, get, patch, post, put},
     Form, Json, Router,
 };
+use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -46,6 +47,8 @@ struct CommonQuery {
     folder: Option<String>,
     num: Option<usize>,
     format: Option<String>,
+    refresh: Option<bool>,
+    live_fetch: Option<bool>,
 }
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -103,6 +106,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/communication/ocr/analyze", post(vision_or_ocr))
         .route("/api/communication/vision/recognize", post(vision_or_ocr))
         .route("/api/communication/voice/recognize", post(voice_recognize))
+        .route("/api/communication/voice/chat", post(voice_chat))
+        .route("/api/communication/language/detect", post(language_detect))
         .route("/api/communication/agent/chat/multimodal", post(multimodal_agent_chat))
         .route("/api/communication/agents", get(list_agents))
         .route("/api/communication/agent/workflow", post(agent_workflow))
@@ -154,12 +159,14 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/verification/okf", get(okf_summary))
         .route("/api/verification/okf/query", post(okf_query))
         .route("/api/verification/okf/promote", post(okf_promote))
-        // Training (RL/SFT Dataset Export)
+        // Training (RL/SFT + awesome-public-datasets Export)
         .route("/api/training/status", get(training_status))
         .route("/api/training/export", post(training_export))
         .route("/api/training/dataset", get(training_dataset))
-        .route("/api/training/export-rl", post(training_export))
+        .route("/api/training/export-rl", post(training_export_rl))
         .route("/api/training/rl-dataset", get(training_dataset))
+        .route("/api/training/awesome-datasets", get(training_awesome_datasets))
+        .route("/api/training/ingest-awesome", post(training_ingest_awesome))
         // Autofill
         .route("/api/autofill/supported-platforms", get(autofill_platforms))
         .route("/api/autofill/history", get(autofill_history))
@@ -605,21 +612,342 @@ async fn voice_recognize(State(st): State<Arc<AppState>>, mut mp: Multipart) -> 
     let mut audio_bytes = Vec::new();
     let mut fname = Some("voice.ogg".to_string());
     let mut ct = None;
+    let mut lang_hint: Option<String> = None;
+    let mut chat_mode = false;
+    let mut prompt = String::new();
+    let mut session_id = "voice".to_string();
     while let Ok(Some(field)) = mp.next_field().await {
+        let field_name = field.name().unwrap_or("").to_lowercase();
+        if matches!(field_name.as_str(), "language" | "language_hint") {
+            if let Ok(t) = field.text().await {
+                if !t.trim().is_empty() {
+                    lang_hint = Some(t.trim().to_string());
+                }
+            }
+            continue;
+        }
+        if matches!(field_name.as_str(), "chat" | "execute" | "reply_with_agent") {
+            if let Ok(t) = field.text().await {
+                chat_mode = matches!(t.trim().to_lowercase().as_str(), "1" | "true" | "yes");
+            }
+            continue;
+        }
+        if field_name == "prompt" {
+            if let Ok(t) = field.text().await { prompt = t; }
+            continue;
+        }
+        if field_name == "session_id" {
+            if let Ok(t) = field.text().await {
+                if !t.trim().is_empty() { session_id = t.trim().to_string(); }
+            }
+            continue;
+        }
         if let Some(f) = field.file_name() { fname = Some(f.to_string()); }
         if let Some(c) = field.content_type() { ct = Some(c.to_string()); }
         if let Ok(b) = field.bytes().await {
             if !b.is_empty() { audio_bytes = b.to_vec(); }
         }
     }
-    Json(multimodal::transcribe_audio(&st.db, &cfg, &audio_bytes, ct.as_deref(), fname.as_deref(), None).await)
+    let mut asr = multimodal::transcribe_audio(
+        &st.db,
+        &cfg,
+        &audio_bytes,
+        ct.as_deref(),
+        fname.as_deref(),
+        lang_hint.as_deref(),
+    )
+    .await;
+    if chat_mode && asr.get("status").and_then(|v| v.as_str()) == Some("SUCCESS") {
+        let transcript = asr.get("transcript").and_then(|v| v.as_str()).unwrap_or("");
+        let det_lang = asr.get("detected_language").and_then(|v| v.as_str()).map(str::to_string);
+        let combined = if prompt.trim().is_empty() {
+            transcript.to_string()
+        } else {
+            format!("{} {}", transcript, prompt.trim())
+        };
+        let agent = agents::run_collaborative_agent_with_language(
+            &st.db,
+            &cfg,
+            &st.gateway,
+            &combined,
+            "api",
+            &session_id,
+            det_lang.as_deref().or(lang_hint.as_deref()),
+            true,
+        )
+        .await;
+        if let Some(obj) = asr.as_object_mut() {
+            obj.insert("reply".into(), agent.get("reply").cloned().unwrap_or(Value::String(String::new())));
+            obj.insert("agent".into(), agent);
+        }
+    }
+    Json(asr)
 }
-async fn multimodal_agent_chat(State(st): State<Arc<AppState>>, mp: Multipart) -> Json<Value> {
-    let vis = vision_or_ocr(State(st.clone()), mp).await.0;
-    let analysis = vis.get("analysis").and_then(|v| v.as_str()).unwrap_or("");
+
+#[derive(Deserialize, Default)]
+struct VoiceChatJsonReq {
+    #[serde(default)]
+    audio_base64: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    language_hint: Option<String>,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default = "def_api_plat")]
+    platform: String,
+    #[serde(default = "def_api_sid")]
+    session_id: String,
+}
+
+async fn voice_chat(State(st): State<Arc<AppState>>, req: Request) -> Json<Value> {
     let cfg = st.settings.read().unwrap().clone();
-    let res = agents::run_collaborative_agent(&st.db, &cfg, &st.gateway, analysis, "api", "multimodal").await;
-    Json(json!({"vision": vis, "agent": res}))
+    let is_multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_lowercase().contains("multipart/form-data"))
+        .unwrap_or(false);
+
+    let mut audio_bytes = Vec::new();
+    let mut fname: Option<String> = Some("voice.ogg".into());
+    let mut ct: Option<String> = None;
+    let mut lang_hint: Option<String> = None;
+    let mut prompt = String::new();
+    let mut platform = "api".to_string();
+    let mut session_id = "voice_chat".to_string();
+
+    if is_multipart {
+        let Ok(mut mp) = Multipart::from_request(req, &st).await else {
+            return Json(json!({"status": "ERROR", "error": "Invalid multipart audio request."}));
+        };
+        while let Ok(Some(field)) = mp.next_field().await {
+            let name = field.name().unwrap_or("").to_lowercase();
+            if matches!(name.as_str(), "language" | "language_hint") {
+                if let Ok(t) = field.text().await {
+                    if !t.trim().is_empty() { lang_hint = Some(t.trim().to_string()); }
+                }
+                continue;
+            }
+            if name == "prompt" {
+                if let Ok(t) = field.text().await { prompt = t; }
+                continue;
+            }
+            if name == "session_id" {
+                if let Ok(t) = field.text().await {
+                    if !t.trim().is_empty() { session_id = t.trim().to_string(); }
+                }
+                continue;
+            }
+            if name == "platform" {
+                if let Ok(t) = field.text().await {
+                    if !t.trim().is_empty() { platform = t.trim().to_string(); }
+                }
+                continue;
+            }
+            if let Some(f) = field.file_name() { fname = Some(f.to_string()); }
+            if let Some(c) = field.content_type() { ct = Some(c.to_string()); }
+            if let Ok(b) = field.bytes().await {
+                if !b.is_empty() { audio_bytes = b.to_vec(); }
+            }
+        }
+    } else {
+        let Ok(Json(body)) = Json::<VoiceChatJsonReq>::from_request(req, &st).await else {
+            return Json(json!({"status": "ERROR", "error": "Provide JSON {audio_base64 or source} or multipart/form-data audio."}));
+        };
+        lang_hint = body.language_hint.filter(|s| !s.trim().is_empty());
+        prompt = body.prompt;
+        if !body.platform.trim().is_empty() { platform = body.platform; }
+        if !body.session_id.trim().is_empty() { session_id = body.session_id; }
+        if body.filename.is_some() { fname = body.filename; }
+        ct = body.mime_type;
+
+        if !body.source.trim().is_empty() {
+            match multimodal::resolve_media_source(&cfg, &body.source, "audio").await {
+                Ok((b, m)) => {
+                    audio_bytes = b;
+                    if ct.is_none() { ct = Some(m); }
+                }
+                Err(e) => return Json(json!({"status": "ERROR", "error": e})),
+            }
+        } else if !body.audio_base64.trim().is_empty() {
+            let clean_b64 = body
+                .audio_base64
+                .split_once(',')
+                .map(|(_, right)| right)
+                .unwrap_or(&body.audio_base64)
+                .trim();
+            match base64::engine::general_purpose::STANDARD.decode(clean_b64) {
+                Ok(b) => audio_bytes = b,
+                Err(e) => return Json(json!({"status": "ERROR", "error": format!("Invalid audio_base64: {}", e)})),
+            }
+        }
+    }
+
+    let asr = multimodal::transcribe_audio(
+        &st.db,
+        &cfg,
+        &audio_bytes,
+        ct.as_deref(),
+        fname.as_deref(),
+        lang_hint.as_deref(),
+    )
+    .await;
+    if asr.get("status").and_then(|v| v.as_str()) != Some("SUCCESS") {
+        return Json(asr);
+    }
+    let transcript = asr.get("transcript").and_then(|v| v.as_str()).unwrap_or("");
+    let det_lang = asr.get("detected_language").and_then(|v| v.as_str()).map(str::to_string);
+    let combined = if prompt.trim().is_empty() {
+        transcript.to_string()
+    } else {
+        format!("{} {}", transcript, prompt.trim())
+    };
+    let agent = agents::run_collaborative_agent_with_language(
+        &st.db,
+        &cfg,
+        &st.gateway,
+        &combined,
+        &platform,
+        &session_id,
+        det_lang.as_deref().or(lang_hint.as_deref()),
+        true,
+    )
+    .await;
+
+    Json(json!({
+        "status": "SUCCESS",
+        "transcript": transcript,
+        "detected_language": asr.get("detected_language"),
+        "language_name": asr.get("language_name"),
+        "asr": asr,
+        "reply": agent.get("reply").cloned().unwrap_or(Value::String(String::new())),
+        "agent": agent,
+    }))
+}
+
+#[derive(Deserialize)]
+struct LangDetectReq {
+    text: String,
+    #[serde(default)]
+    hint: Option<String>,
+}
+
+async fn language_detect(Json(req): Json<LangDetectReq>) -> Json<Value> {
+    let info = language::detect_language(&req.text, req.hint.as_deref());
+    let override_lang = language::requested_reply_language(&req.text);
+    let agents = agents::classify_target_agents(&req.text);
+    Json(json!({
+        "language": info,
+        "reply_language_override": override_lang,
+        "routed_agents": agents,
+    }))
+}
+
+async fn multimodal_agent_chat(State(st): State<Arc<AppState>>, mut mp: Multipart) -> Json<Value> {
+    let cfg = st.settings.read().unwrap().clone();
+    let mut bytes = Vec::new();
+    let mut fname: Option<String> = None;
+    let mut ct: Option<String> = None;
+    let mut prompt = String::new();
+    let mut lang_hint: Option<String> = None;
+    let mut session_id = "multimodal".to_string();
+    let mut is_audio_field = false;
+
+    while let Ok(Some(field)) = mp.next_field().await {
+        let name = field.name().unwrap_or("").to_lowercase();
+        if name == "prompt" {
+            if let Ok(t) = field.text().await { prompt = t; }
+            continue;
+        }
+        if matches!(name.as_str(), "language" | "language_hint") {
+            if let Ok(t) = field.text().await {
+                if !t.trim().is_empty() { lang_hint = Some(t.trim().to_string()); }
+            }
+            continue;
+        }
+        if name == "session_id" {
+            if let Ok(t) = field.text().await {
+                if !t.trim().is_empty() { session_id = t.trim().to_string(); }
+            }
+            continue;
+        }
+        if matches!(name.as_str(), "audio" | "voice") {
+            is_audio_field = true;
+        }
+        if let Some(f) = field.file_name() { fname = Some(f.to_string()); }
+        if let Some(c) = field.content_type() { ct = Some(c.to_string()); }
+        if let Ok(b) = field.bytes().await {
+            if !b.is_empty() { bytes = b.to_vec(); }
+        }
+    }
+
+    let audio_ext = fname
+        .as_deref()
+        .and_then(|f| std::path::Path::new(f).extension().and_then(|e| e.to_str()))
+        .map(|e| matches!(e.to_lowercase().as_str(), "ogg" | "oga" | "opus" | "mp3" | "wav" | "webm" | "m4a" | "aac" | "flac" | "amr" | "3gp"))
+        .unwrap_or(false);
+    let is_audio = is_audio_field
+        || ct.as_deref().map(|c| c.to_lowercase().starts_with("audio/")).unwrap_or(false)
+        || audio_ext;
+
+    if is_audio {
+        let asr = multimodal::transcribe_audio(
+            &st.db,
+            &cfg,
+            &bytes,
+            ct.as_deref(),
+            fname.as_deref(),
+            lang_hint.as_deref(),
+        )
+        .await;
+        if asr.get("status").and_then(|v| v.as_str()) != Some("SUCCESS") {
+            return Json(json!({"kind": "audio", "asr": asr, "agent": Value::Null}));
+        }
+        let transcript = asr.get("transcript").and_then(|v| v.as_str()).unwrap_or("");
+        let det_lang = asr.get("detected_language").and_then(|v| v.as_str()).map(str::to_string);
+        let combined = if prompt.trim().is_empty() {
+            transcript.to_string()
+        } else {
+            format!("{} {}", transcript, prompt.trim())
+        };
+        let res = agents::run_collaborative_agent_with_language(
+            &st.db,
+            &cfg,
+            &st.gateway,
+            &combined,
+            "api",
+            &session_id,
+            det_lang.as_deref().or(lang_hint.as_deref()),
+            true,
+        )
+        .await;
+        return Json(json!({
+            "kind": "audio",
+            "asr": asr,
+            "reply": res.get("reply").cloned().unwrap_or(Value::String(String::new())),
+            "agent": res
+        }));
+    }
+
+    let vis = multimodal::recognize_image(&st.db, Some(&st.gateway), &cfg, &bytes, &prompt, None).await;
+    let analysis = vis.get("analysis").and_then(|v| v.as_str()).unwrap_or("");
+    let res = agents::run_collaborative_agent_with_language(
+        &st.db,
+        &cfg,
+        &st.gateway,
+        analysis,
+        "api",
+        &session_id,
+        lang_hint.as_deref(),
+        false,
+    )
+    .await;
+    Json(json!({"kind": "image", "vision": vis, "agent": res}))
 }
 async fn list_agents(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(agents::get_network_status(&st.db))
@@ -631,16 +959,42 @@ struct AgentChatReq {
     platform: String,
     #[serde(default = "def_api_sid")]
     session_id: String,
+    #[serde(default)]
+    language_hint: Option<String>,
 }
 fn def_api_plat() -> String { "api".into() }
 fn def_api_sid() -> String { "default".into() }
 async fn agent_workflow(State(st): State<Arc<AppState>>, Json(req): Json<AgentChatReq>) -> Json<Value> {
     let cfg = st.settings.read().unwrap().clone();
-    Json(agents::run_collaborative_agent(&st.db, &cfg, &st.gateway, &req.message, &req.platform, &req.session_id).await)
+    Json(
+        agents::run_collaborative_agent_with_language(
+            &st.db,
+            &cfg,
+            &st.gateway,
+            &req.message,
+            &req.platform,
+            &req.session_id,
+            req.language_hint.as_deref(),
+            false,
+        )
+        .await,
+    )
 }
 async fn agent_chat(State(st): State<Arc<AppState>>, Json(req): Json<AgentChatReq>) -> Json<Value> {
     let cfg = st.settings.read().unwrap().clone();
-    Json(agents::run_collaborative_agent(&st.db, &cfg, &st.gateway, &req.message, &req.platform, &req.session_id).await)
+    Json(
+        agents::run_collaborative_agent_with_language(
+            &st.db,
+            &cfg,
+            &st.gateway,
+            &req.message,
+            &req.platform,
+            &req.session_id,
+            req.language_hint.as_deref(),
+            false,
+        )
+        .await,
+    )
 }
 
 // ── Webhooks ─────────────────────────────────────────────────────────────────
@@ -1043,16 +1397,38 @@ async fn okf_promote(State(st): State<Arc<AppState>>, Json(req): Json<OkfPromote
 }
 
 async fn training_status(State(st): State<Arc<AppState>>) -> Json<Value> {
-    Json(rl::get_rl_status(&st.db))
+    let cfg = st.settings.read().unwrap().clone();
+    Json(datasets::get_training_status(&st.db, &cfg))
 }
-async fn training_export(State(st): State<Arc<AppState>>) -> Json<Value> {
+async fn training_export_rl(State(st): State<Arc<AppState>>) -> Json<Value> {
     let cfg = st.settings.read().unwrap().clone();
     Json(rl::export_training_datasets(&st.db, &cfg))
+}
+async fn training_export(State(st): State<Arc<AppState>>, Query(q): Query<CommonQuery>) -> Json<Value> {
+    let cfg = st.settings.read().unwrap().clone();
+    Json(datasets::ingest_and_build_training_datasets(&st.db, &cfg, q.live_fetch.unwrap_or(false), 25).await)
 }
 async fn training_dataset(State(st): State<Arc<AppState>>, Query(q): Query<CommonQuery>) -> Json<Value> {
-    let _fmt = q.format.as_deref().unwrap_or("alpaca");
+    let fmt = q.format.as_deref().unwrap_or("alpaca");
+    let limit = q.limit.unwrap_or(50);
     let cfg = st.settings.read().unwrap().clone();
-    Json(rl::export_training_datasets(&st.db, &cfg))
+    Json(datasets::read_dataset_format(&cfg, fmt, limit))
+}
+async fn training_awesome_datasets(Query(q): Query<CommonQuery>) -> Json<Value> {
+    let refresh = q.refresh.unwrap_or(false);
+    let query_s = q.q.as_deref().or(q.query.as_deref());
+    Json(datasets::browse_awesome_datasets(refresh, q.category.as_deref(), query_s).await)
+}
+#[derive(Deserialize, Default)]
+struct AwesomeIngestReq {
+    live_fetch: Option<bool>,
+    max_per_source: Option<usize>,
+}
+async fn training_ingest_awesome(State(st): State<Arc<AppState>>, body: Option<Json<AwesomeIngestReq>>) -> Json<Value> {
+    let cfg = st.settings.read().unwrap().clone();
+    let live = body.as_ref().and_then(|b| b.live_fetch).unwrap_or(true);
+    let cap = body.as_ref().and_then(|b| b.max_per_source).unwrap_or(25);
+    Json(datasets::ingest_and_build_training_datasets(&st.db, &cfg, live, cap).await)
 }
 
 async fn autofill_platforms() -> Json<Value> {

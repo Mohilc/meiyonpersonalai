@@ -109,6 +109,19 @@ pub async fn handle_incoming_text(
     platform: &str,
     text: &str,
 ) -> String {
+    handle_incoming_text_with_context(db, settings, gateway, sender_id, platform, text, None, false).await
+}
+
+pub async fn handle_incoming_text_with_context(
+    db: &Db,
+    settings: &AppSettings,
+    gateway: &GatewayState,
+    sender_id: &str,
+    platform: &str,
+    text: &str,
+    language_hint: Option<&str>,
+    is_voice: bool,
+) -> String {
     let clean = text.trim();
     if platform == "telegram" && settings.telegram_allowed_chat_id.trim().is_empty() {
         if let Some(code) = clean.strip_prefix("/pair ").or_else(|| clean.strip_prefix("/pair")) {
@@ -411,7 +424,17 @@ pub async fn handle_incoming_text(
     }
 
     // 8. Multi-agent collaborative execution for general / complex instructions
-    let res = agents::run_collaborative_agent(db, settings, gateway, clean, platform, &sid).await;
+    let res = agents::run_collaborative_agent_with_language(
+        db,
+        settings,
+        gateway,
+        clean,
+        platform,
+        &sid,
+        language_hint,
+        is_voice,
+    )
+    .await;
     res.get("reply")
         .and_then(|v| v.as_str())
         .unwrap_or("Done.")
@@ -488,23 +511,64 @@ pub async fn handle_telegram_message_payload(
                 .map(|n| n.to_string())
                 .or_else(|| v.as_str().map(str::to_string))
         })?;
+    let raw_text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let is_pair_cmd = raw_text.trim().to_lowercase().starts_with("/pair");
+    if !is_pair_cmd
+        && !is_authorized_sender(settings, &chat_id, "telegram")
+        && !is_paired_in_db(db, &chat_id, "telegram")
+    {
+        let reply = "Hi — this assistant is private and currently locked to its owner.".to_string();
+        send_telegram_message(client, settings, &chat_id, &reply).await;
+        return Some(reply);
+    }
+
     let caption = msg.get("caption").and_then(|v| v.as_str()).unwrap_or("").trim();
 
-    if let Some(voice) = msg.get("voice").or_else(|| msg.get("audio")) {
+    let voice_obj = msg
+        .get("voice")
+        .or_else(|| msg.get("audio"))
+        .or_else(|| msg.get("video_note"))
+        .or_else(|| {
+            let doc = msg.get("document")?;
+            let mime = doc.get("mime_type").and_then(|v| v.as_str())?;
+            mime.starts_with("audio/").then_some(doc)
+        });
+
+    if let Some(voice) = voice_obj {
         send_telegram_chat_action(client, settings, &chat_id).await;
         if let Some(fid) = voice.get("file_id").and_then(|v| v.as_str()) {
             if let Some((bytes, fpath)) = download_telegram_file(client, settings, fid).await {
                 let mime = voice.get("mime_type").and_then(|v| v.as_str());
                 let asr = multimodal::transcribe_audio(db, settings, &bytes, mime, Some(&fpath), None).await;
-                let reply = if asr.get("status").and_then(|v| v.as_str()) == Some("SUCCESS") {
+                let st_str = asr.get("status").and_then(|v| v.as_str()).unwrap_or("ERROR");
+                let reply = if st_str == "SUCCESS" {
                     let transcript = asr.get("transcript").and_then(|v| v.as_str()).unwrap_or("");
+                    let det_lang = asr.get("detected_language").and_then(|v| v.as_str());
+                    let lang_name = asr.get("language_name").and_then(|v| v.as_str()).unwrap_or("English");
+                    let is_eng = asr.get("is_english").and_then(|v| v.as_bool()).unwrap_or(true);
                     let combined = if caption.is_empty() {
                         transcript.to_string()
                     } else {
                         format!("{} {}", transcript, caption)
                     };
-                    let agent_reply = handle_incoming_text(db, settings, gateway, &chat_id, "telegram", &combined).await;
-                    format!("🎤 *Heard:* \"{}\"\n\n{}", transcript, agent_reply)
+                    let agent_reply = handle_incoming_text_with_context(
+                        db,
+                        settings,
+                        gateway,
+                        &chat_id,
+                        "telegram",
+                        &combined,
+                        det_lang,
+                        true,
+                    )
+                    .await;
+                    if is_eng {
+                        format!("🎤 *Heard:* \"{}\"\n\n{}", transcript, agent_reply)
+                    } else {
+                        format!("🎤 *Heard ({}):* \"{}\"\n\n{}", lang_name, transcript, agent_reply)
+                    }
+                } else if st_str == "NO_SPEECH" {
+                    "I received your voice note, though I didn't hear clear speech. Could you send it again?".into()
                 } else {
                     format!("⚠️ {}", asr.get("error").and_then(|v| v.as_str()).unwrap_or("Voice recognition unavailable"))
                 };
@@ -619,19 +683,68 @@ pub async fn handle_whatsapp_webhook(
         return "🔒 Unauthorized: This Personal AI Manager is strictly locked to its executive owner.".into();
     }
     if let Some(murl) = media_url.filter(|s| !s.trim().is_empty()) {
-        if let Ok((bytes, ct)) = multimodal::resolve_media_source(settings, murl, if media_type.unwrap_or("").starts_with("audio/") { "audio" } else { "image" }).await {
-            let eff = media_type.unwrap_or(&ct).to_lowercase();
-            if eff.starts_with("audio/") {
-                let asr = multimodal::transcribe_audio(db, settings, &bytes, Some(&eff), None, None).await;
-                let t = asr.get("transcript").and_then(|v| v.as_str()).unwrap_or("");
-                if !t.is_empty() {
-                    let rep = handle_incoming_text(db, settings, gateway, sender, "whatsapp", &format!("{} {}", t, body)).await;
-                    return format!("🎤 *Heard:* \"{}\"\n\n{}", t, rep);
+        let hint_kind = if media_type.unwrap_or("").starts_with("audio/")
+            || [".ogg", ".oga", ".opus", ".amr", ".mp3", ".wav", ".m4a", ".webm"]
+                .iter()
+                .any(|ext| murl.to_lowercase().contains(ext))
+        {
+            "audio"
+        } else {
+            "image"
+        };
+        match multimodal::resolve_media_source(settings, murl, hint_kind).await {
+            Ok((bytes, ct)) => {
+                let eff = media_type
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&ct)
+                    .to_lowercase();
+                if eff.starts_with("audio/") || hint_kind == "audio" {
+                    let asr = multimodal::transcribe_audio(db, settings, &bytes, Some(&eff), None, None).await;
+                    let st_str = asr.get("status").and_then(|v| v.as_str()).unwrap_or("ERROR");
+                    if st_str == "SUCCESS" {
+                        let t = asr.get("transcript").and_then(|v| v.as_str()).unwrap_or("");
+                        let det_lang = asr.get("detected_language").and_then(|v| v.as_str());
+                        let lang_name = asr.get("language_name").and_then(|v| v.as_str()).unwrap_or("English");
+                        let is_eng = asr.get("is_english").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let combined = if body.trim().is_empty() {
+                            t.to_string()
+                        } else {
+                            format!("{} {}", t, body.trim())
+                        };
+                        let rep = handle_incoming_text_with_context(
+                            db,
+                            settings,
+                            gateway,
+                            sender,
+                            "whatsapp",
+                            &combined,
+                            det_lang,
+                            true,
+                        )
+                        .await;
+                        return if is_eng {
+                            format!("🎤 *Heard:* \"{}\"\n\n{}", t, rep)
+                        } else {
+                            format!("🎤 *Heard ({}):* \"{}\"\n\n{}", lang_name, t, rep)
+                        };
+                    } else if st_str == "NO_SPEECH" {
+                        return "I received your voice note, though I didn't hear clear speech. Could you say that again?".into();
+                    } else {
+                        return format!(
+                            "⚠️ {}",
+                            asr.get("error").and_then(|v| v.as_str()).unwrap_or("Voice recognition unavailable")
+                        );
+                    }
+                } else if eff.starts_with("image/") {
+                    let vis = multimodal::recognize_image(db, Some(gateway), settings, &bytes, body, None).await;
+                    return format!("👁️ *Image Analyzed:*\n{}", vis.get("analysis").and_then(|v| v.as_str()).unwrap_or("Done."));
                 }
-            } else if eff.starts_with("image/") {
-                let vis = multimodal::recognize_image(db, Some(gateway), settings, &bytes, body, None).await;
-                return format!("👁️ *Image Analyzed:*\n{}", vis.get("analysis").and_then(|v| v.as_str()).unwrap_or("Done."));
             }
+            Err(e) if body.trim().is_empty() => {
+                return format!("⚠️ Could not process your WhatsApp voice/media attachment: {}", e);
+            }
+            Err(_) => {}
         }
     }
     handle_incoming_text(db, settings, gateway, sender, "whatsapp", body).await

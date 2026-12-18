@@ -1,0 +1,73 @@
+{
+  "awesome_source_repo": "https://github.com/awesomedata/awesome-public-datasets",
+  "category_breakdown": {
+    "academic_tools": 2,
+    "agent_tool_selection": 5,
+    "legacy_curated": 40,
+    "multilingual": 59,
+    "persona": 1,
+    "rag_grounding": 2,
+    "research_qa_grounding": 20,
+    "security": 3,
+    "security_triage": 1,
+    "voice_reasoning": 35
+  },
+  "dpo_pair_count": 4,
+  "duplicate_count": 96,
+  "generated_at": "2026-12-18T17:15:18.848290800+00:00",
+  "grpo_episode_count": 8,
+  "languages_covered": [
+    "ar",
+    "de",
+    "en",
+    "es",
+    "fr",
+    "hi",
+    "ml",
+    "ta"
+  ],
+  "live_fetch_executed": true,
+  "live_ingested_samples": 104,
+  "live_sources": [
+    {
+      "category": "NaturalLanguage",
+      "dataset": "amu-cai/ART",
+      "ingested": 30
+    },
+    {
+      "category": "NaturalLanguage",
+      "dataset": "lukeslp/world-languages",
+      "ingested": 25
+    },
+    {
+      "category": "Education",
+      "dataset": "MeloLingua/stories",
+      "ingested": 25
+    },
+    {
+      "category": "MachineLearning",
+      "dataset": "nmbrthirteen/what-agents-pick-data",
+      "ingested": 4
+    },
+    {
+      "category": "MachineLearning",
+      "dataset": "techa-ai/ai-timeline-dataset",
+      "ingested": 20
+    }
+  ],
+  "paths": {
+    "alpaca": "C:\\Users\\MOHIL\\Desktop\\agenticai\\data\\training\\meiyon_dataset_alpaca.json",
+    "dpo": "C:\\Users\\MOHIL\\Desktop\\agenticai\\data\\training\\meiyon_rl_dpo.jsonl",
+    "grpo": "C:\\Users\\MOHIL\\Desktop\\agenticai\\data\\training\\meiyon_rl_grpo.jsonl",
+    "llama3": "C:\\Users\\MOHIL\\Desktop\\agenticai\\data\\training\\meiyon_dataset_llama3.jsonl",
+    "sharegpt": "C:\\Users\\MOHIL\\Desktop\\agenticai\\data\\training\\meiyon_dataset_sharegpt.jsonl",
+    "train_split": "C:\\Users\\MOHIL\\Desktop\\agenticai\\data\\training\\meiyon_dataset_train.jsonl",
+    "val_split": "C:\\Users\\MOHIL\\Desktop\\agenticai\\data\\training\\meiyon_dataset_val.jsonl"
+  },
+  "quality_score": 90.0,
+  "rl_episodes_folded": 0,
+  "status": "EXPORTED",
+  "total_samples": 168,
+  "train_split_count": 152,
+  "val_split_count": 16
+}

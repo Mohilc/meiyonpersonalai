@@ -4,7 +4,7 @@ use crate::config::AppSettings;
 use crate::db::Db;
 use crate::gateway::GatewayState;
 use crate::security::validate_external_url;
-use crate::services::{audit, communication};
+use crate::services::{audit, communication, language};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -39,6 +39,8 @@ pub fn normalize_audio_mime(filename: Option<&str>, content_type: Option<&str>) 
             "m4a" | "mp4" => return "audio/mp4".into(),
             "aac" => return "audio/aac".into(),
             "flac" => return "audio/flac".into(),
+            "amr" => return "audio/amr".into(),
+            "3gp" | "3gpp" => return "audio/3gpp".into(),
             _ => {}
         }
     }
@@ -116,7 +118,21 @@ pub async fn resolve_media_source(
         let mut current = validate_external_url(raw, false).map_err(|e| format!("Blocked unsafe media URL: {}", e))?;
         for _ in 0..4 {
             validate_external_url(&current, false).map_err(|e| format!("Blocked unsafe media redirect: {}", e))?;
-            let resp = client.get(&current).send().await.map_err(|e| e.to_string())?;
+            let parsed_u = url::Url::parse(&current).map_err(|e| e.to_string())?;
+            let mut req_builder = client.get(&current);
+            if parsed_u
+                .host_str()
+                .map(|h| h.eq_ignore_ascii_case("api.twilio.com") || h.ends_with(".twilio.com"))
+                .unwrap_or(false)
+                && !settings.twilio_account_sid.trim().is_empty()
+                && !settings.twilio_auth_token.trim().is_empty()
+            {
+                req_builder = req_builder.basic_auth(
+                    settings.twilio_account_sid.trim(),
+                    Some(settings.twilio_auth_token.trim()),
+                );
+            }
+            let resp = req_builder.send().await.map_err(|e| e.to_string())?;
             if resp.status().is_redirection() {
                 if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
                     current = url::Url::parse(&current)
@@ -279,8 +295,73 @@ pub async fn recognize_image(
     })
 }
 
-pub async fn transcribe_audio(
-    db: &Db,
+async fn call_whisper_transcription(
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    audio_bytes: &[u8],
+    clean_name: &str,
+    norm_mime: &str,
+    language_hint: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .build()
+        .unwrap_or_default();
+
+    for use_verbose in [true, false] {
+        let Ok(part) = reqwest::multipart::Part::bytes(audio_bytes.to_vec())
+            .file_name(clean_name.to_string())
+            .mime_str(norm_mime)
+        else {
+            return None;
+        };
+        let mut form = reqwest::multipart::Form::new()
+            .text("model", model.to_string())
+            .text("response_format", if use_verbose { "verbose_json" } else { "json" }.to_string())
+            .part("file", part);
+        if let Some(hint) = language_hint.map(str::trim).filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("auto")) {
+            let iso = language::normalize_language_label(hint).code;
+            if iso != "auto" {
+                form = form.text("language", iso);
+            }
+        }
+        let mut req = client.post(endpoint).multipart(form);
+        if !api_key.trim().is_empty() {
+            req = req.bearer_auth(api_key.trim());
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
+                        let clean = txt.trim().to_string();
+                        if !clean.is_empty() {
+                            let lang = val
+                                .get("language")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            return Some((clean, lang));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn audio_format_tag(norm_mime: &str) -> &'static str {
+    if norm_mime.contains("wav") { "wav" }
+    else if norm_mime.contains("mp3") || norm_mime.contains("mpeg") { "mp3" }
+    else if norm_mime.contains("mp4") || norm_mime.contains("m4a") { "mp4" }
+    else if norm_mime.contains("webm") { "webm" }
+    else if norm_mime.contains("flac") { "flac" }
+    else if norm_mime.contains("aac") { "aac" }
+    else { "ogg" }
+}
+
+pub async fn transcribe_audio_stateless(
     settings: &AppSettings,
     audio_bytes: &[u8],
     mime_type: Option<&str>,
@@ -295,10 +376,13 @@ pub async fn transcribe_audio(
     }
 
     let norm_mime = normalize_audio_mime(filename, mime_type);
+    let clean_name = filename.unwrap_or("voice.ogg").to_string();
     let mut raw_transcript = String::new();
+    let mut raw_detected_lang: Option<String> = None;
     let mut model_used = String::new();
     let mut provider_used = String::new();
 
+    // 1. Explicit OpenAI/Whisper-compatible endpoint (WHISPER_API_URL)
     if !settings.whisper_api_url.trim().is_empty() {
         let base = settings.whisper_api_url.trim_end_matches('/');
         let endpoint = if base.ends_with("/transcriptions") {
@@ -308,6 +392,10 @@ pub async fn transcribe_audio(
         };
         let key = if !settings.whisper_api_key.trim().is_empty() {
             settings.whisper_api_key.as_str()
+        } else if !settings.groq_api_key.trim().is_empty() {
+            settings.groq_api_key.as_str()
+        } else if !settings.openai_api_key.trim().is_empty() {
+            settings.openai_api_key.as_str()
         } else {
             settings.nvidia_general_key.as_str()
         };
@@ -316,22 +404,127 @@ pub async fn transcribe_audio(
         } else {
             settings.whisper_model.as_str()
         };
-        let clean_name = filename.unwrap_or("voice.ogg").to_string();
-        if let Ok(part) = reqwest::multipart::Part::bytes(audio_bytes.to_vec())
-            .file_name(clean_name)
-            .mime_str(&norm_mime)
+        if let Some((txt, lang)) = call_whisper_transcription(
+            &endpoint,
+            key,
+            model,
+            audio_bytes,
+            &clean_name,
+            &norm_mime,
+            language_hint,
+        )
+        .await
         {
-            let form = reqwest::multipart::Form::new()
-                .text("model", model.to_string())
-                .part("file", part);
-            let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap_or_default();
-            if let Ok(resp) = client.post(&endpoint).bearer_auth(key).multipart(form).send().await {
-                if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<Value>().await {
-                        if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
-                            raw_transcript = txt.trim().to_string();
-                            model_used = model.to_string();
-                            provider_used = "whisper_endpoint".to_string();
+            raw_transcript = txt;
+            raw_detected_lang = lang;
+            model_used = model.to_string();
+            provider_used = "whisper_endpoint".to_string();
+        }
+    }
+
+    // 2. Groq Whisper (ultra-fast multilingual whisper-large-v3-turbo)
+    if raw_transcript.is_empty() && !settings.groq_api_key.trim().is_empty() {
+        let model = if settings.groq_whisper_model.trim().is_empty() {
+            "whisper-large-v3-turbo"
+        } else {
+            settings.groq_whisper_model.as_str()
+        };
+        if let Some((txt, lang)) = call_whisper_transcription(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            &settings.groq_api_key,
+            model,
+            audio_bytes,
+            &clean_name,
+            &norm_mime,
+            language_hint,
+        )
+        .await
+        {
+            raw_transcript = txt;
+            raw_detected_lang = lang;
+            model_used = model.to_string();
+            provider_used = "groq_whisper".to_string();
+        }
+    }
+
+    // 3. OpenAI Whisper
+    if raw_transcript.is_empty() && !settings.openai_api_key.trim().is_empty() {
+        let model = if settings.openai_whisper_model.trim().is_empty() {
+            "whisper-1"
+        } else {
+            settings.openai_whisper_model.as_str()
+        };
+        if let Some((txt, lang)) = call_whisper_transcription(
+            "https://api.openai.com/v1/audio/transcriptions",
+            &settings.openai_api_key,
+            model,
+            audio_bytes,
+            &clean_name,
+            &norm_mime,
+            language_hint,
+        )
+        .await
+        {
+            raw_transcript = txt;
+            raw_detected_lang = lang;
+            model_used = model.to_string();
+            provider_used = "openai_whisper".to_string();
+        }
+    }
+
+    // 4. Google Gemini native multilingual audio understanding (with automatic fallback model chain)
+    if raw_transcript.is_empty() && !settings.gemini_api_key.trim().is_empty() {
+        let mut gem_models = Vec::new();
+        let primary_gem = settings.gemini_audio_model.trim();
+        if !primary_gem.is_empty() {
+            gem_models.push(primary_gem);
+        }
+        for def_m in ["gemini-2.5-flash", "gemini-2.0-flash"] {
+            if !gem_models.contains(&def_m) {
+                gem_models.push(def_m);
+            }
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(audio_bytes);
+        let hint = language_hint
+            .filter(|h| !h.trim().is_empty() && !h.trim().eq_ignore_ascii_case("auto"))
+            .map(|l| format!(" (possible language hint: {})", l))
+            .unwrap_or_default();
+        let prompt = format!(
+            "Auto-detect ANY spoken language or mixed dialect{}. Return valid JSON with keys \
+            `language` (ISO 639-1 code like `en`, `hi`, `ml`, `ta`, `ar`, `es`), `language_name`, \
+            and `transcript` (verbatim spoken text in original language/script, or `[NO_SPEECH]` if silent).",
+            hint
+        );
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(25)).build().unwrap_or_default();
+        for gem_model in gem_models {
+            if let Ok(resp) = client
+                .post(format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+                    gem_model, settings.gemini_api_key.trim()
+                ))
+                .json(&json!({
+                    "contents": [{
+                        "parts": [
+                            {"text": prompt},
+                            {"inline_data": {"mime_type": norm_mime, "data": b64}}
+                        ]
+                    }]
+                }))
+                .send()
+                .await
+            {
+                if !resp.status().is_success() {
+                    continue;
+                }
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(txt) = val.pointer("/candidates/0/content/parts/0/text").and_then(|v| v.as_str()) {
+                        let (parsed_txt, parsed_lang) = language::parse_structured_asr_output(txt);
+                        if !parsed_txt.is_empty() {
+                            raw_transcript = parsed_txt;
+                            raw_detected_lang = parsed_lang;
+                            model_used = gem_model.to_string();
+                            provider_used = "gemini_audio".to_string();
+                            break;
                         }
                     }
                 }
@@ -339,60 +532,57 @@ pub async fn transcribe_audio(
         }
     }
 
-    if raw_transcript.is_empty() && !settings.gemini_api_key.trim().is_empty() {
-        let model = if settings.gemini_audio_model.trim().is_empty() {
-            "gemini-2.5-flash"
+    // 5. NVIDIA NIM Omni multimodal audio chat fallback when configured
+    if raw_transcript.is_empty() && settings.ai_provider == "nvidia_nim" {
+        let nim_audio_model = if !settings.nvidia_audio_model.trim().is_empty() {
+            settings.nvidia_audio_model.trim().to_string()
+        } else if settings.nvidia_reasoning_model.to_lowercase().contains("omni") {
+            settings.nvidia_reasoning_model.trim().to_string()
         } else {
-            &settings.gemini_audio_model
+            String::new()
         };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(audio_bytes);
-        let hint = language_hint
-            .map(|l| format!(" (primary language hint: {})", l))
-            .unwrap_or_default();
-        let prompt = format!(
-            "Transcribe the spoken audio verbatim{}. Return only exact spoken words, or [NO_SPEECH] if silent.",
-            hint
-        );
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap_or_default();
-        if let Ok(resp) = client
-            .post(format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-                model, settings.gemini_api_key
-            ))
-            .json(&json!({
-                "contents": [{
-                    "parts": [
-                        {"text": prompt},
-                        {"inline_data": {"mime_type": norm_mime, "data": b64}}
-                    ]
-                }]
-            }))
-            .send()
-            .await
-        {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(txt) = val.pointer("/candidates/0/content/parts/0/text").and_then(|v| v.as_str()) {
-                    raw_transcript = txt.trim().to_string();
-                    model_used = model.to_string();
-                    provider_used = "gemini_audio".to_string();
+        if !nim_audio_model.is_empty() {
+            if let Some(nim_key) = settings.nvidia_key_pool("reasoning").into_iter().next() {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(audio_bytes);
+                let fmt = audio_format_tag(&norm_mime);
+                let url = format!("{}/chat/completions", settings.nvidia_base_url.trim_end_matches('/'));
+                let client = reqwest::Client::builder().timeout(Duration::from_secs(25)).build().unwrap_or_default();
+                let body = json!({
+                    "model": nim_audio_model,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Transcribe the spoken audio verbatim in its original language and return JSON {\"language\": \"ISO\", \"language_name\": \"Name\", \"transcript\": \"text\"}."},
+                            {"type": "input_audio", "input_audio": {"data": b64, "format": fmt}}
+                        ]
+                    }],
+                    "max_tokens": 500,
+                    "temperature": 0.1
+                });
+                if let Ok(resp) = client.post(&url).bearer_auth(&nim_key).json(&body).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            if let Some(txt) = val.pointer("/choices/0/message/content").and_then(|v| v.as_str()) {
+                                let (parsed_txt, parsed_lang) = language::parse_structured_asr_output(txt);
+                                if !parsed_txt.is_empty() {
+                                    raw_transcript = parsed_txt;
+                                    raw_detected_lang = parsed_lang;
+                                    model_used = nim_audio_model;
+                                    provider_used = "nvidia_nim_audio".to_string();
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     if raw_transcript.is_empty() {
-        let _ = audit::log_audit(
-            db,
-            "VOICE_RECOGNITION_FAILED",
-            "multimodal_voice",
-            Some(&json!({"mime_type": norm_mime, "bytes": audio_bytes.len()})),
-            "ERROR",
-            &settings.autonomy_mode,
-        );
         return json!({
             "status": "ERROR",
             "transcript": "",
-            "error": "No speech recognition provider succeeded. Configure GEMINI_API_KEY or WHISPER_API_URL.",
+            "error": "No speech recognition provider succeeded. Configure WHISPER_API_URL, GROQ_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY.",
             "mime_type": norm_mime,
             "bytes_size": audio_bytes.len()
         });
@@ -404,29 +594,65 @@ pub async fn transcribe_audio(
     } else {
         "SUCCESS"
     };
-
-    let _ = audit::log_audit(
-        db,
-        "VOICE_SPEECH_RECOGNIZED",
-        "multimodal_voice",
-        Some(&json!({
-            "status": status,
-            "model": model_used,
-            "provider": provider_used,
-            "mime_type": norm_mime,
-            "security_flags": sec_flags,
-        })),
-        status,
-        &settings.autonomy_mode,
+    let lang_info = language::detect_language(
+        &safe_text,
+        raw_detected_lang.as_deref().or(language_hint),
     );
 
     json!({
         "status": status,
         "transcript": if status == "NO_SPEECH" { "" } else { &safe_text },
+        "detected_language": lang_info.code,
+        "language_name": lang_info.name,
+        "language_script": lang_info.script,
+        "is_english": lang_info.is_english,
         "model": model_used,
         "provider": provider_used,
         "mime_type": norm_mime,
         "bytes_size": audio_bytes.len(),
         "security_flags": sec_flags,
     })
+}
+
+pub async fn transcribe_audio(
+    db: &Db,
+    settings: &AppSettings,
+    audio_bytes: &[u8],
+    mime_type: Option<&str>,
+    filename: Option<&str>,
+    language_hint: Option<&str>,
+) -> Value {
+    let res = transcribe_audio_stateless(settings, audio_bytes, mime_type, filename, language_hint).await;
+    let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("ERROR");
+    if status == "ERROR" {
+        let _ = audit::log_audit(
+            db,
+            "VOICE_RECOGNITION_FAILED",
+            "multimodal_voice",
+            Some(&json!({
+                "mime_type": res.get("mime_type").and_then(|v| v.as_str()).unwrap_or("audio/ogg"),
+                "bytes": audio_bytes.len()
+            })),
+            "ERROR",
+            &settings.autonomy_mode,
+        );
+    } else {
+        let _ = audit::log_audit(
+            db,
+            "VOICE_SPEECH_RECOGNIZED",
+            "multimodal_voice",
+            Some(&json!({
+                "status": status,
+                "model": res.get("model"),
+                "provider": res.get("provider"),
+                "mime_type": res.get("mime_type"),
+                "detected_language": res.get("detected_language"),
+                "language_name": res.get("language_name"),
+                "security_flags": res.get("security_flags"),
+            })),
+            status,
+            &settings.autonomy_mode,
+        );
+    }
+    res
 }

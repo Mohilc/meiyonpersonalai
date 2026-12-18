@@ -9,7 +9,7 @@ use crate::memory::retriever::RetrievedMemoryBundle;
 use crate::memory::MemoryManager;
 use crate::models::{AssignmentCreate, LearnedMemoryCreate, ReminderCreate, TaskCreate};
 use crate::services::{
-    academic, autofill, briefing, career, communication, learning, multimodal, okf,
+    academic, autofill, briefing, career, communication, language, learning, multimodal, okf,
     profile, rag_jev, reminders, rl, search, tasks, verification_rag,
 };
 use chrono::Utc;
@@ -176,6 +176,9 @@ pub fn classify_target_agents(query: &str) -> Vec<&'static str> {
     if ["image", "screenshot", "photo", "picture", "ocr", "voice", "audio", "transcribe"].iter().any(|w| q.contains(w)) {
         push_unique(&mut targets, "perception");
     }
+    for id in language::classify_multilingual_agents(query) {
+        push_unique(&mut targets, id);
+    }
     if targets.is_empty() {
         targets.push("supervisor");
     }
@@ -298,7 +301,7 @@ fn openai_tool_schemas(allowed_tools: &[&str]) -> Vec<Value> {
         ("list_reminders_and_memories", ("List both upcoming reminders and learned rules cleanly.", json!({"type": "object", "properties": {}}))),
         ("reflect_and_improve_self", ("Run self-reflection & RL/memory consolidation cycle.", json!({"type": "object", "properties": {}}))),
         ("see_and_recognize_image", ("Analyze/OCR an image URL or data URI.", json!({"type": "object", "properties": {"source": {"type": "string"}, "prompt": {"type": "string"}}, "required": ["source"]}))),
-        ("recognize_voice_message", ("Transcribe a voice recording URL or data URI.", json!({"type": "object", "properties": {"source": {"type": "string"}}, "required": ["source"]}))),
+        ("recognize_voice_message", ("Transcribe a spoken voice recording URL or data URI in any language.", json!({"type": "object", "properties": {"source": {"type": "string"}, "language_hint": {"type": "string", "description": "Optional ISO language code or blank for auto-detection."}}, "required": ["source"]}))),
         ("ask_agent_for_help", ("Delegate a sub-question or sub-task to another specialized peer agent (comms, academic, career, planner, research, security_rag, perception).", json!({"type": "object", "properties": {"target_agent": {"type": "string"}, "task_or_question": {"type": "string"}, "reason": {"type": "string"}}, "required": ["target_agent", "task_or_question", "reason"]}))),
     ]);
 
@@ -535,8 +538,9 @@ pub fn execute_agent_tool<'a>(
             }
             "recognize_voice_message" => {
                 let src = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
+                let lang_hint = args.get("language_hint").and_then(|v| v.as_str());
                 match multimodal::resolve_media_source(settings, src, "audio").await {
-                    Ok((bytes, mime)) => multimodal::transcribe_audio(db, settings, &bytes, Some(&mime), None, None).await,
+                    Ok((bytes, mime)) => multimodal::transcribe_audio(db, settings, &bytes, Some(&mime), None, lang_hint).await,
                     Err(e) => json!({"status": "ERROR", "error": e}),
                 }
             }
@@ -635,6 +639,21 @@ fn run_specialist_fast<'a>(
     mem_bundle: RetrievedMemoryBundle,
     rl_choice: Value,
 ) -> BoxFuture<'a, String> {
+    run_specialist_fast_with_lang(db, settings, gateway, ctx, agent_id, query, mem_bundle, rl_choice, None, false)
+}
+
+fn run_specialist_fast_with_lang<'a>(
+    db: &'a Db,
+    settings: &'a AppSettings,
+    gateway: &'a GatewayState,
+    ctx: &'a mut WorkflowRunCtx,
+    agent_id: &'a str,
+    query: &'a str,
+    mem_bundle: RetrievedMemoryBundle,
+    rl_choice: Value,
+    language_hint: Option<&'a str>,
+    is_voice: bool,
+) -> BoxFuture<'a, String> {
     Box::pin(async move {
         let spec = get_agent_spec(agent_id);
         let casual = agent_id == "supervisor" && is_casual_conversational(query);
@@ -648,6 +667,9 @@ fn run_specialist_fast<'a>(
 
         let prof_name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
         let rl_guidance = rl::build_rl_prompt_guidance(&rl_choice);
+        let in_lang = language::detect_language(query, language_hint);
+        let reply_override = language::requested_reply_language(query);
+        let lang_directive = language::language_prompt_directive(&in_lang, reply_override.as_ref(), is_voice);
         let rl_action = rl_choice
             .get("action_name")
             .and_then(|v| v.as_str())
@@ -672,6 +694,7 @@ fn run_specialist_fast<'a>(
         let sys_prompt = format!(
             "You are Meiyon, {}'s warm, sharp, genuinely human personal assistant ({}: {}).\n\
             {}\n\
+            {}\n\
             Voice & Efficiency Rules:\n\
             - Reply ONLY to what was asked cleanly and naturally — zero corporate fluff, zero 'As an AI...', zero unsolicited topics (never bring up attendance, jobs, `.env`, internal codes like `NO_EVIDENCE`/`sandbox`, or approvals unless directly relevant).\n\
             - Speak like a trusted friend/colleague texting {} with natural contractions and complete sentences.\n\
@@ -680,6 +703,7 @@ fn run_specialist_fast<'a>(
             spec.short_role,
             spec.description,
             rl_guidance,
+            lang_directive,
             prof_name,
             mem_section,
             if rag_block.is_empty() { String::new() } else { format!("\n{}", rag_block) }
@@ -901,9 +925,15 @@ fn is_write_or_complex_query(query: &str) -> bool {
         "snooze", "dismiss", "complete ", "finish ", "post ", "publish",
         "connect", "invite", "remember", "forget", "apply", "tailor",
         "autofill", "search ", "google", "discover", "verify", "http://", "https://",
+        "याद", "भेज", "जोड़", "बना", "खोज", "ढूंढ",
+        "സൃഷ്ട", "അയക്കൂ", "ഓർമ്മ", "തിരയൂ",
+        "recuerda", "envía", "envia", "crea", "busca",
+        "rappelle", "envoie", "cherche", "erinnere", "sende",
+        "ذكرني", "أرسل", "ابحث",
     ]
     .iter()
     .any(|k| low.contains(k))
+        || language::requested_reply_language(query).is_some()
 }
 
 fn can_fast_fact_gather(agent_id: &str, query: &str) -> bool {
@@ -919,7 +949,24 @@ pub async fn run_collaborative_agent(
     platform: &str,
     session_id: &str,
 ) -> Value {
+    run_collaborative_agent_with_language(db, settings, gateway, query, platform, session_id, None, false).await
+}
+
+pub async fn run_collaborative_agent_with_language(
+    db: &Db,
+    settings: &AppSettings,
+    gateway: &GatewayState,
+    query: &str,
+    platform: &str,
+    session_id: &str,
+    language_hint: Option<&str>,
+    is_voice: bool,
+) -> Value {
     let t0 = std::time::Instant::now();
+    let in_lang = language::detect_language(query, language_hint);
+    let reply_override = language::requested_reply_language(query);
+    let effective_reply_lang = reply_override.clone().unwrap_or_else(|| in_lang.clone());
+    let lang_directive = language::language_prompt_directive(&in_lang, reply_override.as_ref(), is_voice);
 
     // 0. Pre-inference prompt-injection, role-breakout & encoded smuggling firewall
     let sec_scan = crate::gateway::security::scan_text(query);
@@ -998,15 +1045,18 @@ pub async fn run_collaborative_agent(
         let fact = deterministic_agent_response(db, settings, gateway, &mut ctx, primary, query).await;
         if has_llm {
             let polish_prompt = format!(
-                "{} asked: \"{}\"\n\nReal data fetched:\n{}\n\n{}\nReply directly to {} in 1-3 warm, natural human sentences ending cleanly (never cut off mid-sentence).",
-                prof_name, query, fact, rl::build_rl_prompt_guidance(&rl_choice), prof_name
+                "{} asked: \"{}\"\n\nReal data fetched:\n{}\n\n{}\n{}\nReply directly to {} in 1-3 warm, natural human sentences ending cleanly (never cut off mid-sentence).",
+                prof_name, query, fact, rl::build_rl_prompt_guidance(&rl_choice), lang_directive, prof_name
             );
             ctx.last_model = settings.nvidia_general_model.clone();
             crate::services::llm::generate_completion(
                 gateway,
                 settings,
                 &polish_prompt,
-                Some("You are Meiyon, replying directly to Mohil like a warm, helpful friend/colleague. Use natural contractions, zero robot headers."),
+                Some(&format!(
+                    "You are Meiyon, replying directly to {} like a warm, helpful friend/colleague. {} Use natural contractions, zero robot headers.",
+                    prof_name, lang_directive
+                )),
                 &[],
                 "fast",
                 500,
@@ -1018,7 +1068,7 @@ pub async fn run_collaborative_agent(
             fact
         }
     } else if targets.len() == 1 {
-        run_specialist_fast(
+        run_specialist_fast_with_lang(
             db,
             settings,
             gateway,
@@ -1027,6 +1077,8 @@ pub async fn run_collaborative_agent(
             query,
             pre.bundle.clone(),
             rl_choice.clone(),
+            language_hint,
+            is_voice,
         )
         .await
     } else {
@@ -1043,7 +1095,7 @@ pub async fn run_collaborative_agent(
                     let ans = if can_fast_fact_gather(agent, query) {
                         deterministic_agent_response(db, settings, gateway, &mut sub_ctx, agent, query).await
                     } else {
-                        run_specialist_fast(
+                        run_specialist_fast_with_lang(
                             db,
                             settings,
                             gateway,
@@ -1052,6 +1104,8 @@ pub async fn run_collaborative_agent(
                             query,
                             bundle_clone,
                             rl_clone,
+                            language_hint,
+                            is_voice,
                         )
                         .await
                     };
@@ -1077,18 +1131,22 @@ pub async fn run_collaborative_agent(
         let combined = domain_notes.join("\n\n");
         if has_llm && domain_notes.len() > 1 {
             let synth_prompt = format!(
-                "{} asked: \"{}\"\n\nReal updates gathered:\n{}\n\n{}\nWeave all points into one short, warm, conversational response (2-4 crisp sentences, finish every sentence cleanly).",
+                "{} asked: \"{}\"\n\nReal updates gathered:\n{}\n\n{}\n{}\nWeave all points into one short, warm, conversational response (2-4 crisp sentences, finish every sentence cleanly).",
                 prof_name,
                 query,
                 combined,
-                rl::build_rl_prompt_guidance(&rl_choice)
+                rl::build_rl_prompt_guidance(&rl_choice),
+                lang_directive
             );
             ctx.last_model = settings.nvidia_general_model.clone();
             crate::services::llm::generate_completion(
                 gateway,
                 settings,
                 &synth_prompt,
-                Some("Weave these updates into one concise, warm, conversational human reply. Zero headers or robot tags; complete every sentence."),
+                Some(&format!(
+                    "Weave these updates into one concise, warm, conversational human reply. {} Zero headers or robot tags; complete every sentence.",
+                    lang_directive
+                )),
                 &[],
                 "fast",
                 550,
@@ -1180,6 +1238,10 @@ pub async fn run_collaborative_agent(
         "rl_feedback_applied": feedback_evt,
         "latency_ms": elapsed_ms,
         "model_used": ctx.last_model,
+        "detected_language": in_lang.code,
+        "language_name": in_lang.name,
+        "reply_language": effective_reply_lang.name,
+        "is_voice": is_voice,
         "reply": final_reply,
     })
 }

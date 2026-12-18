@@ -36,17 +36,39 @@ pub fn detect_memory_intent(text: &str) -> MemoryIntentInfo {
     }
 
     let forget_re = Regex::new(
-        r"(?i)^(?:please\s+)?(?:forget|erase|remove|delete|drop|stop remembering)(?:\s+(?:that|this|about|my\s+memory\s+(?:of|about)?|the\s+memory\s+(?:of|about)?))?[:\s]+(.+)$"
+        r"(?i)^(?:please\s+)?(?:forget|erase|remove|delete|drop|stop remembering|recuerda olvidar|olvida|oublie|vergiss)(?:\s+(?:that|this|about|my\s+memory\s+(?:of|about)?|the\s+memory\s+(?:of|about)?))?[:\s]+(.+)$"
     ).unwrap();
     if let Some(c) = forget_re.captures(clean) {
         return MemoryIntentInfo { intent: "FORGET".into(), sync_required: true, payload: c[1].trim().to_string() };
     }
 
+    for intl_forget in ["भूल जाओ", "याद मत रख", "മറക്കൂ", "انسى", "توقف عن تذكر"] {
+        if let Some(rest) = clean.strip_prefix(intl_forget) {
+            let p = rest.trim_start_matches(|c: char| c == ':' || c == ',' || c.is_whitespace());
+            if !p.is_empty() {
+                return MemoryIntentInfo { intent: "FORGET".into(), sync_required: true, payload: p.to_string() };
+            }
+        }
+    }
+
     let save_re1 = Regex::new(
-        r"(?i)^(?:hey\s+meiyon[,\s]+)?(?:please\s+)?(?:remember|note down|keep in mind|save|store|don't forget|do not forget|never forget)(?:\s+(?:that|this))?[:\s,]+(.+)$"
+        r"(?i)^(?:hey\s+meiyon[,\s]+)?(?:please\s+)?(?:remember|note down|keep in mind|save|store|don't forget|do not forget|never forget|recuerda|no olvides|souviens[- ]toi|n'oublie pas|merke dir|vergiss nicht)(?:\s+(?:that|this|que|dass))?[:\s,]+(.+)$"
     ).unwrap();
     if let Some(c) = save_re1.captures(clean) {
         return MemoryIntentInfo { intent: "EXPLICIT_SAVE".into(), sync_required: true, payload: c[1].trim().to_string() };
+    }
+
+    for intl_save in [
+        "याद रखना कि", "याद रखना", "याद रखो", "नोट कर लो",
+        "ഓർത്തു വെക്കൂ", "മറക്കരുത്", "എപ്പോഴും ഓർക്കുക",
+        "تذكر أن", "لا تنس", "याद रखिए",
+    ] {
+        if let Some(rest) = clean.strip_prefix(intl_save) {
+            let p = rest.trim_start_matches(|c: char| c == ':' || c == ',' || c.is_whitespace());
+            if !p.is_empty() {
+                return MemoryIntentInfo { intent: "EXPLICIT_SAVE".into(), sync_required: true, payload: p.to_string() };
+            }
+        }
     }
 
     let save_re2 = Regex::new(r"(?i)^(?:from now on|going forward|always remember)[,\s]+(.+)$").unwrap();
