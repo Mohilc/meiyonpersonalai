@@ -98,17 +98,6 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
             name
         );
     }
-    let detected = language::detect_language(prompt, None);
-    if !detected.is_english {
-        return language::localize_offline_greeting(
-            &detected,
-            &name,
-            &format!(
-                "Got it, {}. Tell me what you'd like handled — Gmail, LinkedIn, tasks, reminders, or job search — and I'll jump right on it.",
-                name
-            ),
-        );
-    }
 
     if [
         "who are you", "what can you do", "help me", "introduce yourself",
@@ -121,17 +110,6 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
             name
         );
     }
-    let detected = language::detect_language(prompt, None);
-    if !detected.is_english {
-        return language::localize_offline_greeting(
-            &detected,
-            &name,
-            &format!(
-                "Got it, {}. Tell me what you'd like handled — Gmail, LinkedIn, tasks, reminders, or job search — and I'll jump right on it.",
-                name
-            ),
-        );
-    }
 
     if [
         "hi", "hello", "hey", "good morning", "good afternoon", "good evening", "how are you", "what's up", "whats up", "yo",
@@ -142,17 +120,6 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
         return format!(
             "{}, {}! Hope your day is going well. Want me to pull up your unread emails, check attendance, give you today's rundown, or dig into AI/ML openings?",
             day_greeting, name
-        );
-    }
-    let detected = language::detect_language(prompt, None);
-    if !detected.is_english {
-        return language::localize_offline_greeting(
-            &detected,
-            &name,
-            &format!(
-                "Got it, {}. Tell me what you'd like handled — Gmail, LinkedIn, tasks, reminders, or job search — and I'll jump right on it.",
-                name
-            ),
         );
     }
 
@@ -170,17 +137,6 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
         return format!(
             "Heads up, {}: your attendance is at {:.1}% ({}/{} classes), which puts you under 75%. Let's prioritize your upcoming lectures so it bounces back quickly.",
             name, sum.overall_percentage, sum.total_attended, sum.total_classes
-        );
-    }
-    let detected = language::detect_language(prompt, None);
-    if !detected.is_english {
-        return language::localize_offline_greeting(
-            &detected,
-            &name,
-            &format!(
-                "Got it, {}. Tell me what you'd like handled — Gmail, LinkedIn, tasks, reminders, or job search — and I'll jump right on it.",
-                name
-            ),
         );
     }
 

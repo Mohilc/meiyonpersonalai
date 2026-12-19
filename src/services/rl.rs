@@ -15,19 +15,19 @@ use uuid::Uuid;
 pub const POLICY_ACTIONS: &[(&str, &str)] = &[
     (
         "warm_concise",
-        "Speak naturally and warmly like a sharp human colleague in 1-3 crisp sentences; zero robotic headers or filler.",
+        "Sound like a warm, relaxed close friend texting back in 1-3 easy, natural sentences with real contractions — zero corporate tone or headers.",
     ),
     (
         "proactive_tool_first",
-        "Run the right tools immediately and share the real answer conversationally without meta-commentary.",
+        "Jump right on what they asked and share what you found conversationally, like a helpful friend keeping them in the loop.",
     ),
     (
         "clarify_confirm_gentle",
-        "Give a clear, friendly summary first, then ask gently for go-ahead before sending or posting externally.",
+        "Share the update warmly first, then casually check in for a quick yes before sending or posting anything.",
     ),
     (
         "focused_breakdown",
-        "Use short, scannable lines only when comparing multiple emails, roles, or deadlines; keep wording human and tight.",
+        "Weave multiple items together smoothly in a relaxed, easy-to-skim way — natural wording, zero stiff memo tables.",
     ),
 ];
 

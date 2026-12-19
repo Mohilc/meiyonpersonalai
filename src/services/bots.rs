@@ -167,7 +167,7 @@ pub async fn handle_incoming_text_with_context(
     }
 
     // 2. /agents
-    if matches!(cmd.as_str(), "/agents" | "agents" | "how many agents") {
+    if cmd == "/agents" {
         let st = agents::get_network_status(db);
         let list = st
             .get("agents")
@@ -191,7 +191,7 @@ pub async fn handle_incoming_text_with_context(
     }
 
     // 3. /briefing
-    if matches!(cmd.as_str(), "/briefing" | "briefing" | "daily briefing") {
+    if cmd == "/briefing" {
         let b = briefing::generate_daily_briefing(db);
         let prio = if b.top_priorities.is_empty() {
             "Nothing urgent sitting on top right now".to_string()
@@ -268,11 +268,8 @@ pub async fn handle_incoming_text_with_context(
         };
     }
 
-    // 5. Gmail Inbox Commands
-    if matches!(
-        cmd.as_str(),
-        "/emails" | "emails" | "check emails" | "check my emails" | "check gmail" | "inbox" | "check inbox" | "my inbox"
-    ) {
+    // 5. Gmail Inbox Shortcut (/emails only — natural text uses warm humanized multi-agent path)
+    if cmd == "/emails" {
         let res = gmail::list_unread_emails(db, settings, "", 5, true).await;
         let msgs = communication::list_email_messages(db, 5, "");
         let live_ok = res.get("live_synced").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -363,7 +360,7 @@ pub async fn handle_incoming_text_with_context(
     }
 
     // 6. /linkedin
-    if matches!(cmd.as_str(), "/linkedin" | "linkedin" | "check linkedin") {
+    if cmd == "/linkedin" {
         let li = linkedin::list_recent_messages(db, settings, 5).await;
         let arr = li.get("interactions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let auth_status = li.get("auth_status").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
@@ -397,7 +394,7 @@ pub async fn handle_incoming_text_with_context(
     }
 
     // 7. /attendance, /tasks, /reminders, /memory
-    if matches!(cmd.as_str(), "/attendance" | "attendance") {
+    if cmd == "/attendance" {
         let s = academic::get_attendance_summary(db);
         let subs: Vec<String> = s
             .subjects
@@ -411,7 +408,7 @@ pub async fn handle_incoming_text_with_context(
             subs.join("\n")
         );
     }
-    if matches!(cmd.as_str(), "/tasks" | "tasks") {
+    if cmd == "/tasks" {
         let t = tasks::list_tasks(db, None, 10);
         if t.is_empty() {
             return "Your task list is completely clear right now.".into();
@@ -419,7 +416,7 @@ pub async fn handle_incoming_text_with_context(
         let lines: Vec<String> = t.iter().map(|x| format!("• {} ({} — {})", x.title, x.priority, x.status)).collect();
         return format!("Here's what's on your task list ({}):\n\n{}", lines.len(), lines.join("\n"));
     }
-    if matches!(cmd.as_str(), "/reminders" | "reminders" | "/memory" | "memories") {
+    if matches!(cmd.as_str(), "/reminders" | "/memory") {
         return learning::build_one_by_one_reminder_and_memory_list(db);
     }
 
@@ -449,21 +446,29 @@ pub async fn send_telegram_chat_action(client: &Client, settings: &AppSettings, 
     let _ = client.post(url).json(&json!({"chat_id": chat_id, "action": "typing"})).send().await;
 }
 
+fn is_safe_telegram_markdown(text: &str) -> bool {
+    let stars = text.chars().filter(|&c| c == '*').count();
+    let ticks = text.chars().filter(|&c| c == '`').count();
+    let under = text.chars().filter(|&c| c == '_').count();
+    stars % 2 == 0 && ticks % 2 == 0 && under % 2 == 0 && !text.contains("http")
+}
+
 pub async fn send_telegram_message(client: &Client, settings: &AppSettings, chat_id: &str, text: &str) -> bool {
     if settings.telegram_bot_token.trim().is_empty() {
         return false;
     }
     let url = format!("https://api.telegram.org/bot{}/sendMessage", settings.telegram_bot_token.trim());
-    if let Ok(resp) = client
-        .post(&url)
-        .json(&json!({"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}))
-        .send()
-        .await
-    {
+    // Skip legacy Markdown on unbalanced markers or URLs/snake_case to avoid HTTP 400 double-RTT stalls
+    let payload = if is_safe_telegram_markdown(text) {
+        json!({"chat_id": chat_id, "text": text, "parse_mode": "Markdown"})
+    } else {
+        json!({"chat_id": chat_id, "text": text})
+    };
+    if let Ok(resp) = client.post(&url).json(&payload).send().await {
         if resp.status().is_success() {
             return true;
         }
-        if resp.status().as_u16() == 400 {
+        if resp.status().as_u16() == 400 && payload.get("parse_mode").is_some() {
             if let Ok(retry) = client.post(&url).json(&json!({"chat_id": chat_id, "text": text})).send().await {
                 return retry.status().is_success();
             }
@@ -535,9 +540,12 @@ pub async fn handle_telegram_message_payload(
         });
 
     if let Some(voice) = voice_obj {
-        send_telegram_chat_action(client, settings, &chat_id).await;
         if let Some(fid) = voice.get("file_id").and_then(|v| v.as_str()) {
-            if let Some((bytes, fpath)) = download_telegram_file(client, settings, fid).await {
+            let (_, dl_opt) = tokio::join!(
+                send_telegram_chat_action(client, settings, &chat_id),
+                download_telegram_file(client, settings, fid)
+            );
+            if let Some((bytes, fpath)) = dl_opt {
                 let mime = voice.get("mime_type").and_then(|v| v.as_str());
                 let asr = multimodal::transcribe_audio(db, settings, &bytes, mime, Some(&fpath), None).await;
                 let st_str = asr.get("status").and_then(|v| v.as_str()).unwrap_or("ERROR");
@@ -563,14 +571,14 @@ pub async fn handle_telegram_message_payload(
                     )
                     .await;
                     if is_eng {
-                        format!("🎤 *Heard:* \"{}\"\n\n{}", transcript, agent_reply)
+                        agent_reply
                     } else {
-                        format!("🎤 *Heard ({}):* \"{}\"\n\n{}", lang_name, transcript, agent_reply)
+                        format!("({}: \"{}\")\n\n{}", lang_name, transcript, agent_reply)
                     }
                 } else if st_str == "NO_SPEECH" {
-                    "I received your voice note, though I didn't hear clear speech. Could you send it again?".into()
+                    "Didn't catch clear words in that voice note — mind sending it once more?".into()
                 } else {
-                    format!("⚠️ {}", asr.get("error").and_then(|v| v.as_str()).unwrap_or("Voice recognition unavailable"))
+                    asr.get("error").and_then(|v| v.as_str()).unwrap_or("Couldn't transcribe that voice note right now.").to_string()
                 };
                 send_telegram_message(client, settings, &chat_id, &reply).await;
                 return Some(reply);
@@ -591,20 +599,22 @@ pub async fn handle_telegram_message_payload(
         });
 
     if let Some(fid) = photo_fid {
-        send_telegram_chat_action(client, settings, &chat_id).await;
-        if let Some((bytes, fpath)) = download_telegram_file(client, settings, fid).await {
+        let (_, dl_opt) = tokio::join!(
+            send_telegram_chat_action(client, settings, &chat_id),
+            download_telegram_file(client, settings, fid)
+        );
+        if let Some((bytes, fpath)) = dl_opt {
             let ext = std::path::Path::new(&fpath).extension().and_then(|s| s.to_str());
             let vis = multimodal::recognize_image(
                 db,
                 Some(gateway),
                 settings,
                 &bytes,
-                if caption.is_empty() { "Describe and analyze all key text/details in this image." } else { caption },
+                if caption.is_empty() { "Look at this image and tell me naturally what's in it and any key text/details." } else { caption },
                 ext,
             )
             .await;
-            let analysis = vis.get("analysis").and_then(|v| v.as_str()).unwrap_or("Analyzed image.");
-            let reply = format!("👁️ *Image Analysis:*\n{}", analysis);
+            let reply = vis.get("analysis").and_then(|v| v.as_str()).unwrap_or("Couldn't read that image clearly — want to try another angle?").to_string();
             send_telegram_message(client, settings, &chat_id, &reply).await;
             return Some(reply);
         }
@@ -626,7 +636,13 @@ pub async fn run_continuous_telegram_poller(
     settings: std::sync::Arc<std::sync::RwLock<AppSettings>>,
     gateway: std::sync::Arc<GatewayState>,
 ) {
-    let client = Client::builder().timeout(Duration::from_secs(32)).build().unwrap_or_default();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(32))
+        .connect_timeout(Duration::from_secs(3))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
+        .build()
+        .unwrap_or_default();
     loop {
         let cfg = settings.read().unwrap().clone();
         if !cfg.telegram_enabled || cfg.telegram_bot_token.trim().is_empty() {
@@ -724,9 +740,9 @@ pub async fn handle_whatsapp_webhook(
                         )
                         .await;
                         return if is_eng {
-                            format!("🎤 *Heard:* \"{}\"\n\n{}", t, rep)
+                            rep
                         } else {
-                            format!("🎤 *Heard ({}):* \"{}\"\n\n{}", lang_name, t, rep)
+                            format!("({}: \"{}\")\n\n{}", lang_name, t, rep)
                         };
                     } else if st_str == "NO_SPEECH" {
                         return "I received your voice note, though I didn't hear clear speech. Could you say that again?".into();

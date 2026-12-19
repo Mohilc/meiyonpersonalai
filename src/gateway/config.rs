@@ -184,6 +184,14 @@ impl Default for GatewayConfig {
                 api_keys: vec!["ollama".to_string()],
             },
         );
+        providers.insert(
+            "gemini".to_string(),
+            ProviderConfig {
+                base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+                timeout_ms: 8000,
+                api_keys: vec![],
+            },
+        );
         Self {
             server: ServerConfig::default(),
             security: SecurityConfig::default(),
@@ -326,7 +334,14 @@ impl GatewayConfig {
                 }
             };
 
-            // Fast prose lane: measured 689-785ms on nano-omni (enable_thinking=false), 737-1111ms on lightning
+            let has_gemini = cfg
+                .providers
+                .get("gemini")
+                .map(|p| !p.api_keys.is_empty())
+                .unwrap_or(false);
+            let gemini_fast_model = env_or("GEMINI_FAST_MODEL", "gemini-3.1-flash-lite");
+
+            // Fast humanized prose lane: Gemini 3.1 Flash-Lite (773ms, ultra-human) -> Nemotron Lightning -> Nano Omni -> Qwen4
             let mut fast_chain = Vec::new();
             if ft_enabled {
                 fast_chain.push(RouteTarget {
@@ -336,12 +351,20 @@ impl GatewayConfig {
                     output_cost_per_1m: 0.0,
                 });
             }
-            push_unique_target(&mut fast_chain, active_fast_default, 0.15, 0.45);
+            if has_gemini {
+                fast_chain.push(RouteTarget {
+                    provider: "gemini".to_string(),
+                    model: gemini_fast_model.clone(),
+                    input_cost_per_1m: 0.10,
+                    output_cost_per_1m: 0.40,
+                });
+            }
             push_unique_target(&mut fast_chain, active_lightning_default, 0.15, 0.45);
+            push_unique_target(&mut fast_chain, active_fast_default, 0.15, 0.45);
             push_unique_target(&mut fast_chain, &gen_model, 0.15, 0.45);
             push_unique_target(&mut fast_chain, active_qwen_fallback, 0.15, 0.45);
 
-            // Auto/tool lane: measured 993ms tool-calling on lightning (enable_thinking=false)
+            // Auto/tool lane: Nemotron Lightning (993ms tool-calling) -> Gemini 3.1 Flash-Lite -> Nano Omni -> Qwen4
             let mut auto_chain = Vec::new();
             if ft_enabled {
                 auto_chain.push(RouteTarget {
@@ -352,6 +375,14 @@ impl GatewayConfig {
                 });
             }
             push_unique_target(&mut auto_chain, active_lightning_default, 0.15, 0.45);
+            if has_gemini {
+                auto_chain.push(RouteTarget {
+                    provider: "gemini".to_string(),
+                    model: gemini_fast_model.clone(),
+                    input_cost_per_1m: 0.10,
+                    output_cost_per_1m: 0.40,
+                });
+            }
             push_unique_target(&mut auto_chain, active_fast_default, 0.15, 0.45);
             push_unique_target(&mut auto_chain, active_qwen_fallback, 0.15, 0.45);
 
@@ -360,6 +391,14 @@ impl GatewayConfig {
             push_unique_target(&mut reasoning_chain, &reas_model, 0.25, 0.75);
             push_unique_target(&mut reasoning_chain, active_qwen_fallback, 0.20, 0.60);
             push_unique_target(&mut reasoning_chain, active_ultra_default, 0.45, 1.35);
+            if has_gemini {
+                reasoning_chain.push(RouteTarget {
+                    provider: "gemini".to_string(),
+                    model: gemini_fast_model,
+                    input_cost_per_1m: 0.10,
+                    output_cost_per_1m: 0.40,
+                });
+            }
 
             cfg.routes.insert("meiyon-fast".to_string(), fast_chain);
             cfg.routes.insert("meiyon-auto".to_string(), auto_chain);

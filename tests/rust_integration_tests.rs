@@ -75,6 +75,7 @@ async fn setup_test_server() -> TestHarness {
     cfg.zapier_linkedin_mcp_url = String::new();
     cfg.linkedin_li_at_cookie = String::new();
     cfg.linkedin_access_token = String::new();
+    cfg.gemini_api_key = String::new();
 
     let db = Db::new(cfg.db_path.clone());
     db.init(&cfg.autonomy_mode).unwrap();
@@ -1361,9 +1362,13 @@ async fn test_model_response_quality_and_cleanliness() {
         "All 3 tasks are scheduled for today."
     );
 
-    // 3. Gateway routing favors measured sub-second Nemotron models (no hanging minimax fallback)
+    // 3. Gateway routing registers Gemini 3.1 Flash-Lite + fast Nemotron models (no hanging minimax fallback)
     let gw_cfg = GatewayConfig::load();
+    assert!(gw_cfg.providers.contains_key("gemini"));
     assert!(gw_cfg.providers["nvidia_nim"].timeout_ms <= 12_000);
+    assert!(gw_cfg.routes["meiyon-fast"]
+        .iter()
+        .any(|t| t.model == "nvidia/nemotron-3.5-lightning-30b-a3b"));
     assert!(gw_cfg.routes["meiyon-fast"]
         .iter()
         .any(|t| t.model == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"));

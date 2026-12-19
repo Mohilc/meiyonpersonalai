@@ -18,7 +18,11 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
 use uuid::Uuid;
+
+static LAST_LIVE_EMAIL_SYNC_MS: AtomicI64 = AtomicI64::new(0);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentSpec {
@@ -675,7 +679,9 @@ fn run_specialist_fast_with_lang<'a>(
             .and_then(|v| v.as_str())
             .unwrap_or("warm_concise");
 
-        let has_llm = settings.ai_provider == "nvidia_nim" && !settings.nvidia_key_pool("general").is_empty();
+        let has_llm = settings.ai_provider != "local_heuristic"
+            && (!settings.nvidia_key_pool("general").is_empty()
+                || !settings.gemini_api_key.trim().is_empty());
         if !has_llm {
             return deterministic_agent_response(db, settings, gateway, ctx, spec.id, query).await;
         }
@@ -692,15 +698,14 @@ fn run_specialist_fast_with_lang<'a>(
         };
 
         let sys_prompt = format!(
-            "You are Meiyon, {}'s sharp, warm, human personal AI manager ({}: {}).\n\
+            "You are Meiyon, {}'s close friend and genuinely sharp personal assistant texting him on Telegram/WhatsApp ({}: {}).\n\
             {}\n\
             {}\n\
-            Response Quality & Grounding Rules:\n\
-            - Answer what {} asked directly FIRST using concrete details (names, dates, counts, statuses, next actions) from memory or tool results.\n\
-            - Never open with empty filler ('Certainly!', 'Sure thing!', 'Great question!', 'I'd be happy to', 'As an AI...').\n\
-            - Use natural contractions and conversational rhythm; keep simple replies to 1-2 crisp sentences and use tidy bullet points only when comparing 3+ concrete items.\n\
-            - Never expose internal implementation details, `.env` keys, 'Control Center', 'NO_EVIDENCE', 'sandbox', or unsolicited topics.\n\
-            - Never invent emails, jobs, URLs, or dates not returned by a tool or saved memory; if live sync needs fresh auth, say so in one clear sentence.\n\n{}{}",
+            How to sound human:\n\
+            - Talk like a trusted, relaxed friend who happens to stay super organized — warm, real, natural contractions ('you're', 'don't', 'that's'), occasional light empathy or humor that fits {}'s mood.\n\
+            - Weave real facts (names, dates, emails, numbers) smoothly into conversational sentences; skip stiff memo headers, bullet walls for 1-2 items, and fake corporate fluff ('Certainly!', 'As an AI...').\n\
+            - Never mention `.env`, 'Control Center', 'NO_EVIDENCE', 'sandbox', or unrelated topics.\n\
+            - Only cite emails, jobs, links, or dates from memory or tool results; never make them up.\n\n{}{}",
             prof_name,
             spec.short_role,
             spec.description,
@@ -751,7 +756,7 @@ fn run_specialist_fast_with_lang<'a>(
                 model: route_model.into(),
                 messages: messages.clone(),
                 stream: false,
-                temperature: Some(0.60),
+                temperature: Some(if casual { 0.72 } else { 0.45 }),
                 extra,
             };
             let Ok(resp) = crate::gateway::execute_non_streaming(gateway, "internal", req, false, &axum::http::HeaderMap::new()).await else {
@@ -824,7 +829,50 @@ async fn deterministic_agent_response(
             let mut parts = Vec::new();
 
             if wants_mail {
-                let res = execute_agent_tool(db, settings, gateway, ctx, "comms", "get_recent_inbox_emails", &json!({"limit": 5, "sync_live": true})).await;
+                let wants_forced_refresh = ["refresh", "sync", "reload", "force"]
+                    .iter()
+                    .any(|w| ql.contains(w));
+                let cached_msgs = communication::list_email_messages(db, 5, "");
+                let now_ms = Utc::now().timestamp_millis();
+                let last_ms = LAST_LIVE_EMAIL_SYNC_MS.load(Ordering::Relaxed);
+                let cache_stale = now_ms.saturating_sub(last_ms) > 120_000;
+
+                let res = if !cached_msgs.is_empty() && !wants_forced_refresh {
+                    // Instant cache-first (<5ms); kick off non-blocking background refresh if >2 min stale
+                    if cache_stale && settings.gmail_mcp_enabled {
+                        LAST_LIVE_EMAIL_SYNC_MS.store(now_ms, Ordering::Relaxed);
+                        let db_bg = db.clone();
+                        let cfg_bg = settings.clone();
+                        tokio::spawn(async move {
+                            let _ = crate::mcp::gmail::list_unread_emails(&db_bg, &cfg_bg, "", 5, true).await;
+                        });
+                    }
+                    ctx.tools_invoked.push("get_recent_inbox_emails".to_string());
+                    json!({
+                        "status": "SUCCESS",
+                        "live_synced": !cache_stale,
+                        "messages": cached_msgs,
+                    })
+                } else {
+                    match tokio::time::timeout(
+                        Duration::from_secs(6),
+                        execute_agent_tool(db, settings, gateway, ctx, "comms", "get_recent_inbox_emails", &json!({"limit": 5, "sync_live": true})),
+                    )
+                    .await
+                    {
+                        Ok(val) => {
+                            if val.get("live_synced").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                LAST_LIVE_EMAIL_SYNC_MS.store(now_ms, Ordering::Relaxed);
+                            }
+                            val
+                        }
+                        Err(_) => json!({
+                            "status": "CACHE_TIMEOUT",
+                            "live_synced": false,
+                            "messages": cached_msgs,
+                        }),
+                    }
+                };
                 let live_ok = res.get("live_synced").and_then(|v| v.as_bool()).unwrap_or(false);
                 let msgs = res.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                 let top: Vec<String> = msgs
@@ -1162,30 +1210,32 @@ pub async fn run_collaborative_agent_with_language(
 
     let primary = targets[0];
     let mut ctx = WorkflowRunCtx::new(session_id, platform, primary);
-    let has_llm = settings.ai_provider == "nvidia_nim" && !settings.nvidia_key_pool("general").is_empty();
+    let has_llm = settings.ai_provider != "local_heuristic"
+        && (!settings.nvidia_key_pool("general").is_empty()
+            || !settings.gemini_api_key.trim().is_empty());
     let prof_name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
 
     let final_reply = if targets.len() == 1 && can_fast_fact_gather(primary, query) {
-        // Ultra-fast single-pass: fetch rich real facts (<20ms DB / live sync), then synthesize clearly on meiyon-fast
+        // Ultra-fast single-pass: fetch cache-first real facts (<5ms DB), then reply warmly on meiyon-fast
         let fact = deterministic_agent_response(db, settings, gateway, &mut ctx, primary, query).await;
         if has_llm {
             let polish_prompt = format!(
-                "{} asked: \"{}\"\n\nReal grounded data:\n{}\n\n{}\n{}\nGive {} a direct, clear, helpful human answer based ONLY on the grounded data above. Start straight with the key takeaway (names, numbers, dates), zero filler greeting, complete every sentence cleanly.",
+                "{} texted: \"{}\"\n\nNotes from his account:\n{}\n\n{}\n{}\nReply to {} like a relaxed, sharp close friend texting him back — warm, natural, real contractions, weaving the actual names/subjects/numbers naturally without sounding like a report or bullet memo. Only mention facts from the notes above.",
                 prof_name, query, fact, rl::build_rl_prompt_guidance(&rl_choice), lang_directive, prof_name
             );
-            ctx.last_model = settings.nvidia_general_model.clone();
+            ctx.last_model = "meiyon-fast".to_string();
             crate::services::llm::generate_completion(
                 gateway,
                 settings,
                 &polish_prompt,
                 Some(&format!(
-                    "You are Meiyon replying to {}. {} Be sharp, warm, and direct: state concrete facts first, use natural contractions, never start with 'Sure!' or 'Of course!', and finish every sentence cleanly.",
+                    "You are Meiyon, {}'s warm, genuinely human friend and personal assistant texting on Telegram/WhatsApp. {} Talk naturally like a real person — never stiff, robotic, or corporate — and finish every sentence cleanly.",
                     prof_name, lang_directive
                 )),
                 &[],
                 "fast",
                 280,
-                0.5,
+                0.72,
             )
             .await
             .unwrap_or(fact)
@@ -1256,26 +1306,26 @@ pub async fn run_collaborative_agent_with_language(
         let combined = domain_notes.join("\n\n");
         if has_llm && domain_notes.len() > 1 {
             let synth_prompt = format!(
-                "{} asked: \"{}\"\n\nReal grounded updates across domains:\n{}\n\n{}\n{}\nSynthesize all points into one crisp, warm, natural response starting with the highest-priority answer first (finish every sentence cleanly).",
+                "{} texted: \"{}\"\n\nUpdates from his account:\n{}\n\n{}\n{}\nWeave everything naturally into one warm, relaxed, human message like a close friend keeping him posted — smooth flow, contractions, zero memo headers or robot tags.",
                 prof_name,
                 query,
                 combined,
                 rl::build_rl_prompt_guidance(&rl_choice),
                 lang_directive
             );
-            ctx.last_model = settings.nvidia_general_model.clone();
+            ctx.last_model = "meiyon-fast".to_string();
             crate::services::llm::generate_completion(
                 gateway,
                 settings,
                 &synth_prompt,
                 Some(&format!(
-                    "Synthesize these grounded updates into one concise, helpful human reply. {} Lead with actionable details, zero robot headers or filler greetings; complete every sentence.",
-                    lang_directive
+                    "You are Meiyon, {}'s warm, sharp human friend texting on Telegram/WhatsApp. {} Keep it natural, easy to read, reassuring, and factually grounded.",
+                    prof_name, lang_directive
                 )),
                 &[],
                 "fast",
                 380,
-                0.5,
+                0.72,
             )
             .await
             .unwrap_or(combined)
