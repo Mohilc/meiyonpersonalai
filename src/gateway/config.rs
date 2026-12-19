@@ -229,8 +229,8 @@ impl GatewayConfig {
         }
 
         if let Some(nvidia) = cfg.providers.get_mut("nvidia_nim") {
-            if nvidia.timeout_ms < 20000 {
-                nvidia.timeout_ms = 20000;
+            if nvidia.timeout_ms > 12000 {
+                nvidia.timeout_ms = 12000;
             }
             if let Ok(url) = env::var("NVIDIA_BASE_URL") {
                 if !url.trim().is_empty() {
@@ -294,19 +294,20 @@ impl GatewayConfig {
                         | "meta/muse-glimmer-30b"
                 )
             };
-            let active_fast_default = "qwen/qwen4-35b-a3b";
+            let active_fast_default = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning";
             let active_lightning_default = "nvidia/nemotron-3.5-lightning-30b-a3b";
+            let active_qwen_fallback = "qwen/qwen4-35b-a3b";
             let active_reasoning_default = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning";
             let active_ultra_default = "nvidia/nemotron-3-ultra-550b-a55b";
 
             let raw_gen = env_or("NVIDIA_GENERAL_MODEL", active_fast_default);
             let raw_reas = env_or("NVIDIA_REASONING_MODEL", active_reasoning_default);
-            let gen_model = if is_deprecated_nim(&raw_gen) {
+            let gen_model = if is_deprecated_nim(&raw_gen) || raw_gen == "minimaxai/minimax-m3.1-flash" {
                 active_fast_default.to_string()
             } else {
                 raw_gen
             };
-            let reas_model = if is_deprecated_nim(&raw_reas) {
+            let reas_model = if is_deprecated_nim(&raw_reas) || raw_reas == "minimaxai/minimax-m3.1-flash" {
                 active_reasoning_default.to_string()
             } else {
                 raw_reas
@@ -314,75 +315,54 @@ impl GatewayConfig {
             let ft_enabled = env_or("FINE_TUNED_MODEL_ENABLED", "false").eq_ignore_ascii_case("true");
             let ft_model = env_or("FINE_TUNED_MODEL_NAME", "meiyon:latest");
 
+            let push_unique_target = |vec: &mut Vec<RouteTarget>, model_name: &str, in_c: f64, out_c: f64| {
+                if !vec.iter().any(|t| t.provider == "nvidia_nim" && t.model == model_name) {
+                    vec.push(RouteTarget {
+                        provider: "nvidia_nim".to_string(),
+                        model: model_name.to_string(),
+                        input_cost_per_1m: in_c,
+                        output_cost_per_1m: out_c,
+                    });
+                }
+            };
+
+            // Fast prose lane: measured 689-785ms on nano-omni (enable_thinking=false), 737-1111ms on lightning
             let mut fast_chain = Vec::new();
             if ft_enabled {
                 fast_chain.push(RouteTarget {
+                    provider: "ollama_local".to_string(),
+                    model: ft_model.clone(),
+                    input_cost_per_1m: 0.0,
+                    output_cost_per_1m: 0.0,
+                });
+            }
+            push_unique_target(&mut fast_chain, active_fast_default, 0.15, 0.45);
+            push_unique_target(&mut fast_chain, active_lightning_default, 0.15, 0.45);
+            push_unique_target(&mut fast_chain, &gen_model, 0.15, 0.45);
+            push_unique_target(&mut fast_chain, active_qwen_fallback, 0.15, 0.45);
+
+            // Auto/tool lane: measured 993ms tool-calling on lightning (enable_thinking=false)
+            let mut auto_chain = Vec::new();
+            if ft_enabled {
+                auto_chain.push(RouteTarget {
                     provider: "ollama_local".to_string(),
                     model: ft_model,
                     input_cost_per_1m: 0.0,
                     output_cost_per_1m: 0.0,
                 });
             }
-            fast_chain.push(RouteTarget {
-                provider: "nvidia_nim".to_string(),
-                model: gen_model.clone(),
-                input_cost_per_1m: 0.15,
-                output_cost_per_1m: 0.45,
-            });
-            if active_lightning_default != gen_model {
-                fast_chain.push(RouteTarget {
-                    provider: "nvidia_nim".to_string(),
-                    model: active_lightning_default.to_string(),
-                    input_cost_per_1m: 0.15,
-                    output_cost_per_1m: 0.45,
-                });
-            }
-            if reas_model != gen_model {
-                fast_chain.push(RouteTarget {
-                    provider: "nvidia_nim".to_string(),
-                    model: reas_model.clone(),
-                    input_cost_per_1m: 0.25,
-                    output_cost_per_1m: 0.75,
-                });
-            }
-            fast_chain.push(RouteTarget {
-                provider: "nvidia_nim".to_string(),
-                model: "minimaxai/minimax-m3.1-flash".to_string(),
-                input_cost_per_1m: 0.15,
-                output_cost_per_1m: 0.45,
-            });
+            push_unique_target(&mut auto_chain, active_lightning_default, 0.15, 0.45);
+            push_unique_target(&mut auto_chain, active_fast_default, 0.15, 0.45);
+            push_unique_target(&mut auto_chain, active_qwen_fallback, 0.15, 0.45);
 
-            let mut reasoning_chain = vec![RouteTarget {
-                provider: "nvidia_nim".to_string(),
-                model: reas_model.clone(),
-                input_cost_per_1m: 0.25,
-                output_cost_per_1m: 0.75,
-            }];
-            if active_ultra_default != reas_model {
-                reasoning_chain.push(RouteTarget {
-                    provider: "nvidia_nim".to_string(),
-                    model: active_ultra_default.to_string(),
-                    input_cost_per_1m: 0.45,
-                    output_cost_per_1m: 1.35,
-                });
-            }
-            if gen_model != reas_model {
-                reasoning_chain.push(RouteTarget {
-                    provider: "nvidia_nim".to_string(),
-                    model: gen_model,
-                    input_cost_per_1m: 0.15,
-                    output_cost_per_1m: 0.45,
-                });
-            }
-            reasoning_chain.push(RouteTarget {
-                provider: "nvidia_nim".to_string(),
-                model: "minimaxai/minimax-m3.1-flash".to_string(),
-                input_cost_per_1m: 0.15,
-                output_cost_per_1m: 0.45,
-            });
+            // Deep reasoning lane (thinking ON): nano-omni -> qwen4 -> nemotron-ultra-550b (3.9s live)
+            let mut reasoning_chain = Vec::new();
+            push_unique_target(&mut reasoning_chain, &reas_model, 0.25, 0.75);
+            push_unique_target(&mut reasoning_chain, active_qwen_fallback, 0.20, 0.60);
+            push_unique_target(&mut reasoning_chain, active_ultra_default, 0.45, 1.35);
 
-            cfg.routes.insert("meiyon-fast".to_string(), fast_chain.clone());
-            cfg.routes.insert("meiyon-auto".to_string(), fast_chain);
+            cfg.routes.insert("meiyon-fast".to_string(), fast_chain);
+            cfg.routes.insert("meiyon-auto".to_string(), auto_chain);
             cfg.routes.insert("meiyon-reasoning".to_string(), reasoning_chain);
         }
 

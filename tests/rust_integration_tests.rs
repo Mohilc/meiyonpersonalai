@@ -1361,15 +1361,24 @@ async fn test_model_response_quality_and_cleanliness() {
         "All 3 tasks are scheduled for today."
     );
 
-    // 3. Gateway routing & timeout upgrades prevent premature reasoning cutoffs
+    // 3. Gateway routing favors measured sub-second Nemotron models (no hanging minimax fallback)
     let gw_cfg = GatewayConfig::load();
-    assert!(gw_cfg.providers["nvidia_nim"].timeout_ms >= 20_000);
+    assert!(gw_cfg.providers["nvidia_nim"].timeout_ms <= 12_000);
     assert!(gw_cfg.routes["meiyon-fast"]
         .iter()
+        .any(|t| t.model == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"));
+    assert!(gw_cfg.routes["meiyon-auto"]
+        .iter()
         .any(|t| t.model == "nvidia/nemotron-3.5-lightning-30b-a3b"));
+    assert!(!gw_cfg.routes["meiyon-fast"]
+        .iter()
+        .any(|t| t.model == "minimaxai/minimax-m3.1-flash"));
     assert!(gw_cfg.routes["meiyon-reasoning"]
         .iter()
         .any(|t| t.model == "nvidia/nemotron-3-ultra-550b-a55b"));
+    assert!(!gw_cfg.routes["meiyon-reasoning"]
+        .iter()
+        .any(|t| t.model == "minimaxai/minimax-m3.1-flash"));
 
     // 4. Semantic cache isolates single-turn hits from multi-turn context (`req.messages.len() > 2`)
     let h = setup_test_server().await;

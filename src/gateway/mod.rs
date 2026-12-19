@@ -44,8 +44,10 @@ impl GatewayState {
         let cfg = GatewayConfig::load();
         let http_client = reqwest::Client::builder()
             .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(3))
             .build()
             .expect("build reqwest client");
 
@@ -445,13 +447,30 @@ pub async fn execute_non_streaming(
             for (k, v) in &req.extra { obj.insert(k.clone(), v.clone()); }
         }
 
+        let is_fast_lane = matches!(req.model.as_str(), "meiyon-fast" | "meiyon-auto");
+        let req_timeout_ms = match req.model.as_str() {
+            "meiyon-fast" => provider_cfg.timeout_ms.min(8000),
+            "meiyon-auto" => provider_cfg.timeout_ms.min(9000),
+            _ => provider_cfg.timeout_ms.max(12000),
+        };
+        let disable_thinking = is_fast_lane
+            && !req.extra.contains_key("chat_template_kwargs")
+            && matches!(
+                target.model.as_str(),
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+                    | "nvidia/nemotron-3.5-lightning-30b-a3b"
+            );
+        if disable_thinking {
+            upstream_body["chat_template_kwargs"] = json!({"enable_thinking": false});
+        }
+
         for upstream_key in &provider_cfg.api_keys {
             let res = state
                 .http_client
                 .post(&upstream_url)
                 .header("Authorization", format!("Bearer {}", upstream_key))
                 .header("Content-Type", "application/json")
-                .timeout(Duration::from_millis(provider_cfg.timeout_ms))
+                .timeout(Duration::from_millis(req_timeout_ms))
                 .json(&upstream_body)
                 .send()
                 .await;

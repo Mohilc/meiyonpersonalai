@@ -719,21 +719,23 @@ fn run_specialist_fast_with_lang<'a>(
         messages.push(json!({"role": "user", "content": query}));
 
         let tool_defs = if casual { Vec::new() } else { openai_tool_schemas(spec.tools) };
-        let route_model = if matches!(spec.id, "research" | "security_rag" | "career" | "perception") && !casual {
-            "meiyon-auto"
-        } else {
-            "meiyon-fast"
-        };
+        let route_model = if casual { "meiyon-fast" } else { "meiyon-auto" };
         let max_tok = if casual {
-            550
+            220
         } else if matches!(spec.id, "research" | "security_rag" | "career") {
-            1200
+            650
         } else if rl_action == "warm_concise" {
-            850
+            340
         } else {
-            1000
+            420
         };
-        let max_hops = if casual { 1 } else { 3 };
+        let max_hops = if casual {
+            1
+        } else if matches!(spec.id, "research" | "security_rag" | "career") {
+            3
+        } else {
+            2
+        };
 
         for _hop in 0..max_hops {
             let extra = {
@@ -1053,12 +1055,11 @@ fn can_fast_fact_gather(agent_id: &str, query: &str) -> bool {
     let low = query.to_lowercase();
     let needs_deep_tool = [
         "about ", "from ", "read ", "open ", "detail", "explain", "why ",
-        "how ", "which ", "summarize", "compare", "what did", "when is",
-        "recruiter", "interview", "placement", "subject", "absent",
+        "compare", "what did", "summarize email",
     ]
     .iter()
     .any(|k| low.contains(k));
-    !needs_deep_tool && query.split_whitespace().count() <= 8
+    !needs_deep_tool && query.split_whitespace().count() <= 14
 }
 
 /// Main unified Multi-Agent orchestrator entrypoint (Supervisor + parallel peer collaboration + active RL + security firewall).
@@ -1183,8 +1184,8 @@ pub async fn run_collaborative_agent_with_language(
                 )),
                 &[],
                 "fast",
-                750,
-                0.55,
+                280,
+                0.5,
             )
             .await
             .unwrap_or(fact)
@@ -1273,8 +1274,8 @@ pub async fn run_collaborative_agent_with_language(
                 )),
                 &[],
                 "fast",
-                850,
-                0.55,
+                380,
+                0.5,
             )
             .await
             .unwrap_or(combined)
