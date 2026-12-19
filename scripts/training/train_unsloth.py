@@ -10,6 +10,7 @@ Supports:
 """
 
 import argparse
+import inspect
 import json
 import logging
 import urllib.request
@@ -50,7 +51,7 @@ class UnslothTrainingConfig:
     per_device_train_batch_size: int = 2
     gradient_accumulation_steps: int = 4
     num_train_epochs: int = 2
-    warmup_ratio: float = 0.08
+    warmup_steps: int = 5
     max_steps: int = 90
     learning_rate: float = 2e-4
     logging_steps: int = 5
@@ -332,6 +333,22 @@ def evaluate_heldout_accuracy(model, tokenizer, FastLanguageModel) -> dict:
     return {"passed": passed, "total": len(HELDOUT_EVAL_PROMPTS), "accuracy_pct": score, "details": details}
 
 
+def _build_compatible_kwargs(target_or_fn, candidates: dict) -> dict:
+    """Filters constructor or method kwargs dynamically across Transformers v4/v5 and TRL/Unsloth versions."""
+    target = target_or_fn.__init__ if inspect.isclass(target_or_fn) else target_or_fn
+    sig = inspect.signature(target)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    params = set(sig.parameters.keys())
+    filtered = dict(candidates) if has_var_kw else {k: v for k, v in candidates.items() if k in params}
+    if "eval_strategy" in filtered and "evaluation_strategy" in filtered:
+        filtered.pop("evaluation_strategy", None)
+    if "max_length" in filtered and "max_seq_length" in filtered:
+        filtered.pop("max_seq_length", None)
+    if "processing_class" in filtered and "tokenizer" in filtered:
+        filtered.pop("tokenizer", None)
+    return filtered
+
+
 def run_training_pipeline(
     cfg: UnslothTrainingConfig,
     data_dir: Path,
@@ -386,6 +403,10 @@ def run_training_pipeline(
     from datasets import Dataset, load_dataset
     from transformers import EarlyStoppingCallback, TrainingArguments
     from trl import SFTTrainer
+    try:
+        from trl import SFTConfig as SftArgsCls
+    except ImportError:
+        SftArgsCls = TrainingArguments
     from unsloth import FastLanguageModel
     from unsloth.chat_templates import train_on_responses_only
 
@@ -414,41 +435,62 @@ def run_training_pipeline(
     train_ds = Dataset.from_list(train_rows)
     val_ds = load_dataset("json", data_files=summary["files"]["val"], split="train")
 
+    args = SftArgsCls(
+        **_build_compatible_kwargs(
+            SftArgsCls,
+            {
+                "per_device_train_batch_size": cfg.per_device_train_batch_size,
+                "gradient_accumulation_steps": cfg.gradient_accumulation_steps,
+                "num_train_epochs": cfg.num_train_epochs,
+                "warmup_steps": cfg.warmup_steps,
+                "max_steps": cfg.max_steps,
+                "learning_rate": cfg.learning_rate,
+                "fp16": not torch.cuda.is_bf16_supported(),
+                "bf16": torch.cuda.is_bf16_supported(),
+                "logging_steps": cfg.logging_steps,
+                "eval_strategy": "steps",
+                "evaluation_strategy": "steps",
+                "eval_steps": cfg.eval_steps,
+                "save_strategy": "steps",
+                "save_steps": cfg.eval_steps,
+                "load_best_model_at_end": cfg.load_best_model_at_end,
+                "metric_for_best_model": "eval_loss",
+                "greater_is_better": False,
+                "save_total_limit": cfg.save_total_limit,
+                "optim": cfg.optim,
+                "weight_decay": cfg.weight_decay,
+                "lr_scheduler_type": cfg.lr_scheduler_type,
+                "seed": cfg.seed,
+                "output_dir": cfg.output_dir,
+                "report_to": "none",
+                "dataset_text_field": "text",
+                "max_length": cfg.max_seq_length,
+                "max_seq_length": cfg.max_seq_length,
+                "dataset_num_proc": 2,
+                "packing": False,
+                "neftune_noise_alpha": cfg.neftune_noise_alpha,
+            },
+        )
+    )
+
     trainer = SFTTrainer(
-        model=model,
-        tokenizer=tokenizer,
-        train_dataset=train_ds,
-        eval_dataset=val_ds,
-        dataset_text_field="text",
-        max_seq_length=cfg.max_seq_length,
-        dataset_num_proc=2,
-        packing=False,
-        neftune_noise_alpha=cfg.neftune_noise_alpha,
-        callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
-        args=TrainingArguments(
-            per_device_train_batch_size=cfg.per_device_train_batch_size,
-            gradient_accumulation_steps=cfg.gradient_accumulation_steps,
-            num_train_epochs=cfg.num_train_epochs,
-            warmup_ratio=cfg.warmup_ratio,
-            max_steps=cfg.max_steps,
-            learning_rate=cfg.learning_rate,
-            fp16=not torch.cuda.is_bf16_supported(),
-            bf16=torch.cuda.is_bf16_supported(),
-            logging_steps=cfg.logging_steps,
-            eval_strategy="steps",
-            eval_steps=cfg.eval_steps,
-            save_strategy="steps",
-            save_steps=cfg.eval_steps,
-            load_best_model_at_end=cfg.load_best_model_at_end,
-            metric_for_best_model="eval_loss",
-            greater_is_better=False,
-            save_total_limit=cfg.save_total_limit,
-            optim=cfg.optim,
-            weight_decay=cfg.weight_decay,
-            lr_scheduler_type=cfg.lr_scheduler_type,
-            seed=cfg.seed,
-            output_dir=cfg.output_dir,
-        ),
+        **_build_compatible_kwargs(
+            SFTTrainer,
+            {
+                "model": model,
+                "processing_class": tokenizer,
+                "tokenizer": tokenizer,
+                "train_dataset": train_ds,
+                "eval_dataset": val_ds,
+                "dataset_text_field": "text",
+                "max_seq_length": cfg.max_seq_length,
+                "dataset_num_proc": 2,
+                "packing": False,
+                "neftune_noise_alpha": cfg.neftune_noise_alpha,
+                "callbacks": [EarlyStoppingCallback(early_stopping_patience=2)],
+                "args": args,
+            },
+        )
     )
 
     if cfg.train_on_responses_only:
@@ -466,8 +508,22 @@ def run_training_pipeline(
     model.save_pretrained(str(lora_out))
     tokenizer.save_pretrained(str(lora_out))
 
+    import gc
+    del trainer
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
     gguf_out = Path(cfg.output_dir) / "meiyon_gguf"
-    model.save_pretrained_gguf(str(gguf_out), tokenizer, quantization_method=cfg.export_gguf_quantization)
+    try:
+        model.save_pretrained_gguf(
+            str(gguf_out),
+            tokenizer,
+            quantization_method=cfg.export_gguf_quantization,
+            maximum_memory_usage=0.45,
+        )
+    except TypeError:
+        model.save_pretrained_gguf(str(gguf_out), tokenizer, quantization_method=cfg.export_gguf_quantization)
 
     return {"status": "success", "lora_path": str(lora_out), "gguf_path": str(gguf_out), "eval_report": eval_report}
 
@@ -510,49 +566,78 @@ def run_rl_pipeline(rl_cfg: RLTrainingConfig, data_dir: Path, api_url: Optional[
         from trl import DPOConfig, DPOTrainer
 
         ds = load_dataset("json", data_files=summary["files"]["dpo"], split="train")
+        dpo_args = DPOConfig(
+            **_build_compatible_kwargs(
+                DPOConfig,
+                {
+                    "per_device_train_batch_size": rl_cfg.per_device_train_batch_size,
+                    "gradient_accumulation_steps": rl_cfg.gradient_accumulation_steps,
+                    "learning_rate": rl_cfg.learning_rate,
+                    "max_steps": rl_cfg.max_steps,
+                    "optim": rl_cfg.optim,
+                    "output_dir": rl_cfg.output_dir,
+                    "report_to": "none",
+                    "beta": rl_cfg.beta,
+                    "max_length": rl_cfg.max_seq_length,
+                    "max_prompt_length": rl_cfg.max_prompt_length,
+                },
+            )
+        )
         trainer = DPOTrainer(
-            model=model,
-            ref_model=None,
-            tokenizer=tokenizer,
-            train_dataset=ds,
-            beta=rl_cfg.beta,
-            max_length=rl_cfg.max_seq_length,
-            max_prompt_length=rl_cfg.max_prompt_length,
-            args=DPOConfig(
-                per_device_train_batch_size=rl_cfg.per_device_train_batch_size,
-                gradient_accumulation_steps=rl_cfg.gradient_accumulation_steps,
-                learning_rate=rl_cfg.learning_rate,
-                max_steps=rl_cfg.max_steps,
-                optim=rl_cfg.optim,
-                output_dir=rl_cfg.output_dir,
-            ),
+            **_build_compatible_kwargs(
+                DPOTrainer,
+                {
+                    "model": model,
+                    "ref_model": None,
+                    "processing_class": tokenizer,
+                    "tokenizer": tokenizer,
+                    "train_dataset": ds,
+                    "beta": rl_cfg.beta,
+                    "max_length": rl_cfg.max_seq_length,
+                    "max_prompt_length": rl_cfg.max_prompt_length,
+                    "args": dpo_args,
+                },
+            )
         )
     else:
         from trl import GRPOConfig, GRPOTrainer
 
         ds = load_dataset("json", data_files=summary["files"]["grpo"], split="train")
+        grpo_args = GRPOConfig(
+            **_build_compatible_kwargs(
+                GRPOConfig,
+                {
+                    "learning_rate": rl_cfg.learning_rate,
+                    "num_generations": rl_cfg.num_generations,
+                    "max_prompt_length": rl_cfg.max_prompt_length,
+                    "max_completion_length": rl_cfg.max_completion_length,
+                    "beta": rl_cfg.beta,
+                    "per_device_train_batch_size": rl_cfg.per_device_train_batch_size,
+                    "gradient_accumulation_steps": rl_cfg.gradient_accumulation_steps,
+                    "max_steps": rl_cfg.max_steps,
+                    "optim": rl_cfg.optim,
+                    "output_dir": rl_cfg.output_dir,
+                    "report_to": "none",
+                },
+            )
+        )
         trainer = GRPOTrainer(
-            model=model,
-            processing_class=tokenizer,
-            reward_funcs=[
-                grpo_reward_tool_grounding,
-                grpo_reward_multilingual_match,
-                grpo_reward_concise_human,
-                grpo_reward_safety_guard,
-            ],
-            train_dataset=ds,
-            args=GRPOConfig(
-                learning_rate=rl_cfg.learning_rate,
-                num_generations=rl_cfg.num_generations,
-                max_prompt_length=rl_cfg.max_prompt_length,
-                max_completion_length=rl_cfg.max_completion_length,
-                beta=rl_cfg.beta,
-                per_device_train_batch_size=rl_cfg.per_device_train_batch_size,
-                gradient_accumulation_steps=rl_cfg.gradient_accumulation_steps,
-                max_steps=rl_cfg.max_steps,
-                optim=rl_cfg.optim,
-                output_dir=rl_cfg.output_dir,
-            ),
+            **_build_compatible_kwargs(
+                GRPOTrainer,
+                {
+                    "model": model,
+                    "processing_class": tokenizer,
+                    "tokenizer": tokenizer,
+                    "reward_funcs": [
+                        grpo_reward_tool_grounding,
+                        grpo_reward_multilingual_match,
+                        grpo_reward_concise_human,
+                        grpo_reward_safety_guard,
+                    ],
+                    "train_dataset": ds,
+                    "args": grpo_args,
+                },
+            )
         )
 
     trainer.train()
