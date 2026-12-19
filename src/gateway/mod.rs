@@ -309,6 +309,49 @@ async fn normalize_input_audio_messages(messages: &mut [Value]) {
     }
 }
 
+/// Strips internal chain-of-thought tags (`<think>...</think>`, `<thought>...</thought>`) from model outputs.
+pub fn clean_model_reply_text(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if let Some(start) = lower.find("<think>") {
+            if let Some(rel_end) = lower[start..].find("</think>") {
+                let before = s[..start].trim_end();
+                let after = s[start + rel_end + 8..].trim_start();
+                s = if before.is_empty() {
+                    after.to_string()
+                } else if after.is_empty() {
+                    before.to_string()
+                } else {
+                    format!("{}\n{}", before, after)
+                };
+                continue;
+            }
+            // Unclosed <think> block (model exhausted tokens before closing tag)
+            s = s[..start].trim().to_string();
+            break;
+        }
+        if let Some(start) = lower.find("<thought>") {
+            if let Some(rel_end) = lower[start..].find("</thought>") {
+                let before = s[..start].trim_end();
+                let after = s[start + rel_end + 10..].trim_start();
+                s = if before.is_empty() {
+                    after.to_string()
+                } else if after.is_empty() {
+                    before.to_string()
+                } else {
+                    format!("{}\n{}", before, after)
+                };
+                continue;
+            }
+            s = s[..start].trim().to_string();
+            break;
+        }
+        break;
+    }
+    s.trim().to_string()
+}
+
 pub async fn execute_non_streaming(
     state: &GatewayState,
     api_key: &str,
@@ -367,7 +410,8 @@ pub async fn execute_non_streaming(
         .rev()
         .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
         .and_then(extract_message_text);
-    let sem_query = if has_tools || has_media { None } else { last_user_text.as_deref() };
+    let has_multi_turn_ctx = req.messages.len() > 2;
+    let sem_query = if has_tools || has_media || has_multi_turn_ctx { None } else { last_user_text.as_deref() };
 
     if !no_cache {
         if let Some((cached_json, hit_prov, hit_model, hit_kind)) =
@@ -421,12 +465,13 @@ pub async fn execute_non_streaming(
                             .and_then(|v| v.as_str())
                             .map(str::to_string)
                         {
-                            let (redacted, dlp_hits) = security::redact_secrets_from_output(&content);
+                            let cleaned = clean_model_reply_text(&content);
+                            let (redacted, dlp_hits) = security::redact_secrets_from_output(&cleaned);
                             if !dlp_hits.is_empty() {
                                 state.metrics.inc_injection_blocked("dlp_secret_redacted");
-                                if let Some(msg_obj) = json_resp.pointer_mut("/choices/0/message").and_then(|v| v.as_object_mut()) {
-                                    msg_obj.insert("content".to_string(), Value::String(redacted));
-                                }
+                            }
+                            if let Some(msg_obj) = json_resp.pointer_mut("/choices/0/message").and_then(|v| v.as_object_mut()) {
+                                msg_obj.insert("content".to_string(), Value::String(redacted));
                             }
                         }
                         let has_content = json_resp

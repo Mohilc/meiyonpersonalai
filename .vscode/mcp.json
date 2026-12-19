@@ -1,0 +1,11 @@
+{
+  "servers": {
+    "codelens": {
+      "command": "node",
+      "args": [
+        "C:/Users/MOHIL/.codelens/mcp.js",
+        "--auto"
+      ]
+    }
+  }
+}

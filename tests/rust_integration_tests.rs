@@ -1326,3 +1326,146 @@ async fn test_awesome_public_datasets_training_pipeline() {
     assert!(st["dpo_pair_count"].as_u64().unwrap() >= 4);
     assert!(st["grpo_episode_count"].as_u64().unwrap() >= 8);
 }
+
+#[tokio::test]
+async fn test_model_response_quality_and_cleanliness() {
+    use meiyon::gateway::clean_model_reply_text;
+    use meiyon::gateway::config::GatewayConfig;
+    use meiyon::services::agents::sanitize_human_reply;
+
+    // 1. <think>/<thought> stripping + truncated tag safety + non-ASCII byte-index safety
+    assert_eq!(
+        clean_model_reply_text("<think>internal plan</think>\nHey Mohil, 2 recruiter mails arrived."),
+        "Hey Mohil, 2 recruiter mails arrived."
+    );
+    assert_eq!(
+        clean_model_reply_text("<thought>reasoning...</thought>  Attendance is at 82%."),
+        "Attendance is at 82%."
+    );
+    assert_eq!(
+        clean_model_reply_text("<think>still thinking when tokens ran out"),
+        ""
+    );
+    assert_eq!(
+        clean_model_reply_text("İstanbul <think>step</think>नमस्ते!"),
+        "İstanbul\nनमस्ते!"
+    );
+
+    // 2. Agent reply sanitizer strips residual robot prefixes cleanly
+    assert_eq!(
+        sanitize_human_reply("<think>draft</think>\nMeiyon: Checked your inbox — 1 interview invite from Acme."),
+        "Checked your inbox — 1 interview invite from Acme."
+    );
+    assert_eq!(
+        sanitize_human_reply("Assistant: All 3 tasks are scheduled for today."),
+        "All 3 tasks are scheduled for today."
+    );
+
+    // 3. Gateway routing & timeout upgrades prevent premature reasoning cutoffs
+    let gw_cfg = GatewayConfig::load();
+    assert!(gw_cfg.providers["nvidia_nim"].timeout_ms >= 20_000);
+    assert!(gw_cfg.routes["meiyon-fast"]
+        .iter()
+        .any(|t| t.model == "nvidia/nemotron-3.5-lightning-30b-a3b"));
+    assert!(gw_cfg.routes["meiyon-reasoning"]
+        .iter()
+        .any(|t| t.model == "nvidia/nemotron-3-ultra-550b-a55b"));
+
+    // 4. Semantic cache isolates single-turn hits from multi-turn context (`req.messages.len() > 2`)
+    let h = setup_test_server().await;
+    let mut iso_gw = (*h.state.gateway).clone();
+    for p in iso_gw.config.providers.values_mut() {
+        p.base_url = "http://127.0.0.1:1".into();
+        p.api_keys = vec!["test-key".into()];
+    }
+    iso_gw.cache.insert(
+        "seed-exact-key".into(),
+        "meiyon-fast",
+        Some("check my latest inbox"),
+        json!({
+            "id": "cached-1",
+            "model": "meiyon-fast",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "STALE_SINGLE_TURN_REPLY"}, "finish_reason": "stop"}]
+        }),
+        "mock".into(),
+        "mock-fast".into(),
+    );
+    // Single-turn (2 msgs) hits semantic cache
+    let single_turn_req = meiyon::gateway::ChatCompletionRequest {
+        model: "meiyon-fast".into(),
+        messages: vec![
+            json!({"role": "system", "content": "You are Meiyon."}),
+            json!({"role": "user", "content": "check my latest inbox"}),
+        ],
+        stream: false,
+        temperature: Some(0.5),
+        extra: Default::default(),
+    };
+    let single_res = meiyon::gateway::execute_non_streaming(
+        &iso_gw,
+        "test",
+        single_turn_req,
+        false,
+        &axum::http::HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        single_res.pointer("/choices/0/message/content").and_then(|v| v.as_str()),
+        Some("STALE_SINGLE_TURN_REPLY")
+    );
+
+    // Multi-turn (>2 msgs) MUST bypass semantic cache so updated conversation/memory isn't shadowed
+    let multi_turn_req = meiyon::gateway::ChatCompletionRequest {
+        model: "meiyon-fast".into(),
+        messages: vec![
+            json!({"role": "system", "content": "You are Meiyon."}),
+            json!({"role": "user", "content": "Earlier context changed."}),
+            json!({"role": "user", "content": "check my latest inbox"}),
+        ],
+        stream: false,
+        temperature: Some(0.5),
+        extra: Default::default(),
+    };
+    let multi_res = meiyon::gateway::execute_non_streaming(
+        &iso_gw,
+        "test",
+        multi_turn_req,
+        false,
+        &axum::http::HeaderMap::new(),
+    )
+    .await;
+    assert!(multi_res.is_err());
+
+    // 5. Enriched Comms agent avoids leaking "Control Center" scaffolding & doesn't let feedback swallow real requests
+    let chat_comms: Value = h
+        .client
+        .post(format!("{}/api/communication/agent/chat", h.base_url))
+        .json(&json!({"message": "check my gmail and linkedin", "platform": "telegram", "session_id": "qual_1"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let comms_reply = chat_comms["reply"].as_str().unwrap_or("");
+    assert_eq!(chat_comms["status"], "SUCCESS");
+    assert!(!comms_reply.contains("Control Center"));
+    assert!(!comms_reply.contains("<think>"));
+
+    let mixed_feedback_and_task: Value = h
+        .client
+        .post(format!("{}/api/communication/agent/chat", h.base_url))
+        .json(&json!({"message": "don't be slow, check my gmail", "platform": "telegram", "session_id": "qual_1"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mixed_feedback_and_task["primary_agent"], "comms");
+    assert!(!mixed_feedback_and_task["reply"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Control Center"));
+}

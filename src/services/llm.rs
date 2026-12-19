@@ -50,7 +50,8 @@ pub async fn generate_completion(
         .await
     {
         if let Some(text) = resp_json.pointer("/choices/0/message/content").and_then(|v| v.as_str()) {
-            let trimmed = text.trim();
+            let cleaned = crate::gateway::clean_model_reply_text(text);
+            let trimmed = cleaned.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
             }

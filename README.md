@@ -1,432 +1,200 @@
----
-title: Meiyon - Personal AI & Agentic RPA Platform
-emoji: 🚀
-colorFrom: blue
-colorTo: indigo
-sdk: docker
-app_port: 7860
-pinned: false
-license: mit
----
+<div align="center">
 
-# Meiyon — Pure-Rust Executive Personal AI & Agentic RPA Platform
+<img src="assets/meiyon_hero.jpg" alt="Meiyon Executive Personal AI Manager Hero Banner" width="100%" />
 
-![Meiyon Architecture Hero](assets/architecture_hero.png)
+# MEIYON — Pure-Rust Agentic Personal AI Manager & RPA Platform
 
-**Meiyon (`v0.2.0`)** is a unified, single-binary **Pure-Rust** Executive Personal AI Manager, LLM Failover Gateway (**MeiyonGate**), **3-Tier Persistent Memory** engine, **8-Agent Collaborative Network**, **Gmail & LinkedIn MCP Integration**, **Telegram/WhatsApp Copilot**, and **Agentic Robotic Process Automation (RPA)** platform built on **Axum**, **Tokio**, and **SQLite WAL**.
+[![Runtime](https://img.shields.io/badge/Runtime-Pure%20Rust%20(Axum%20%2B%20Tokio)-orange?logo=rust)](Cargo.toml)
+[![LLM Gateway](https://img.shields.io/badge/Gateway-MeiyonGate%20Multi--Model%20Router-00d4ff)](src/gateway/mod.rs)
+[![Agents](https://img.shields.io/badge/Swarm-8%20Collaborative%20Agents-7c3aed)](src/services/agents.rs)
+[![Languages](https://img.shields.io/badge/Voice%20%26%20Text-35%2B%20Languages-10b981)](src/services/language.rs)
+[![Tests](https://img.shields.io/badge/Tests-22%2F22%20Passing%20(11%20Unit%20%2B%2011%20E2E)-22c55e)](tests/rust_integration_tests.rs)
+[![Deploy](https://img.shields.io/badge/Deploy-Multi--Stage%20Docker%20%2B%20Ollama%20GGUF-2563eb)](Dockerfile)
 
-It connects natural-language chat (via Telegram, WhatsApp, or REST APIs) with checkpointed multi-step execution—checking live Gmail over TLS IMAP / OAuth2, evaluating phishing/scam risks with OKF + RAG + JEV, managing LinkedIn outreach, tracking academic attendance and assignments, filling career forms with headless Chromium CDP, and enforcing strict **Human-in-the-Loop (HITL)** approval before any external email, post, application, or desktop action runs.
+**Meiyon** (`meiyon v0.2.0`) is an autonomous, security-hardened personal AI chief of staff and Robotic Process Automation (RPA) execution engine written in **Pure Rust**. Designed headless-first for **Telegram**, **WhatsApp**, and **OpenAI-compatible REST clients** (`/v1/chat/completions`), it unifies an 8-agent collaborative swarm, `MeiyonGate` multi-model LLM routing, 35+ language Voice ASR, 3-Tier persistent memory, Hybrid `OKF + RAG + JEV` verification, closed-loop RL optimization (`UCB1 + Beta-Thompson + GRPO/DPO`), and 11-state checkpointed browser/desktop RPA in a single native binary.
+
+</div>
 
 ---
 
-## Table of Contents
+## System Architecture
 
-1. [Core Capabilities](#1-core-capabilities)
-2. [System Architecture](#2-system-architecture)
-3. [8-Agent Collaborative Network](#3-8-agent-collaborative-network)
-4. [RPA Orchestrator Lifecycle & Recovery](#4-rpa-orchestrator-lifecycle--recovery)
-5. [Memory, OKF + RAG + JEV & Reinforcement Learning](#5-memory-okf--rag--jev--reinforcement-learning)
-6. [Gmail, LinkedIn & MCP Integrations](#6-gmail-linkedin--mcp-integrations)
-7. [Security Architecture](#7-security-architecture)
-8. [Repository & Module Structure](#8-repository--module-structure)
-9. [SQLite WAL Schema Overview](#9-sqlite-wal-schema-overview)
-10. [API Reference](#10-api-reference)
-11. [Telegram & WhatsApp Usage](#11-telegram--whatsapp-usage)
-12. [Setup, Configuration & Deployment](#12-setup-configuration--deployment)
-13. [Testing & Verification](#13-testing--verification)
+Meiyon executes every instruction through five isolated layers — separating untrusted user channels and external webpages from internal memory, tool credentials, and model routing:
 
----
+<div align="center">
+  <img src="assets/meiyon_system_architecture.jpg" alt="Meiyon 8-Agent Personal AI Manager & RPA System Architecture" width="100%" />
+</div>
 
-## 1. Core Capabilities
-
-- **Natural Human-Like Executive Copilot**: Conversational multi-agent responses via Telegram long-polling, Twilio WhatsApp webhooks, and REST endpoints—combining memory context, live tool outputs, and smooth cross-domain synthesis.
-- **MeiyonGate In-Process LLM Router (`src/gateway/`)**: Failover routing across NVIDIA NIM, Google Gemini, and local fine-tuned models (Ollama/vLLM), backed by exact + semantic response caching, circuit breakers, RPM/TPM/USD budgets, Prometheus `/metrics`, and prompt-injection filtering (`/v1/security/scan`).
-- **3-Tier Persistent Memory (`src/memory/`)**:
-  - **Tier 0**: Standing identity facts and rules (`core_memories`).
-  - **Tier 1**: Rolling recent session buffer (`session_turns`) + automatic running summarization (`session_summaries`).
-  - **Tier 2**: Episodic long-term memories (`episodic_memories`) retrieved with hybrid cosine + recency + importance scoring and conflict-resolving `ADD` / `UPDATE` / `DELETE` / `NOOP` extraction.
-- **Agentic RPA Engine (`src/rpa/`)**:
-  - Natural-language DAG planning, reusable workflow templates, checkpointed step execution, timeouts/retries, recurring background scheduler, and automatic crash recovery on startup.
-  - Headless **Chromium CDP** automation (`chromiumoxide`) with pre- and post-redirect SSRF validation, DOM inspection, screenshots, and application autofill.
-  - **Allowlisted Desktop Adapter** (`enigo`) with mandatory HITL approvals and shell interpreter blocking.
-- **Control Center Web UI (`/control-center`)**: Single-page Rust-served dashboard featuring Dashboard KPIs, live WebSocket event stream (`/api/rpa/ws`), **Gmail & LinkedIn Inbox + Credential Reconnect**, Automation Studio, Active Tasks, Browser Control, Desktop Automation, Approval Center, Workflow History, Scheduler, and 3-Tier Memory & MCP Inspector.
-
----
-
-## 2. System Architecture
+### End-to-End Request & Execution Flow
 
 ```mermaid
-flowchart TB
-    subgraph Channels["External Channels & UI"]
-        TG["Telegram Bot<br/>(Long Poller & Webhook)"]
-        WA["WhatsApp Bot<br/>(Twilio Signed Webhook)"]
-        UI["Control Center SPA<br/>(/control-center + WebSocket)"]
-        API["REST / OpenAI Clients<br/>(/api/*, /v1/*)"]
-    end
-
-    subgraph Edge["Axum Server & Security Edge (src/api/mod.rs)"]
-        AUTH["Auth & Webhook Middleware<br/>(MEIYON_API_TOKEN, Telegram Secret, Twilio HMAC-SHA1)"]
-        CORS["Restricted CORS & Security Headers<br/>(CSP script-src-attr 'none', X-Frame-Options DENY)"]
-    end
-
-    subgraph Intelligence["Multi-Agent & Cognitive Core"]
-        MA["8-Agent Collaborative Network<br/>(Supervisor + Peer ask_agent_for_help)"]
-        MEM["3-Tier Memory Manager<br/>(Core + Rolling Window + Episodic)"]
-        JEV["OKF + Hybrid RAG + JEV<br/>(Verification & Scam Detection)"]
-        RL["Contextual Bandit RL<br/>(UCB1 / Thompson + Replay)"]
-        GW["MeiyonGate LLM Router<br/>(Failover, Cache, Breakers, Budgets, Injection Filter)"]
-    end
-
-    subgraph Execution["Agentic RPA & MCP Execution"]
-        ORCH["RPA Orchestrator & Workflow Engine<br/>(DAG Planner, Checkpoints, Scheduler)"]
-        HITL["HITL Approval Gate<br/>(Single-Use PENDING -> APPROVED -> EXECUTED)"]
-        BR["Chromium CDP Browser<br/>(Pre/Post-Redirect SSRF Guard)"]
-        DSK["Isolated Desktop Adapter<br/>(Allowlisted Apps Only)"]
-        MCP["MCP Tool Integrations<br/>(Gmail IMAP/OAuth2/SMTP, LinkedIn, Tasks)"]
-    end
-
-    subgraph Storage["Persistence & Cloud"]
-        DB[("SQLite WAL<br/>(data/manager.db)")]
-        OKF[("Canonical OKF Markdown<br/>(knowledge/*.md)")]
-        VAULT["AES-256-GCM Vault<br/>(data/.vault.key)"]
-        SUPA["Supabase Storage / Cloud Backup"]
-    end
-
-    TG & WA & UI & API --> AUTH --> CORS
-    CORS --> MA & ORCH & GW
-    MA <--> MEM
-    MA <--> JEV
-    MA --> RL
-    MA --> GW
-    MA --> MCP
-    ORCH --> HITL
-    HITL --> BR & DSK & MCP
-    MEM & JEV & ORCH & HITL <--> DB
-    JEV <--> OKF
-    VAULT <--> MCP
-    DB --> SUPA
-```
-
-### Runtime Architecture Notes
-1. **Single Process Topology**: `src/main.rs` initializes the `rustls` crypto provider, runs SQLite WAL migrations & baseline verification indexing, spawns background RPA task & scheduler workers (`RpaRuntime::spawn_workers`), spawns the concurrent Telegram poller (`bots::run_continuous_telegram_poller`), and serves all HTTP, WebSocket, MCP, RPA, UI, and MeiyonGate `/v1/*` routes through one `axum` server.
-2. **Defense-in-Depth Untrusted Data Boundary**: Incoming emails, web pages, and LinkedIn messages pass through prompt-injection sanitization (`communication::sanitize_untrusted_content` / `gateway::security::scan_text`) before reaching prompts or persistence.
-
----
-
-## 3. 8-Agent Collaborative Network
-
-Defined in `AGENT_REGISTRY` (`src/services/agents.rs`), every user query is routed dynamically and specialists can invoke `ask_agent_for_help` with cycle detection (`max_depth = 3`, `max_handoffs = 4`) logged in `agent_handoffs`:
-
-| Agent ID | Name | Role | Primary Tool Scope |
-|---|---|---|---|
-| `supervisor` | Meiyon Supervisor Agent | Master Router & Coordinator | Executive briefing, OKF/RAG+JEV lookup, memory tools, peer handoffs |
-| `comms` | Communications & Inbox Agent | Gmail & LinkedIn Specialist | Live Gmail sync/read/reply/send (HITL), placement scan, LinkedIn inbox/profile/posts |
-| `academic` | Academic Copilot Agent | Attendance & Assignments Specialist | College 75% attendance checks, subject logging, assignment tracking |
-| `career` | Career & Autofill Agent | Applications, Jobs & Form Autofill | AI/ML job discovery, form parsing/autofill, resume tailoring, company verification |
-| `planner` | Planner, Reminders & Memory Agent | Tasks, Reminders & Self-Learning | Task commitments, IST natural-time reminders, 3-tier memory CRUD, self-reflection |
-| `research` | Web Research & Company Intel Agent | Google Search & Company Verifier | SerpApi/DuckDuckGo search, employer domain verification, OKF lookups |
-| `security_rag` | Security & Hybrid OKF+RAG+JEV Agent | Evidence & Scam Verifier | 3-axis JEV scoring, sender domain trust verification, phishing risk triage |
-| `perception` | Vision & Voice Multimodal Agent | Image Vision, OCR & Voice ASR | Screenshot/image analysis, OCR extraction, voice note transcription |
-
----
-
-## 4. RPA Orchestrator Lifecycle & Recovery
-
-`src/rpa/orchestrator.rs` and `src/rpa/workflow_engine.rs` manage durable multi-step DAG executions (`rpa_tasks`, `rpa_execution_steps`, `rpa_scheduled_workflows`). Shell interpreters (`cmd`, `cmd.exe`, `powershell`, `pwsh`, `bash`, `sh`, `zsh`, `wscript`, `cscript`) are rejected at planning, validation, and runtime boundaries.
-
-```mermaid
-stateDiagram-v2
-    [*] --> CREATED
-    CREATED --> PLANNING: NL / Template / Explicit Plan
-    PLANNING --> VALIDATING: Tool Policy & Shell Check
-    VALIDATING --> QUEUED: Plan Validated
-    VALIDATING --> FAILED: Blocked Policy / Unsafe URL
-    QUEUED --> RUNNING: Worker Dispatched
-    RUNNING --> WAITING_FOR_APPROVAL: High-Risk / HITL Step
-    WAITING_FOR_APPROVAL --> QUEUED: Approved via API or Bot
-    WAITING_FOR_APPROVAL --> CANCELLED: Rejected by User
-    RUNNING --> PAUSED: User Pause
-    PAUSED --> QUEUED: User Resume
-    RUNNING --> COMPLETED: All DAG Steps Done
-    RUNNING --> FAILED: Step Retries / Timeout Exhausted
-    FAILED --> QUEUED: User Retry
-    [*] --> QUEUED: Startup Crash Recovery (RUNNING -> QUEUED)
-```
-
-- **Crash Recovery (`workflow_engine::recover_unfinished_tasks`)**: Any task left in `RUNNING` or `PLANNING` across an unclean restart is automatically transitioned back to `QUEUED` and resumed cleanly.
-- **Scheduler (`src/rpa/scheduler.rs`)**: Polls `rpa_scheduled_workflows` and processes due IST reminders (`reminders::process_due_reminders`).
-
----
-
-## 5. Memory, OKF + RAG + JEV & Reinforcement Learning
-
-### A. 3-Tier Persistent Memory (`src/memory/`)
-- **Tier 0 (`core_memories`)**: Key-value standing rules & user identity injected into `<user_memory>` system context.
-- **Tier 1 (`session_turns` & `session_summaries`)**: Retains the latest conversation window and automatically rolls older turns into condensed session summaries.
-- **Tier 2 (`episodic_memories`)**: Stores atomic declarative facts (`preference`, `fact`, `rule`, `task_outcome`, importance `1..=5`, 256-dim deterministic concept-clustered embeddings in `store.rs`). Retrieval ranks candidates via:
-  $$\text{Score} = 0.65 \cdot \text{CosineSimilarity} + 0.20 \cdot \text{RecencyDecay} + 0.15 \cdot \text{NormalizedImportance}$$
-- **Extractor (`extractor.rs`)**: Detects explicit `"remember that..."` triggers synchronously and runs background deduplication/conflict resolution (`ADD`, `UPDATE`, `DELETE`, `NOOP`).
-
-### B. Hybrid OKF + RAG + JEV (`src/services/okf.rs`, `rag_jev.rs`, `verification_rag.rs`)
-- **OKF (`knowledge/*.md`)**: Canonical Markdown files with YAML frontmatter covering academic policies, communications/MCP specs, multi-agent workflows, user profile/goals, and security rules.
-- **Hybrid RAG + JEV**: Combines dense vector similarity + lexical keyword overlap + Reciprocal Rank Fusion (RRF) across emails, LinkedIn interactions, tasks, memories, OKF nodes, and Verification RAG trusted ATS domains—producing a verified `jev_verdict` and confidence score to detect spoofing/phishing (e.g., fake Google recruiting offers sent from free webmail).
-
-### C. Reinforcement Learning & Fast Adaptive Routing (`src/services/rl.rs`, `src/gateway/config.rs`)
-- **Hybrid UCB1 + Beta-Thompson Bandit (`rl_policy_arms`)**: Actively selects among human-communication & execution policies (`warm_concise`, `proactive_tool_first`, `clarify_confirm_gentle`, `focused_breakdown`) across context buckets and injects `build_rl_prompt_guidance` live into agent prompts.
-- **Closed-Loop Implicit + HITL Reward Shaping**: Automatically rewards/penalizes prior episodes based on natural user feedback (`"thanks"` / `"too robotic, sound human"`), real HITL approval/rejection outcomes (`audit::decide_approval`), and response speed.
-- **Memory Q-Scoring (`rl_memory_scores`)**: Tracks Bayesian utility (`q_score`) per episodic memory and adds a bounded RL boost during `MemoryStore::search_episodic_memories`.
-- **GRPO Advantages & Contrastive DPO Export**: Computes normalized group-relative advantages over recent bucket rewards in `rl_episodes` and exports contrastive chosen/rejected DPO pairs + GRPO trajectories via `/api/training/export-rl`.
-- **Low-Latency Fast Lane**: Populates virtual gateway aliases (`meiyon-fast`, `meiyon-auto`, `meiyon-reasoning`), runs multi-domain agents & email JEV checks concurrently (`join_all`), skips unnecessary RAG/tool bloat on casual turns, and runs post-turn persistence asynchronously.
-
----
-
-## 6. Gmail, LinkedIn & MCP Integrations
-
-### Gmail (`src/mcp/gmail.rs`)
-Live inbox synchronization executes in strict reliability priority order:
-1. **Google OAuth 2.0 Gmail REST API** (`gmail.googleapis.com` with automatic refresh token exchange when configured).
-2. **Direct Pure-Rust TLS IMAP (`imap.gmail.com:993`)** via `tokio-rustls`: batched `FETCH` with exact IMAP `{N}` literal boundary reading, RFC 822 header parsing, RFC 2047 UTF-8/Base64/Q-encoding decoding, multipart MIME traversal, quoted-printable decoding, and HTML-to-text normalization.
-3. **Zapier Gmail MCP** (supporting both JSON-RPC and `text/event-stream` SSE payloads, with cooldown recovery).
-4. **Offline Sandbox Fallback** (only when `MCP_SIMULATION_FALLBACK=true` and live transports fail/are unset). All transport errors and `live_synced` flags are returned transparently in API responses and surfaced in bots & UI.
-
-Outbound email (`gmail::send_email`) transmits via TLS SMTP (`smtp.gmail.com:465` via `lettre`) or Gmail OAuth2 REST API **only after** HITL approval consumption.
-
-### LinkedIn (`src/mcp/linkedin.rs`)
-1. **Official LinkedIn OAuth2 API** (`LINKEDIN_ACCESS_TOKEN` -> `https://api.linkedin.com/v2/userinfo`).
-2. **Zapier LinkedIn MCP** (`ZAPIER_LINKEDIN_MCP_URL` JSON-RPC / SSE).
-3. **LinkedIn Session Cookie (`LINKEDIN_LI_AT_COOKIE`)**: Handshakes `JSESSIONID` cleanly without redirect loops, explicitly detects invalidated/expired sessions (`302` or `li_at=delete me`), and surfaces `auth_status: "AUTH_REQUIRED"` with actionable diagnostics instead of failing silently.
-
----
-
-## 7. Security Architecture
-
-| Layer | Control Implemented | Source |
-|---|---|---|
-| **HITL Replay & Bypass Defense** | HTTP endpoints accept `approval_id` (not raw `approved: true`); `consume_approved_action_checked` validates tool binding + recipient/app/content match *before* atomically transitioning `APPROVED` -> `EXECUTED` | [audit.rs](src/services/audit.rs), [rpa_routes.rs](src/api/rpa_routes.rs), [legacy_routes.rs](src/api/legacy_routes.rs) |
-| **API Auth, CORS & Headers** | Optional `MEIYON_API_TOKEN` (`Bearer` / `X-API-Key`) protecting `/api/*` & `/v1/admin/*`; origin-checked CORS (`ALLOWED_ORIGINS` + localhost); `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, strict CSP (`script-src-attr 'none'`) | [mod.rs](src/api/mod.rs) |
-| **Control Center XSS Safety** | Complete `escHtml(...)` sanitization + `data-*` attributes + delegated listeners (zero inline `onclick` HTML interpolation); redacted Zapier MCP URL capability paths | [control_center.html](src/ui/control_center.html), [registry.rs](src/mcp/registry.rs) |
-| **SSRF Protection** | Blocks private/loopback/link-local/metadata IPv4/IPv6/NAT64 ranges + DNS resolution verification *before* request and **again after HTTP redirects** inside Chromium CDP | [ssrf.rs](src/security/ssrf.rs), [browser.rs](src/rpa/browser.rs) |
-| **Cryptographic Vault & Webhooks** | AES-256-GCM encryption (`rpa_credentials_vault`) with per-install 256-bit `data/.vault.key` (no static default keys); constant-time comparison for Telegram `X-Telegram-Bot-Api-Secret-Token` & RFC 3174 HMAC-SHA1 verification for Twilio `X-Twilio-Signature` | [vault.rs](src/security/vault.rs), [config.rs](src/config.rs) |
-| **Bot Sender Fail-Closed Lock** | Empty `TELEGRAM_ALLOWED_CHAT_ID` / `WHATSAPP_ALLOWED_NUMBER` denies access unless `TELEGRAM_ALLOW_OPEN_DM=true`; WhatsApp requires >=10 normalized numeric digits | [bots.rs](src/services/bots.rs) |
-| **Path Jails & `.env` Allowlist** | `supabase_upload` jailed canonically to `reports_dir` / `rpa_workspace_dir` (blocking dotfiles, `.env`, `.db`, `.key`); `system_restore` jailed to `.db` inside `backup_dir`; runtime `mcp/config` refuses non-allowlisted keys (`RPA_VAULT_KEY`, `AUTONOMY_MODE`, etc.) and strips CR/LF/NUL | [legacy_routes.rs](src/api/legacy_routes.rs), [config.rs](src/config.rs) |
-
----
-
-## 8. Repository & Module Structure
-
-```text
-agenticai/
-├── Cargo.toml                         # Pure-Rust workspace dependencies (Axum, Tokio, Rusqlite, Chromiumoxide, Enigo, Lettre, Rustls)
-├── Dockerfile                         # Multi-stage Debian bookworm-slim build + headless Chromium + libxdo
-├── render.yaml                        # Render cloud service manifest
-├── run.ps1 / start.sh                 # Local Windows launcher & container entrypoint
-├── .env.example                       # Full environment template (all secrets redacted)
-├── MCP_SETUP_GUIDE.md                 # Step-by-step Gmail / LinkedIn / Zapier MCP setup guide
-├── knowledge/                         # Canonical OKF Markdown knowledge base (*.md)
-├── docs/                              # Supplementary guides & benchmark visualizer
-├── assets/                            # Architecture diagrams & UI previews
-├── tests/
-│   └── rust_integration_tests.rs      # End-to-end Rust integration & security regression suite
-└── src/
-    ├── main.rs                        # Async entrypoint: DB init, workers, Telegram poller, Axum server
-    ├── lib.rs                         # Library crate exports
-    ├── config.rs                      # Env loader, auto-generated secret keyfiles, allowlisted runtime .env updater
-    ├── db.rs                          # SQLite WAL schema, seeds, hot online backup/restore
-    ├── models/
-    │   ├── core.rs                    # Profile, tasks, reminders, emails, academic, career, autofill models
-    │   └── rpa.rs                     # 10-state TaskState, DAG steps, workflows, schedules, browser/desktop/security models
-    ├── api/
-    │   ├── mod.rs                     # Router composition, API token auth, CORS predicate, CSP & security headers
-    │   ├── rpa_routes.rs              # /api/rpa/* & /api/rpa/ws endpoints
-    │   └── legacy_routes.rs           # /api/profile, /tasks, /communication, /career, /academic, /memory, /webhooks, etc.
-    ├── gateway/                       # MeiyonGate LLM Router
-    │   ├── mod.rs                     # /health, /metrics, /v1/models, /v1/chat/completions, /v1/embeddings, /v1/security/scan
-    │   ├── config.rs                  # Gateway route pools & rate limits
-    │   ├── providers.rs               # NVIDIA NIM, Gemini & Ollama upstream dispatch + failover
-    │   ├── cache.rs                   # Exact & cosine-semantic response cache
-    │   ├── circuit_breaker.rs         # Per-provider circuit breaker state machine
-    │   ├── budget.rs                  # RPM, TPM & USD budget tracking
-    │   ├── metrics.rs                 # Prometheus text exposition
-    │   └── security.rs                # Prompt-injection pattern scanner & sanitizer
-    ├── memory/                        # 3-Tier Persistent Memory Pipeline
-    │   ├── manager.rs                 # prepare_context & process_turn orchestrator
-    │   ├── store.rs                   # SQLite CRUD, 256-dim concept embeddings & hybrid scoring
-    │   ├── extractor.rs               # Trigger detection & ADD/UPDATE/DELETE/NOOP conflict resolution
-    │   └── retriever.rs               # Prompt <user_memory> XML assembler
-    ├── mcp/                           # Model Context Protocol Integrations
-    │   ├── gmail.rs                   # OAuth2 REST + TLS IMAP + SMTP + Zapier SSE + MIME/RFC2047 decoder
-    │   ├── linkedin.rs                # OAuth2 + Zapier MCP + Voyager cookie validator (AUTH_REQUIRED detection)
-    │   ├── tasks.rs                   # SQLite + Zapier Tasks bridge
-    │   └── registry.rs                # Tool registry, connection persistence (URL-redacted), policy dispatch
-    ├── rpa/                           # Agentic RPA Runtime
-    │   ├── orchestrator.rs            # NL DAG planner, plan validator, task/workflow CRUD
-    │   ├── workflow_engine.rs         # Checkpointed async executor, retries, HITL suspension, crash recovery
-    │   ├── browser.rs                 # Chromium CDP controller + SSRF-checked fallback
-    │   ├── desktop.rs                 # Isolated desktop controller (enigo + app allowlist)
-    │   ├── scheduler.rs               # Recurring workflow & due reminder ticker
-    │   └── automations.rs             # File organizer, PDF summary, placement scanner, application draft pipelines
-    ├── security/                      # Core Security Primitives
-    │   ├── policy.rs                  # Autonomy modes, shell blocklist, per-tool risk policy, sync secret checks
-    │   ├── ssrf.rs                    # URL scheme & private/metadata IP + DNS SSRF guard
-    │   └── vault.rs                   # AES-256-GCM vault, random secret keyfiles, constant-time compare, Twilio HMAC-SHA1
-    ├── services/                      # Executive Domain Services
-    │   ├── agents.rs                  # 8-agent coordinator, peer ask_agent_for_help, tool loop, human-like synthesis
-    │   ├── bots.rs                    # Telegram long-poller + WhatsApp webhook handler + slash commands
-    │   ├── audit.rs                   # Audit log, HITL approvals & single-use consume_approved_action_checked
-    │   ├── communication.rs           # Email triage, scam/injection flags, reply staging, LinkedIn guidance
-    │   ├── okf.rs / rag_jev.rs / verification_rag.rs  # OKF index, Hybrid RRF+JEV verification, Google Drive vector sync
-    │   ├── rl.rs                      # UCB1/Thompson bandit & RL/SFT dataset exporter
-    │   ├── career.rs / autofill.rs    # Job matching, ATS tailoring, HTML form parsing & bookmarklet autofill
-    │   ├── academic.rs                # Attendance tracking (<75% alerts), assignments, printpdf report export
-    │   ├── reminders.rs / tasks.rs / briefing.rs / profile.rs / learning.rs
-    │   ├── multimodal.rs / search.rs / supabase.rs / llm.rs
-    └── ui/
-        └── control_center.html        # XSS-hardened Control Center SPA
+flowchart LR
+    U["User Channels: Telegram Voice/Text, WhatsApp, /v1/chat"] --> SEC["Pre-Inference Security Fortress: 13-Rule Injection Firewall + Auth"]
+    SEC --> ASR["Voice & Language Layer: 5-Tier ASR Cascade + 35+ Script Detector"]
+    ASR --> MEM["Tier 0/1/2 Memory Prepare + Hybrid OKF+RAG+JEV Grounding"]
+    MEM --> RL["RL Bandit Selector: UCB1 + Beta-Thompson across 4 Policy Arms"]
+    RL --> SWARM["8-Agent Swarm: Supervisor + Parallel Peer Handoffs + Tools"]
+    SWARM --> GATE["MeiyonGate Router: Cache, Circuit Breakers, 20s NIM + Ollama Failover"]
+    SWARM --> HITL{"Sensitive Action?"}
+    HITL -- "Send Mail / LinkedIn / Apply / Desktop" --> APP["HITL Approval Gate + Audit Log"]
+    HITL -- "Read / Triage / Safe Lookup" --> CLEAN["Response Sanitizer + DLP Secret Redaction"]
+    GATE --> CLEAN
+    CLEAN --> REPLY["Natural Reply + Async Turn Persistence + RL Reward Update"]
 ```
 
 ---
 
-## 9. SQLite WAL Schema Overview
+## Multi-Model Architecture & Self-Learning Pipeline
 
-`src/db.rs` initializes SQLite in `WAL` mode with `foreign_keys = ON` and stores all domain, memory, RL, security, and RPA state:
+Meiyon separates **live low-latency routing** from **continuous offline fine-tuning** so responses stay fast, grounded, and progressively more aligned over time without touching production secrets:
 
-- **Core & Personal Management**: `user_profile`, `tasks`, `reminders`, `system_settings`, `learned_memories`, `agent_conversations`, `agent_handoffs`
-- **Communications & Career**: `email_messages`, `linkedin_interactions`, `job_listings`, `master_resumes`, `tailored_resumes`, `job_applications`, `autofill_history`, `verification_vectors`
-- **Academic**: `attendance_records`, `assignments`
-- **3-Tier Memory**: `core_memories`, `episodic_memories`, `session_summaries`, `session_turns`
-- **Reinforcement Learning**: `rl_policy_arms`, `rl_episodes`, `rl_memory_scores`
-- **Agentic RPA & Security**: `rpa_tasks`, `rpa_execution_steps`, `rpa_workflows`, `rpa_scheduled_workflows`, `rpa_browser_sessions`, `rpa_mcp_connections`, `rpa_tool_policies`, `rpa_credentials_vault`, `approvals`, `audit_logs`
+<div align="center">
+  <img src="assets/meiyon_model_pipeline.jpg" alt="Meiyon Multi-Model Routing & Self-Learning Pipeline" width="100%" />
+</div>
 
----
+### 1. `MeiyonGate` Virtual Model Routing & Inference Chains ([`src/gateway/config.rs`](src/gateway/config.rs))
 
-## 10. API Reference
+Every agent hop and API client targets a virtual model alias resolved dynamically by `MeiyonGate`, complete with API key pooling across task buckets, per-provider circuit breakers, token/USD budget guards, semantic caching, and a **20-second (`20000 ms`) NVIDIA NIM timeout floor** so deeper reasoning/MoE models complete cleanly instead of dropping to generic fallbacks:
 
-When `MEIYON_API_TOKEN` is set, send `Authorization: Bearer <token>` or `X-API-Key: <token>` on `/api/*` and `/v1/admin/*` routes (WebSockets accept `?token=<token>`). Webhooks use dedicated Telegram/Twilio verification headers.
+| Virtual Alias / Capability | Routing Chain (Priority Order) | Intended Workload |
+| :--- | :--- | :--- |
+| **`meiyon-fast`** | 1. Optional Local Fine-Tuned `ollama_local` (`meiyon:latest`, `FINE_TUNED_MODEL_ENABLED=true`)<br>2. `qwen/qwen4-35b-a3b` (`nvidia_nim`)<br>3. `nvidia/nemotron-3.5-lightning-30b-a3b` (`nvidia_nim`)<br>4. `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` (`nvidia_nim`)<br>5. `minimaxai/minimax-m3.1-flash` (`nvidia_nim`) | Casual chat, quick inbox/attendance/planner synthesis, fast response polishing |
+| **`meiyon-auto`** | Mirrored adaptive multi-model failover chain matching `meiyon-fast` (used dynamically by tool agents) | General autonomous tool calling & multi-step execution |
+| **`meiyon-reasoning`** | 1. `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` (`nvidia_nim`)<br>2. `nvidia/nemotron-3-ultra-550b-a55b` (`nvidia_nim`)<br>3. `qwen/qwen4-35b-a3b` (`nvidia_nim`)<br>4. `minimaxai/minimax-m3.1-flash` (`nvidia_nim`) | Complex research, OKF+RAG+JEV scam forensics, career strategy & code reasoning |
+| **`meiyon-vision`** | `MeiyonGate` `meiyon-vision` route (`NVIDIA_VISION_MODEL`, e.g., `nvidia/nemotron-3.5-super-vl-120b-a12b`) → **Gemini Vision** (`gemini-2.5-flash`) fallback | Image inspection, screenshot OCR & visual verification ([`src/services/multimodal.rs`](src/services/multimodal.rs)) |
+| **Voice ASR Cascade** | 1. `WHISPER_API_URL` (`whisper-large-v3`) → 2. **Groq** (`whisper-large-v3-turbo`) → 3. **OpenAI** (`whisper-1`) → 4. **Google Gemini** (`gemini-2.5-flash` / `gemini-2.0-flash`) → 5. **NVIDIA NIM Omni** (`nvidia_audio_model`) | Multilingual Telegram/WhatsApp voice notes & stateless audio recognition |
+| **`/v1/embeddings`** | Built-in `128`-dimensional deterministic local hashing + semantic vectorizer (`POST /v1/embeddings`) | Zero-latency Tier-2 episodic memory & semantic gateway cache lookup |
 
-### Control Center & System
-- `GET /` — Runtime banner & service status
-- `GET /control-center` — RPA Control Center web dashboard
-- `GET /api/system/health` | `GET /api/system/gateway` | `POST /api/system/mode`
-- `POST /api/system/backup` | `GET /api/system/backups` | `POST /api/system/restore`
-- `GET/PUT /api/profile` | `GET /api/briefing`
+### 2. Why Meiyon Responses Stay Sharp, Fast & Clean ([`src/gateway/mod.rs`](src/gateway/mod.rs), [`src/services/agents.rs`](src/services/agents.rs))
 
-### RPA Orchestrator, Browser, Desktop & MCP (`/api/rpa/*`)
-- `GET /api/rpa/health` | `GET /api/rpa/history` | `GET /api/rpa/ws` (WebSocket event stream)
-- `GET/POST /api/rpa/tasks` | `GET /api/rpa/tasks/{task_id}`
-- `POST /api/rpa/tasks/{task_id}/{execute|pause|resume|cancel|retry}`
-- `GET /api/rpa/approvals` | `POST /api/rpa/approvals/{approval_id}/{approve|reject}`
-- `GET/POST /api/rpa/workflows` | `PUT/DELETE /api/rpa/workflows/{workflow_id}`
-- `GET/POST /api/rpa/schedules` | `POST /api/rpa/schedules/{sched_id}/toggle` | `DELETE /api/rpa/schedules/{sched_id}`
-- `GET/POST /api/rpa/browser/sessions` | `POST /api/rpa/browser/{navigate|inspect|screenshot}` | `DELETE /api/rpa/browser/sessions/{session_id}`
-- `GET /api/rpa/desktop/status` | `POST /api/rpa/desktop/{launch|type}` *(HITL `approval_id` enforced)*
-- `GET /api/rpa/mcp/{connections|tools}` | `POST /api/rpa/mcp/execute`
+- **Thinking-Tag Hygiene (`clean_model_reply_text`)**: Automatically strips internal `<think>...</think>`, `<thought>...</thought>`, and truncated unclosed `<think>`/`<thought>` reasoning blocks before delivery using Unicode-safe `to_ascii_lowercase()` indexing — preventing chain-of-thought leakage or byte-offset panics across non-ASCII scripts.
+- **Humanized Output Sanitization (`sanitize_human_reply`)**: Strips redundant role labels (`Meiyon:`, `Assistant:`, `AI:`, `Reply:`), eliminates canned filler openings, and prioritizes real grounded data (senders, dates, risk indicators, subject percentages, task titles, and deadlines) without leaking internal config/UI strings into Telegram or WhatsApp chats.
+- **Multi-Turn Cache Isolation**: Exact + Cosine Semantic Cache (`GatewayCache`) accelerates single-turn queries while automatically bypassing semantic cache lookup when `req.messages.len() > 2` (or when tools/media are active), ensuring evolving multi-turn history and updated `<user_memory>` never get shadowed by stale single-turn cached answers.
+- **Precision Routing Guards**: Pure tone/speed feedback (e.g., *"be shorter"*) updates the RL bandit immediately, while mixed instructions (e.g., *"don't be slow, check my gmail"*) bypass the short-circuit and route straight to `comms`. Analytical or topic-filtered queries (*"read"*, *"summarize"*, *"why"*, *"from recruiter"*, etc.) invoke the multi-hop LLM tool loop instead of shallow fast-fact summaries.
 
-### Communications, Career, Academic & Bots
-- `GET /api/communication/emails` | `POST /api/communication/emails/triage` | `POST /api/communication/emails/{email_id}/reply` | `POST /api/communication/emails/send` *(HITL `approval_id` enforced)*
-- `GET /api/communication/linkedin/{guidance|interactions}` | `POST /api/communication/linkedin/{post-draft|connection-note|publish|refresh-session}`
-- `GET /api/communication/mcp/status` | `POST /api/communication/mcp/{sync-emails|sync-linkedin|config|execute-approved/{approval_id}}`
-- `GET /api/communication/agents` | `POST /api/communication/agent/{chat|workflow}`
-- `POST /api/communication/{ocr/extract|ocr/analyze|vision/recognize|voice/recognize|agent/chat/multimodal}`
-- `GET/POST /api/career/jobs` | `POST /api/career/jobs/discover` | `GET /api/career/jobs/{job_id}` | `GET/PUT /api/career/resume` | `POST /api/career/jobs/{job_id}/tailor` | `GET/POST /api/career/applications` | `PUT /api/career/applications/{app_id}`
-- `GET /api/autofill/{supported-platforms|history}` | `POST /api/autofill/{parse|fill|execute}`
-- `POST /api/academic/attendance` | `GET /api/academic/attendance/{summary|absent-history}` | `GET/POST /api/academic/assignments` | `PATCH /api/academic/assignments/{assignment_id}` | `GET /api/academic/report/pdf`
-- `GET /api/webhooks/status` | `POST /api/webhooks/telegram` | `POST /api/webhooks/whatsapp` | `POST /api/webhooks/whatsapp/{simulate|send-message|send-template}`
+### 3. Open-Dataset Fine-Tuning (`awesomedata/awesome-public-datasets`) & Local GGUF Deployment
 
-### Memory, OKF + RAG + JEV, RL & Cloud
-- `GET/POST/DELETE /api/memory` | `POST /api/memory/extract` | `DELETE /api/memory/{memory_id}`
-- `GET/POST /api/learning/memories` | `DELETE /api/learning/memories/{memory_id}` | `POST /api/learning/{feedback|reflect}` | `GET /api/learning/{prompt-context|combined-list}`
-- `GET /api/learning/rl/{status|episodes}` | `POST /api/learning/rl/reward`
-- `POST /api/verification/{sync-drive|verify|rag-jev|okf/query|okf/promote}` | `GET /api/verification/{status|rag-jev/stats|okf}`
-- `GET /api/training/{status|dataset|rl-dataset}` | `POST /api/training/{export|export-rl}`
-- `GET /api/supabase/{status|files}` | `POST /api/supabase/{backup|restore|upload}`
-- `GET /api/search/status` | `GET /api/search` | `POST /api/search/learn`
+Meiyon builds multi-task alignment datasets directly inside its Rust backend ([`src/services/datasets.rs`](src/services/datasets.rs)) by combining live SQLite interaction/RL feedback with open benchmarks indexed from [`awesomedata/awesome-public-datasets`](https://github.com/awesomedata/awesome-public-datasets):
 
-### MeiyonGate OpenAI-Compatible Endpoints
-- `GET /health` | `GET /metrics` | `GET /v1/models` | `POST /v1/chat/completions` | `POST /v1/embeddings` | `POST /v1/security/scan` | `GET /v1/admin/usage`
+- **Verified Exported Corpus Snapshot** ([`data/training/awesome_public_datasets_manifest.json`](data/training/awesome_public_datasets_manifest.json)):
+  - **Total SFT Samples**: `168` (`152` train split / `16` validation split) — Quality Score: `90.0 / 100`
+  - **Live Ingested Sources (`104` samples)**: `amu-cai/ART` (30 voice reasoning), `lukeslp/world-languages` (25 multilingual), `MeloLingua/stories` (25 CEFR comprehension), `techa-ai/ai-timeline-dataset` (20 grounded research Q&A), `nmbrthirteen/what-agents-pick-data` (4 tool selection)
+  - **Curated Dataset Coverage**: Also indexes `allenai/nllb` (NLLB-200), `SQuAD`, `MS MARCO`, `SMS Spam Collection`, `Universal Dependencies`, `LJ Speech`, and `WorldTree` alongside `8` languages initially covered (`ar`, `de`, `en`, `es`, `fr`, `hi`, `ml`, `ta`), `4` DPO preference pairs, and `8` GRPO prompt episodes.
+- **Training Pipeline**: Export via `POST /api/training/ingest-awesome` or train directly on free T4 GPUs using [`notebooks/meiyon_unsloth_finetuning.ipynb`](notebooks/meiyon_unsloth_finetuning.ipynb) / [`scripts/training/train_unsloth.py`](scripts/training/train_unsloth.py) (`Unsloth` QLoRA with `train_on_responses_only` loss masking, NEFTune, DPO/GRPO, and `q4_k_m` GGUF export for [`Modelfile`](Modelfile) -> `ollama create meiyon -f Modelfile`).
 
 ---
 
-## 11. Telegram & WhatsApp Usage
+## 8-Agent Collaborative Swarm ([`src/services/agents.rs`](src/services/agents.rs))
 
-Send natural-language messages (e.g., *"check my Gmail and LinkedIn"*, *"find AI/ML internships and check attendance"*, *"remind me at 9pm to review resumes"*) or quick commands:
+Every specialized domain runs as an isolated agent with a **strict per-agent tool allowlist** and bounded peer-to-peer collaboration (`ask_agent_for_help`, max recursion depth `3`, max handoffs `4`, cycle detection, and SQLite handoff audit logging). Cross-domain prompts execute matching specialists **in parallel** via `futures_util::future::join_all`:
 
-| Command | Action |
-|---|---|
-| `/start` or `/help` | Natural welcome & shortcut guide |
-| `/briefing` | Daily snapshot: priorities, overdue tasks, pending approvals |
-| `/emails` | Live Gmail sync + JEV & phishing risk check |
-| `/email <n>` | Read full email `#n` |
-| `/reply <n> [custom text]` | Draft a reply and stage HITL approval |
-| `/linkedin` | Sync LinkedIn inbox / report session `AUTH_REQUIRED` status |
-| `/attendance` | Overall & per-subject attendance (75% safety threshold) |
-| `/tasks` / `/reminders` | View pending tasks, scheduled reminders & learned rules |
-| `/approvals` | List pending HITL actions |
-| `yes <id>` / `no <id>` | Approve (and dispatch) or reject an approval by ID prefix |
-| `/agents` | View the 8 specialist agents |
+| Agent ID | Role | Registered Tools & Core Capabilities |
+| :--- | :--- | :--- |
+| **`supervisor`** | Master Router & Coordinator | Coordinates multi-domain tasks, queries executive briefings, 3-tier memory, and OKF/RAG+JEV; synthesizes parallel peer outputs |
+| **`comms`** | Gmail & LinkedIn Specialist | Live Gmail sync (OAuth2 REST -> TLS IMAP -> Zapier MCP), placement email scanning, email reading & HITL-gated reply/send staging, LinkedIn profile/messages/posts |
+| **`academic`** | Attendance & Assignments Specialist | Tracks overall & per-subject attendance %, `75%` threshold alerts & catch-up class counts, deadlines, and pure-Rust PDF report generation (`printpdf`) |
+| **`career`** | Applications, Jobs & Form Autofill | Discovers AI/ML fresher opportunities, verifies employer legitimacy, tailors resumes, and parses/generates SSRF-checked Greenhouse/Lever/Workday autofill scripts |
+| **`planner`** | Tasks, Reminders & Self-Learning | Manages tasks (`P1_URGENT`–`P4_LOW`), IST natural-time reminders, 3-tier memory (`save`/`search`/`forget`), and RL self-reflection |
+| **`research`** | Google Search & Company Intel | Executes SerpAPI live search, company/domain verification, and knowledge-grounded research synthesis |
+| **`security_rag`** | Security & Hybrid OKF+RAG+JEV | Combines canonical `knowledge/*.md` OKF graphs, 3-axis Joint Evidence Verification (`JEV`), and sender/ATS phishing verification |
+| **`perception`** | Vision & Voice Multimodal | Processes image URLs/uploads (OCR/vision) and transcribes multi-language voice recordings via the 5-tier ASR cascade |
 
 ---
 
-## 12. Setup, Configuration & Deployment
+## Core Intelligence & Automation Subsystems
 
-### Prerequisites
-- **Rust toolchain** (1.80+ recommended, edition 2021)
-- Optional: **Chromium / Google Chrome** (`CHROME_BIN`) for full headless browser CDP automation
-- On Linux desktop builds for `enigo` / TLS: `pkg-config`, `libxdo-dev`, `libssl-dev`
+### Multilingual Voice & Universal Language Engine ([`src/services/language.rs`](src/services/language.rs))
+- **35 Explicit Normalized Languages** (`English`, `Hindi`/`Hinglish`, `Malayalam`/`Manglish`, `Tamil`, `Telugu`, `Kannada`, `Bengali`, `Gujarati`, `Punjabi`, `Marathi`, `Urdu`, `Arabic`, `Persian`, `Spanish`, `French`, `German`, `Portuguese`, `Italian`, `Russian`, `Ukrainian`, `Turkish`, `Indonesian`, `Malay`, `Vietnamese`, `Chinese`, `Japanese`, `Korean`, `Thai`, `Greek`, `Hebrew`, `Dutch`, `Polish`, `Swedish`, `Swahili`, `Filipino`) **plus fallback support for arbitrary ISO codes reported by ASR**.
+- Detects Unicode script blocks (`Devanagari`, `Malayalam`, `Tamil`, `Arabic`, `CJK`, `Hangul`, `Cyrillic`, etc.), romanized dialects, explicit `"reply in <language>"` overrides, and voice reply pacing directives.
 
-### Local Quick Start (Windows / Linux / macOS)
+### 3-Tier Persistent Memory ([`src/memory/`](src/memory/mod.rs))
+1. **Tier 0 — Core Profile & Rules**: Always-on user identity, stack, and standing rules injected cleanly into `<user_memory>` XML blocks.
+2. **Tier 1 — Working Session Buffer**: Rolling window of recent conversation turns plus automatic running session summaries after long threads.
+3. **Tier 2 — Episodic & Semantic Long-Term Memory**: Atomic facts ranked by hybrid scoring:
+   $$\text{Score} = 0.65 \cdot \text{CosineSimilarity} + 0.20 \cdot \text{RecencyDecay} + 0.15 \cdot \text{NormalizedImportance}$$
+   With deterministic write conflict resolution (`ADD` / `UPDATE` / `DELETE` / `NOOP`) across sessions.
 
-```powershell
-# 1. Create local environment file from template
-copy .env.example .env
+### Hybrid `OKF + RAG + JEV` Grounding ([`src/services/okf.rs`](src/services/okf.rs), [`src/services/rag_jev.rs`](src/services/rag_jev.rs))
+- Indexes canonical YAML-frontmatter Markdown files in `knowledge/` (`OKF`) alongside dynamic emails, LinkedIn interactions, tasks, and memories.
+- Computes 3-axis **Joint Evidence Verification (`JEV`)** across lexical, semantic embedding, and sender/ATS trust signals before flagging scams or confirming recruiter legitimacy.
 
-# 2. Fill in your keys in .env:
-#    - AI_PROVIDER="nvidia_nim" & NVIDIA_GENERAL_KEY / NVIDIA_REASONING_KEY
-#    - GMAIL_ADDRESS & GMAIL_APP_PASSWORD (for TLS IMAP + SMTP)
-#    - TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_ID
-#    - Optional: LINKEDIN_LI_AT_COOKIE, MEIYON_API_TOKEN, TWILIO_*, SUPABASE_*
+### Closed-Loop Reinforcement Learning ([`src/services/rl.rs`](src/services/rl.rs))
+- Uses **UCB1 + Beta-Thompson Sampling** across 5 context buckets (`multimodal_perception`, `outbound_comms`, `tool_verification`, `task_reminder_memory`, `conversational`) and 4 policy arms (`warm_concise`, `proactive_tool_first`, `clarify_confirm_gentle`, `focused_breakdown`).
+- Captures implicit user praise/corrections and tool execution latency rewards in real time, updates episodic memory Q-scores (`rl_memory_scores`), computes GRPO group advantages, and exports DPO chosen/rejected pairs.
 
-# 3. Build & run the unified server
-.\run.ps1
-# or directly:
+### 11-State Checkpointed RPA & Headless Messaging ([`src/rpa/`](src/rpa/mod.rs), [`src/services/bots.rs`](src/services/bots.rs))
+- **Full 11-State Task Machine**: `CREATED` → `PLANNING` → `VALIDATING` → `WAITING_FOR_APPROVAL` → `QUEUED` → `RUNNING` → `PAUSED` → `COMPLETED` / `FAILED` / `CANCELLED`, with crash recovery re-queueing interrupted tasks on startup.
+- **Browser & Desktop Adapters**: Headless Chrome CDP (`chromiumoxide`) for live navigation, DOM inspection, and screenshots + allowlist-restricted desktop automation (`enigo`).
+- **Headless Telegram & WhatsApp**: Handles text commands, voice notes (downloaded with size & URL safety checks and routed automatically to ASR + multilingual agent), photos, interactive inline buttons, and scheduled IST reminder dispatches.
+
+---
+
+## Security Fortress ([`src/gateway/security.rs`](src/gateway/security.rs), [`src/security/`](src/security/mod.rs), [`src/api/mod.rs`](src/api/mod.rs))
+
+- **Pre-Inference Injection Firewall**: A compiled 13-rule DFA `RegexSet` with Base64 recursive decode scanning and Unicode zero-width/homoglyph normalization blocks instruction overrides, role breakouts (`<|im_start|>`, `[INST]`), secret dumps, exfiltration hijacks, and arbitrary shell execution.
+- **Fail-Closed Messaging & API Auth**: Requires `MEIYON_API_TOKEN` constant-time Bearer/`X-API-Key` validation when configured; enforces `TELEGRAM_ALLOWED_CHAT_ID` / `TELEGRAM_WEBHOOK_SECRET` and Twilio `X-Twilio-Signature` validation (`WHATSAPP_ALLOWED_NUMBER`).
+- **DLP Secret Redaction & Tool Isolation**: Wraps untrusted webpage/tool payloads (`isolate_tool_output`) so retrieved emails or web pages cannot hijack system prompts, and redacts API keys/tokens/Bearer secrets before output delivery or logging.
+- **Strict HITL Approvals & Encrypted Vault**: Blocks `{"approved": true}` spoofing on external emails, LinkedIn posts/invites, form autofills, or desktop launches without a verified `APPROVED` record in `approval_requests`. Sensitive tokens are sealed via **AES-256-GCM** (`RPA_VAULT_KEY`).
+- **SSRF & Header Hardening**: Blocks private/loopback/link-local/cloud-metadata IPs on outbound fetches; enforces `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, strict `Referrer-Policy`, `Permissions-Policy`, and Control Center CSP headers.
+
+---
+
+## Key API Endpoints
+
+| Area | Highlights |
+| :--- | :--- |
+| **Gateway (OpenAI-Compat)** | `POST /v1/chat/completions`, `GET /v1/models`, `POST /v1/embeddings`, `POST /v1/security/scan`, `GET /health`, `GET /metrics`, `GET /v1/admin/usage` |
+| **Multi-Agent, Voice & Bots** | `GET /api/communication/agents`, `POST /api/communication/agent/chat`, `POST /api/communication/agent/chat/multimodal`, `POST /api/communication/agent/workflow`, `POST /api/communication/voice/recognize`, `POST /api/communication/voice/chat`, `POST /api/communication/language/detect`, `POST /api/communication/vision/recognize`, `POST /api/webhooks/telegram`, `POST /api/webhooks/whatsapp` |
+| **3-Tier Memory, OKF & RL** | `GET/POST/DELETE /api/memory`, `POST /api/memory/extract`, `DELETE /api/memory/{id}`, `GET /api/verification/okf`, `POST /api/verification/rag-jev`, `GET /api/learning/rl/status`, `GET /api/learning/rl/episodes` |
+| **Training & Datasets** | `GET /api/training/awesome-datasets`, `POST /api/training/ingest-awesome`, `POST /api/training/export`, `GET /api/training/dataset`, `POST /api/training/export-rl`, `GET /api/training/status` |
+| **RPA Engine & Approvals** | `GET /api/rpa/health`, `GET/POST /api/rpa/tasks`, `POST /api/rpa/tasks/{id}/execute\|pause\|resume\|cancel\|retry`, `GET /api/rpa/approvals`, `POST /api/rpa/approvals/{id}/approve\|reject`, `GET/POST /api/rpa/workflows`, `GET/POST /api/rpa/schedules`, `POST /api/rpa/browser/*`, `POST /api/rpa/desktop/*`, `GET /api/rpa/ws` |
+| **Career, Gmail, Academic** | `GET/POST /api/communication/emails`, `POST /api/communication/mcp/sync-emails\|sync-linkedin`, `POST /api/career/jobs/discover`, `POST /api/autofill/fill`, `GET /api/academic/attendance/summary`, `GET /api/academic/report/pdf` |
+
+---
+
+## Quick Start
+
+### 1. Run Pure-Rust Server Locally
+
+```bash
+cp .env.example .env
+# Populate NVIDIA_GENERAL_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_CHAT_ID, GMAIL_*, etc.
+
 cargo run --release --bin meiyon
 ```
 
-- **Control Center Dashboard**: `http://127.0.0.1:8000/control-center`
-- **Root Banner**: `http://127.0.0.1:8000/`
-- **RPA Health**: `http://127.0.0.1:8000/api/rpa/health`
+The server binds to `HOST:PORT` (default `0.0.0.0:7860` inside Docker or configured `PORT`) with embedded SQLite WAL initialized automatically on boot.
 
-### Key Security & Auth Environment Variables
-See [.env.example](.env.example) for the complete reference:
-- `MEIYON_API_TOKEN`: Enables mandatory `Bearer` / `X-API-Key` auth on `/api/*` and `/v1/admin/*`.
-- `ALLOWED_ORIGINS`: Comma-separated production browser origins allowed by CORS (localhost allowed automatically).
-- `TELEGRAM_ALLOWED_CHAT_ID` & `TELEGRAM_WEBHOOK_SECRET`: Locks Telegram DM access to owner chat ID(s) and verifies webhook calls (`TELEGRAM_ALLOW_OPEN_DM` defaults to `false`).
-- `TWILIO_AUTH_TOKEN` & `WHATSAPP_ALLOWED_NUMBER`: Enforces Twilio HMAC-SHA1 request signature verification and 10+ digit sender lock.
-- `RPA_VAULT_KEY` & `VERIFICATION_SYNC_SECRET`: Optional custom secrets; when blank, cryptographically random 256-bit keys are auto-created under `data/.vault.key` and `data/.sync.secret`.
-
-### Docker Deployment (Render / Hugging Face Spaces)
+### 2. Optional: Enable Local Fine-Tuned `meiyon:latest` on Ollama
 
 ```bash
-docker build -t meiyon-rpa .
-docker run -p 7860:7860 --env-file .env -v ./data:/app/data meiyon-rpa
+# Train / export 4-bit GGUF using notebooks/meiyon_unsloth_finetuning.ipynb or:
+python scripts/training/train_unsloth.py --mode all --base-model llama-3.2-3b --api-url http://127.0.0.1:8000
+
+# Serve locally with Ollama and point MeiyonGate fast lane to it:
+ollama create meiyon -f Modelfile
+# In .env: FINE_TUNED_MODEL_ENABLED=true
 ```
 
-For Hugging Face Spaces (`sdk: docker`, `app_port: 7860`) or Render (`render.yaml`), configure all secrets in the platform Secrets manager rather than bundling `.env`.
+### 3. Deploy via Multi-Stage Docker ([`Dockerfile`](Dockerfile))
+
+```bash
+docker build -t meiyon-ai .
+docker run -d -p 7860:7860 --env-file .env --name meiyon meiyon-ai
+```
+
+Multi-stage compilation builds the stripped `/app/bin/meiyon` binary from `rust:1-slim-bookworm` into a lightweight `debian:bookworm-slim` image with headless Chromium (`CHROME_BIN=/usr/bin/chromium`) and `libxdo3`, health-checked via `GET /api/rpa/health`.
 
 ---
 
-## 13. Testing & Verification
+## Verification & Automated Tests
 
-Run the full Pure-Rust unit and end-to-end integration test suite:
+Run the full Rust test suite (`11` library unit tests + `11` end-to-end HTTP integration tests = **`22` total tests**):
 
-```powershell
-cargo test
+```bash
+cargo test --all-targets
 ```
 
-The test suite verifies:
-- **10 Unit Tests (`src/lib.rs`)**: MeiyonGate budgets, exact & semantic cache, circuit breakers, injection scanner, AES-256-GCM vault roundtrip/tamper check, SSRF blocking, email triage scam/injection defenses, Verification RAG trust classification, and Gmail RFC 2047 / quoted-printable / multipart MIME decoding.
-- **5 Integration Tests (`tests/rust_integration_tests.rs`)**:
-  1. `test_headless_root_control_center_and_gateway_routes`
-  2. `test_rpa_full_10_scenarios_end_to_end` (DAG planning, HITL rejection gate, SSRF block, shell blocklist, crash recovery, scheduler)
-  3. `test_3tier_persistent_memory_pipeline` (cross-session persistence, conflict replacement, 15+ turn summarization)
-  4. `test_agents_okf_mcp_autofill_vault_and_academic_pdf` (8-agent chat, JEV, Greenhouse autofill, PDF binary export)
-  5. `test_security_hardening_and_inbox_diagnostics` (CSP/headers, HITL replay & bait-and-switch rejection, path jail blocks, `.env` allowlist guard, LinkedIn `AUTH_REQUIRED`, fail-closed bots, webhook secret/signature rejection, Bearer API auth gate)
+Covers:
+- **Unit (`src/lib.rs`)**: `budget`, `cache`, `security` (prompt injection + Base64/Unicode homoglyphs + DLP), `vault` (AES-256-GCM tamper detection), `ssrf` (private/metadata blocking), `circuit_breaker`, `gmail` RFC2047/quoted-printable decoding, `verification_rag` ATS vs scam triage, `communication` email injection defense.
+- **Integration (`tests/rust_integration_tests.rs`)**: 10-scenario E2E RPA workflow & crash recovery, 3-Tier persistent memory across sessions & rolling summarization, 8-agent collaboration & OKF+RAG+JEV & academic PDF export, HITL approval security hardening, RL bandit feedback & parallel execution, UTF-8 agent handoff persistence, 35+ language voice recognition & ASR error safety, `awesomedata/awesome-public-datasets` ingestion/DPO/GRPO pipeline, adversarial prompt firewall & tool-scope lockdown, and `<think>`/cache-isolation/reply quality guarantees.

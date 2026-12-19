@@ -228,8 +228,10 @@ impl GatewayConfig {
             }
         }
 
-        // Populate NVIDIA NIM key pool from standard Meiyon env vars
         if let Some(nvidia) = cfg.providers.get_mut("nvidia_nim") {
+            if nvidia.timeout_ms < 20000 {
+                nvidia.timeout_ms = 20000;
+            }
             if let Ok(url) = env::var("NVIDIA_BASE_URL") {
                 if !url.trim().is_empty() {
                     nvidia.base_url = url.trim_end_matches('/').to_string();
@@ -293,7 +295,9 @@ impl GatewayConfig {
                 )
             };
             let active_fast_default = "qwen/qwen4-35b-a3b";
+            let active_lightning_default = "nvidia/nemotron-3.5-lightning-30b-a3b";
             let active_reasoning_default = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning";
+            let active_ultra_default = "nvidia/nemotron-3-ultra-550b-a55b";
 
             let raw_gen = env_or("NVIDIA_GENERAL_MODEL", active_fast_default);
             let raw_reas = env_or("NVIDIA_REASONING_MODEL", active_reasoning_default);
@@ -325,6 +329,14 @@ impl GatewayConfig {
                 input_cost_per_1m: 0.15,
                 output_cost_per_1m: 0.45,
             });
+            if active_lightning_default != gen_model {
+                fast_chain.push(RouteTarget {
+                    provider: "nvidia_nim".to_string(),
+                    model: active_lightning_default.to_string(),
+                    input_cost_per_1m: 0.15,
+                    output_cost_per_1m: 0.45,
+                });
+            }
             if reas_model != gen_model {
                 fast_chain.push(RouteTarget {
                     provider: "nvidia_nim".to_string(),
@@ -346,6 +358,14 @@ impl GatewayConfig {
                 input_cost_per_1m: 0.25,
                 output_cost_per_1m: 0.75,
             }];
+            if active_ultra_default != reas_model {
+                reasoning_chain.push(RouteTarget {
+                    provider: "nvidia_nim".to_string(),
+                    model: active_ultra_default.to_string(),
+                    input_cost_per_1m: 0.45,
+                    output_cost_per_1m: 1.35,
+                });
+            }
             if gen_model != reas_model {
                 reasoning_chain.push(RouteTarget {
                     provider: "nvidia_nim".to_string(),

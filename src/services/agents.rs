@@ -692,13 +692,15 @@ fn run_specialist_fast_with_lang<'a>(
         };
 
         let sys_prompt = format!(
-            "You are Meiyon, {}'s warm, sharp, genuinely human personal assistant ({}: {}).\n\
+            "You are Meiyon, {}'s sharp, warm, human personal AI manager ({}: {}).\n\
             {}\n\
             {}\n\
-            Voice & Efficiency Rules:\n\
-            - Reply ONLY to what was asked cleanly and naturally — zero corporate fluff, zero 'As an AI...', zero unsolicited topics (never bring up attendance, jobs, `.env`, internal codes like `NO_EVIDENCE`/`sandbox`, or approvals unless directly relevant).\n\
-            - Speak like a trusted friend/colleague texting {} with natural contractions and complete sentences.\n\
-            - Never invent emails, URLs, or facts; pause naturally if an external send/post needs go-ahead.\n\n{}{}",
+            Response Quality & Grounding Rules:\n\
+            - Answer what {} asked directly FIRST using concrete details (names, dates, counts, statuses, next actions) from memory or tool results.\n\
+            - Never open with empty filler ('Certainly!', 'Sure thing!', 'Great question!', 'I'd be happy to', 'As an AI...').\n\
+            - Use natural contractions and conversational rhythm; keep simple replies to 1-2 crisp sentences and use tidy bullet points only when comparing 3+ concrete items.\n\
+            - Never expose internal implementation details, `.env` keys, 'Control Center', 'NO_EVIDENCE', 'sandbox', or unsolicited topics.\n\
+            - Never invent emails, jobs, URLs, or dates not returned by a tool or saved memory; if live sync needs fresh auth, say so in one clear sentence.\n\n{}{}",
             prof_name,
             spec.short_role,
             spec.description,
@@ -717,12 +719,20 @@ fn run_specialist_fast_with_lang<'a>(
         messages.push(json!({"role": "user", "content": query}));
 
         let tool_defs = if casual { Vec::new() } else { openai_tool_schemas(spec.tools) };
-        let route_model = if matches!(spec.id, "research" | "security_rag") && !casual {
+        let route_model = if matches!(spec.id, "research" | "security_rag" | "career" | "perception") && !casual {
             "meiyon-auto"
         } else {
             "meiyon-fast"
         };
-        let max_tok = if casual || rl_action == "warm_concise" { 320 } else { 550 };
+        let max_tok = if casual {
+            550
+        } else if matches!(spec.id, "research" | "security_rag" | "career") {
+            1200
+        } else if rl_action == "warm_concise" {
+            850
+        } else {
+            1000
+        };
         let max_hops = if casual { 1 } else { 3 };
 
         for _hop in 0..max_hops {
@@ -752,8 +762,9 @@ fn run_specialist_fast_with_lang<'a>(
             let tool_calls = msg_obj.get("tool_calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             if tool_calls.is_empty() {
                 if let Some(content) = msg_obj.get("content").and_then(|v| v.as_str()) {
-                    if !content.trim().is_empty() {
-                        return content.trim().to_string();
+                    let cleaned = sanitize_human_reply(content);
+                    if !cleaned.is_empty() {
+                        return cleaned;
                     }
                 }
                 break;
@@ -779,6 +790,22 @@ fn run_specialist_fast_with_lang<'a>(
     })
 }
 
+pub fn sanitize_human_reply(raw: &str) -> String {
+    let cleaned = crate::gateway::clean_model_reply_text(raw);
+    let mut s = cleaned.trim();
+    for prefix in ["Meiyon AI:", "Meiyon:", "Assistant:", "AI:", "Reply:"] {
+        if let Some(rest) = s
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
+        {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    s.trim().to_string()
+}
+
 async fn deterministic_agent_response(
     db: &Db,
     settings: &AppSettings,
@@ -800,26 +827,56 @@ async fn deterministic_agent_response(
                 let msgs = res.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                 let top: Vec<String> = msgs
                     .iter()
-                    .take(2)
+                    .take(4)
                     .map(|m| {
                         let sender = m.get("sender").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        let clean_sender = sender.split('<').next().unwrap_or(sender).trim();
                         let subj = m.get("subject").and_then(|v| v.as_str()).unwrap_or("(No Subject)");
-                        format!("{} — \"{}\"", sender.split('<').next().unwrap_or(sender).trim(), subj)
+                        let intent = m.get("detected_intent").and_then(|v| v.as_str()).unwrap_or("");
+                        let date = m
+                            .get("received_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .chars()
+                            .take(10)
+                            .collect::<String>();
+                        let body_snip: String = m
+                            .get("body")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(90)
+                            .collect();
+                        let meta = if !intent.is_empty() && !date.is_empty() {
+                            format!(" [{}, {}]", intent, date)
+                        } else if !date.is_empty() {
+                            format!(" [{}]", date)
+                        } else {
+                            String::new()
+                        };
+                        if body_snip.is_empty() {
+                            format!("{} — \"{}\"{}", clean_sender, subj, meta)
+                        } else {
+                            format!("{} — \"{}\"{}: \"{}...\"", clean_sender, subj, meta, body_snip)
+                        }
                     })
                     .collect();
                 if top.is_empty() {
-                    parts.push("Just checked your Gmail — your inbox looks clear right now.".to_string());
+                    parts.push("Checked your Gmail just now — your inbox looks clear.".to_string());
                 } else if live_ok {
                     parts.push(format!(
-                        "I synced your Gmail live just now and pulled {} recent messages. At the top: {}. Let me know if you want me to read one aloud or draft a reply.",
+                        "Synced Gmail live ({} recent emails). Top highlights: {}. Want me to open any one in full or draft a reply?",
                         msgs.len(),
-                        top.join("; ")
+                        top.join(" | ")
                     ));
                 } else {
                     parts.push(format!(
-                        "I couldn't reach live Gmail right this second, so here's what I already have saved ({} emails), led by {}. Check Control Center -> Gmail & LinkedIn if you want to verify credentials.",
+                        "Live Gmail sync couldn't reach the server just now; from your saved inbox cache ({} emails), here are the latest: {}.",
                         msgs.len(),
-                        top.join("; ")
+                        top.join(" | ")
                     ));
                 }
             }
@@ -830,7 +887,7 @@ async fn deterministic_agent_response(
                 let items = res.get("interactions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                 let preview: Vec<String> = items
                     .iter()
-                    .take(2)
+                    .take(3)
                     .map(|x| {
                         let who = x.get("sender_name").and_then(|v| v.as_str()).unwrap_or("someone");
                         let comp = x.get("company").and_then(|v| v.as_str()).unwrap_or("");
@@ -839,21 +896,21 @@ async fn deterministic_agent_response(
                     .collect();
                 if auth == "AUTH_REQUIRED" {
                     if preview.is_empty() {
-                        parts.push("On LinkedIn, your session cookie has expired right now so live sync is paused. Paste a fresh `li_at` cookie in Control Center -> Gmail & LinkedIn and I'll check right away.".to_string());
+                        parts.push("On LinkedIn, live sync is paused because the session cookie expired — refresh your LinkedIn session whenever you'd like me to re-check it.".to_string());
                     } else {
                         parts.push(format!(
-                            "On LinkedIn, your session cookie expired so live sync is paused, though your saved inbox still shows {} messages (like {}). Drop a fresh `li_at` cookie in Control Center -> Gmail & LinkedIn whenever you'd like me to refresh it.",
+                            "LinkedIn live sync is paused right now (session expired), though your saved inbox shows {} messages ({}). Refresh the session whenever you'd like a live update.",
                             items.len(),
-                            preview.join(" and ")
+                            preview.join(", ")
                         ));
                     }
                 } else if preview.is_empty() {
-                    parts.push("Checked your LinkedIn — everything is quiet right now, no new recruiter messages.".to_string());
+                    parts.push("Checked your LinkedIn inbox — everything is quiet right now with no new recruiter messages.".to_string());
                 } else {
                     parts.push(format!(
-                        "On LinkedIn, I found {} recent conversations, including {}. Want me to pull up the full details?",
+                        "On LinkedIn, you have {} recent interactions including {}. Want me to summarize any of them or draft a reply?",
                         items.len(),
-                        preview.join(" and ")
+                        preview.join(", ")
                     ));
                 }
             }
@@ -863,53 +920,106 @@ async fn deterministic_agent_response(
         "academic" => {
             let sum = academic::get_attendance_summary(db);
             let pending = academic::list_assignments(db, Some("PENDING"));
+            let at_risk: Vec<String> = sum
+                .subjects
+                .iter()
+                .filter(|s| !s.is_safe)
+                .take(3)
+                .map(|s| format!("{} ({:.1}%, need {} classes)", s.subject, s.percentage, s.classes_needed_for_75))
+                .collect();
+            let due_list: Vec<String> = pending
+                .iter()
+                .take(3)
+                .map(|a| format!("{} ({}, due {})", a.title, a.subject, a.due_date))
+                .collect();
+            let due_note = if due_list.is_empty() {
+                "no pending assignments".to_string()
+            } else {
+                format!("{} pending assignment{}: {}", pending.len(), if pending.len() == 1 { "" } else { "s" }, due_list.join("; "))
+            };
             if sum.is_safe {
                 format!(
-                    "Your attendance sits at {:.1}% overall — comfortably above 75% — and you have {} pending assignment{}. Want me to list what's due next?",
+                    "Your attendance sits at {:.1}% overall (safely above 75%), with {}.",
                     sum.overall_percentage,
-                    pending.len(),
-                    if pending.len() == 1 { "" } else { "s" }
+                    due_note
                 )
             } else {
+                let risk_detail = if at_risk.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Watch out for: {}.", at_risk.join(", "))
+                };
                 format!(
-                    "Quick heads-up on college: overall attendance has dipped to {:.1}% (below 75%), alongside {} pending assignment{}. Let's plan which classes to catch up on first.",
+                    "Overall attendance has dipped to {:.1}% (below 75%), alongside {}.{}",
                     sum.overall_percentage,
-                    pending.len(),
-                    if pending.len() == 1 { "" } else { "s" }
+                    due_note,
+                    risk_detail
                 )
             }
         }
         "career" => {
             let jobs = career::discover_jobs(db, settings, query).await;
             if jobs.is_empty() {
-                "I searched for matching AI/ML openings but didn't hit a solid match on that exact query yet — want me to broaden the search?".into()
+                "I searched for matching AI/ML roles right now but didn't hit a strong match on that query — want me to try broader filters or check fresher internships?".into()
             } else {
-                let first = format!("{} at {}", jobs[0].title, jobs[0].company);
+                let top_roles: Vec<String> = jobs
+                    .iter()
+                    .take(3)
+                    .map(|j| {
+                        format!(
+                            "{} at {} ({})",
+                            j.title,
+                            j.company,
+                            j.location.as_deref().unwrap_or("Remote / Flexible")
+                        )
+                    })
+                    .collect();
                 format!(
-                    "I pulled {} matching AI/ML roles for you — starting with {}. Want me to tailor your resume or draft an application for any of them?",
+                    "Found {} matching roles — top leads: {}. Want me to tailor your resume or draft an application for one?",
                     jobs.len(),
-                    first
+                    top_roles.join("; ")
                 )
             }
         }
         "planner" => {
             let b = briefing::generate_daily_briefing(db);
-            if b.overdue_items.is_empty() && b.pending_approvals_count == 0 {
-                format!("{} Everything looks calm today — no overdue tasks or pending approvals waiting on you.", b.greeting)
+            let top_titles: Vec<String> = b
+                .top_priorities
+                .iter()
+                .take(3)
+                .map(|t| format!("{} [{}]", t.title, t.priority))
+                .collect();
+            if b.overdue_items.is_empty() && b.todays_schedule.is_empty() && b.pending_approvals_count == 0 && top_titles.is_empty() {
+                format!("{} Everything looks clear today — no overdue tasks, reminders, or pending approvals.", b.greeting)
             } else {
+                let top_str = if top_titles.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Top priorities: {}.", top_titles.join("; "))
+                };
                 format!(
-                    "{} Here's your quick snapshot: {} overdue task(s), {} scheduled for today, and {} item(s) waiting for your approval.",
-                    b.greeting, b.overdue_items.len(), b.todays_schedule.len(), b.pending_approvals_count
+                    "{} Snapshot: {} overdue, {} due today, {} active reminder(s), and {} approval(s) waiting.{}",
+                    b.greeting,
+                    b.overdue_items.len(),
+                    b.todays_schedule.len(),
+                    b.active_reminders_count,
+                    b.pending_approvals_count,
+                    top_str
                 )
             }
         }
         "security_rag" => {
             let jev = rag_jev::joint_evidence_verify(db, settings, query, None, None, None, false, 4).await;
-            let verdict = jev.get("jev_verdict").and_then(|v| v.as_str()).unwrap_or("NO_EVIDENCE");
+            let verdict = jev.get("jev_verdict").and_then(|v| v.as_str()).unwrap_or("UNVERIFIED");
             let score = jev.get("jev_score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let label = match verdict {
+                "VERIFIED" => "verified against your trusted records and evidence store",
+                "SUSPICIOUS" | "PHISHING" => "flagged with risk indicators — treat cautiously",
+                _ => "lacks strong trusted evidence so far",
+            };
             format!(
-                "I cross-checked that against your saved knowledge base and sender trust records — it came back as `{}` (confidence {:.0}%). Let me know if you want me to dig deeper.",
-                verdict,
+                "I cross-checked that against your saved knowledge base and sender trust history — it {} ({:.0}% confidence). Want me to verify a specific domain or sender email?",
+                label,
                 score * 100.0
             )
         }
@@ -937,7 +1047,18 @@ fn is_write_or_complex_query(query: &str) -> bool {
 }
 
 fn can_fast_fact_gather(agent_id: &str, query: &str) -> bool {
-    matches!(agent_id, "comms" | "academic" | "planner") && !is_write_or_complex_query(query)
+    if !matches!(agent_id, "comms" | "academic" | "planner") || is_write_or_complex_query(query) {
+        return false;
+    }
+    let low = query.to_lowercase();
+    let needs_deep_tool = [
+        "about ", "from ", "read ", "open ", "detail", "explain", "why ",
+        "how ", "which ", "summarize", "compare", "what did", "when is",
+        "recruiter", "interview", "placement", "subject", "absent",
+    ]
+    .iter()
+    .any(|k| low.contains(k));
+    !needs_deep_tool && query.split_whitespace().count() <= 8
 }
 
 /// Main unified Multi-Agent orchestrator entrypoint (Supervisor + parallel peer collaboration + active RL + security firewall).
@@ -1011,12 +1132,16 @@ pub async fn run_collaborative_agent_with_language(
         .and_then(|v| v.as_str())
         .unwrap_or("warm_concise");
 
-    // Pure tone/speed correction short-circuit: adapt immediately and reply warmly
+    let targets = classify_target_agents(query);
+
+    // Pure tone/speed correction short-circuit: only when there is no domain/action request
     if let Some(ref fb) = feedback_evt {
-        let is_pure_feedback = query.split_whitespace().count() <= 10
-            && fb.get("feedback_kind").and_then(|v| v.as_str()) == Some("correction");
+        let is_pure_feedback = query.split_whitespace().count() <= 8
+            && fb.get("feedback_kind").and_then(|v| v.as_str()) == Some("correction")
+            && !is_write_or_complex_query(query)
+            && matches!(targets.first().copied(), Some("supervisor") | None);
         if is_pure_feedback {
-            let ack = "Fair point — I'll keep things tighter, faster, and much more natural from here on out. What should we look at next?";
+            let ack = "Fair point — I'll keep things tighter, sharper, and much more direct from here on out. What would you like me to handle next?";
             let _ = mem_mgr.process_turn("default", session_id, query, ack, pre.explicit_trigger, true);
             return json!({
                 "status": "SUCCESS",
@@ -1034,18 +1159,17 @@ pub async fn run_collaborative_agent_with_language(
         }
     }
 
-    let targets = classify_target_agents(query);
     let primary = targets[0];
     let mut ctx = WorkflowRunCtx::new(session_id, platform, primary);
     let has_llm = settings.ai_provider == "nvidia_nim" && !settings.nvidia_key_pool("general").is_empty();
     let prof_name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
 
     let final_reply = if targets.len() == 1 && can_fast_fact_gather(primary, query) {
-        // Ultra-fast single-pass: fetch deterministic real facts (<20ms DB / live sync), then polish once on meiyon-fast
+        // Ultra-fast single-pass: fetch rich real facts (<20ms DB / live sync), then synthesize clearly on meiyon-fast
         let fact = deterministic_agent_response(db, settings, gateway, &mut ctx, primary, query).await;
         if has_llm {
             let polish_prompt = format!(
-                "{} asked: \"{}\"\n\nReal data fetched:\n{}\n\n{}\n{}\nReply directly to {} in 1-3 warm, natural human sentences ending cleanly (never cut off mid-sentence).",
+                "{} asked: \"{}\"\n\nReal grounded data:\n{}\n\n{}\n{}\nGive {} a direct, clear, helpful human answer based ONLY on the grounded data above. Start straight with the key takeaway (names, numbers, dates), zero filler greeting, complete every sentence cleanly.",
                 prof_name, query, fact, rl::build_rl_prompt_guidance(&rl_choice), lang_directive, prof_name
             );
             ctx.last_model = settings.nvidia_general_model.clone();
@@ -1054,12 +1178,12 @@ pub async fn run_collaborative_agent_with_language(
                 settings,
                 &polish_prompt,
                 Some(&format!(
-                    "You are Meiyon, replying directly to {} like a warm, helpful friend/colleague. {} Use natural contractions, zero robot headers.",
+                    "You are Meiyon replying to {}. {} Be sharp, warm, and direct: state concrete facts first, use natural contractions, never start with 'Sure!' or 'Of course!', and finish every sentence cleanly.",
                     prof_name, lang_directive
                 )),
                 &[],
                 "fast",
-                500,
+                750,
                 0.55,
             )
             .await
@@ -1131,7 +1255,7 @@ pub async fn run_collaborative_agent_with_language(
         let combined = domain_notes.join("\n\n");
         if has_llm && domain_notes.len() > 1 {
             let synth_prompt = format!(
-                "{} asked: \"{}\"\n\nReal updates gathered:\n{}\n\n{}\n{}\nWeave all points into one short, warm, conversational response (2-4 crisp sentences, finish every sentence cleanly).",
+                "{} asked: \"{}\"\n\nReal grounded updates across domains:\n{}\n\n{}\n{}\nSynthesize all points into one crisp, warm, natural response starting with the highest-priority answer first (finish every sentence cleanly).",
                 prof_name,
                 query,
                 combined,
@@ -1144,12 +1268,12 @@ pub async fn run_collaborative_agent_with_language(
                 settings,
                 &synth_prompt,
                 Some(&format!(
-                    "Weave these updates into one concise, warm, conversational human reply. {} Zero headers or robot tags; complete every sentence.",
+                    "Synthesize these grounded updates into one concise, helpful human reply. {} Lead with actionable details, zero robot headers or filler greetings; complete every sentence.",
                     lang_directive
                 )),
                 &[],
                 "fast",
-                550,
+                850,
                 0.55,
             )
             .await
@@ -1159,6 +1283,7 @@ pub async fn run_collaborative_agent_with_language(
         }
     };
 
+    let final_reply = sanitize_human_reply(&final_reply);
     let (final_reply, dlp_hits) = crate::gateway::security::redact_secrets_from_output(&final_reply);
     if !dlp_hits.is_empty() {
         let _ = crate::services::audit::log_audit(
