@@ -23,7 +23,7 @@ flowchart TD
     subgraph DeliveryStage ["3. 1-Click Execution & Safety Gate"]
         MappedFields --> Bookmarklet["1-Click JavaScript Bookmarklet\n(Instant DOM Injection)"]
         MappedFields --> Playwright["Playwright Headless Script\n(Background filling + Screenshot)"]
-        MappedFields --> Bot["Telegram / WhatsApp Bot\n(/autofill <url>)"]
+        MappedFields --> Bot["Telegram Bot\n(/autofill <url>)"]
         Bookmarklet --> Review{"Human Review Gate"}
         Playwright --> Review
         Review -- "Approved" --> Submit["Submitted with 100% Accuracy"]
@@ -56,7 +56,7 @@ flowchart TD
    - Serializes bookmarklets via safe JSON encoding (`<`/`>`/`&` escaped) with React/Vue native property setters supporting inputs, selects, checkboxes, and radio buttons in `< 1ms`.
 
 5. **📱 Mobile Bot & Dashboard Controls**:
-   - Send `/autofill <url>` in Telegram/WhatsApp or paste a link in the **Resume & Applications** Web Dashboard tab.
+   - Send `/autofill <url>` in Telegram or paste a link in the **Resume & Applications** Web Dashboard tab.
 
 ---
 

@@ -13,10 +13,7 @@ use crate::models::{
     LearnedMemoryCreate, MasterResumeUpdate, ReminderCreate, ReminderSnooze, TaskCreate,
     TaskUpdate, UserProfileUpdate,
 };
-use crate::security::{
-    check_sync_secret, constant_time_secret_matches, isolate_untrusted_content,
-    verify_twilio_signature,
-};
+use crate::security::{check_sync_secret, constant_time_secret_matches, isolate_untrusted_content};
 use crate::services::{
     academic, agents, audit, autofill, bots, briefing, career, communication, datasets,
     language, learning, multimodal, okf, profile, rag_jev, reminders, rl, search, supabase,
@@ -24,10 +21,10 @@ use crate::services::{
 };
 use axum::{
     extract::{FromRequest, Multipart, Path, Query, Request, State},
-    http::{header, HeaderMap, StatusCode, Uri},
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{delete, get, patch, post, put},
-    Form, Json, Router,
+    Json, Router,
 };
 use base64::Engine as _;
 use serde::Deserialize;
@@ -112,13 +109,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/communication/agents", get(list_agents))
         .route("/api/communication/agent/workflow", post(agent_workflow))
         .route("/api/communication/agent/chat", post(agent_chat))
-        // Webhooks (Telegram & WhatsApp)
+        // Webhook (Telegram)
         .route("/api/webhooks/status", get(webhooks_status))
         .route("/api/webhooks/telegram", post(telegram_webhook))
-        .route("/api/webhooks/whatsapp", post(whatsapp_webhook))
-        .route("/api/webhooks/whatsapp/simulate", post(whatsapp_simulate))
-        .route("/api/webhooks/whatsapp/send-message", post(whatsapp_send_msg))
-        .route("/api/webhooks/whatsapp/send-template", post(whatsapp_send_msg))
         // Academic
         .route("/api/academic/attendance", post(mark_attendance))
         .route("/api/academic/attendance/summary", get(attendance_summary))
@@ -285,7 +278,6 @@ async fn system_health(State(st): State<Arc<AppState>>) -> Json<Value> {
         "autonomy_mode": cfg.autonomy_mode,
         "meiyongate": "IN_PROCESS",
         "telegram_enabled": cfg.telegram_enabled,
-        "whatsapp_enabled": cfg.whatsapp_enabled,
     }))
 }
 async fn system_gateway(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -1002,7 +994,6 @@ async fn webhooks_status(State(st): State<Arc<AppState>>) -> Json<Value> {
     let cfg = st.settings.read().unwrap().clone();
     Json(json!({
         "telegram_enabled": cfg.telegram_enabled,
-        "whatsapp_enabled": cfg.whatsapp_enabled,
     }))
 }
 async fn telegram_webhook(
@@ -1032,83 +1023,6 @@ async fn telegram_webhook(
         None
     };
     (StatusCode::OK, Json(json!({"ok": true, "reply": reply}))).into_response()
-}
-async fn whatsapp_webhook(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    uri: Uri,
-    Form(raw_form): Form<Vec<(String, String)>>,
-) -> impl IntoResponse {
-    let cfg = st.settings.read().unwrap().clone();
-    let get_field = |k: &str| -> Option<String> {
-        raw_form.iter().find(|(fk, _)| fk == k).map(|(_, fv)| fv.clone())
-    };
-    if !cfg.twilio_account_sid.trim().is_empty() {
-        if let Some(acc) = get_field("AccountSid") {
-            if !constant_time_secret_matches(acc.trim(), cfg.twilio_account_sid.trim()) {
-                return (StatusCode::UNAUTHORIZED, "Invalid Twilio AccountSid").into_response();
-            }
-        }
-    }
-    if !cfg.twilio_auth_token.trim().is_empty() {
-        let provided_sig = headers
-            .get("x-twilio-signature")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let host = headers
-            .get("x-forwarded-host")
-            .or_else(|| headers.get(header::HOST))
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("localhost");
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("http");
-        let path_q = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/api/webhooks/whatsapp");
-        let url_primary = format!("{}://{}{}", proto, host, path_q);
-        let url_https = format!("https://{}{}", host, path_q);
-        let mut sorted: Vec<(&str, &str)> = raw_form
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        sorted.sort_by(|a, b| a.0.cmp(b.0));
-        let valid = verify_twilio_signature(&cfg.twilio_auth_token, &url_primary, &sorted, provided_sig)
-            || verify_twilio_signature(&cfg.twilio_auth_token, &url_https, &sorted, provided_sig);
-        if !valid {
-            return (StatusCode::UNAUTHORIZED, "Invalid Twilio webhook signature").into_response();
-        }
-    }
-    let from = get_field("From").unwrap_or_default();
-    let body = get_field("Body").unwrap_or_default();
-    let media_url = get_field("MediaUrl0");
-    let media_type = get_field("MediaContentType0");
-    let reply = bots::handle_whatsapp_webhook(
-        &st.db,
-        &cfg,
-        &st.gateway,
-        &from,
-        &body,
-        media_url.as_deref(),
-        media_type.as_deref(),
-    )
-    .await;
-    let esc = reply.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let twiml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Message>{}</Message></Response>", esc);
-    ([(header::CONTENT_TYPE, "application/xml")], twiml).into_response()
-}
-#[derive(Deserialize)]
-struct WaSimReq { sender: String, text: String }
-async fn whatsapp_simulate(State(st): State<Arc<AppState>>, Json(req): Json<WaSimReq>) -> Json<Value> {
-    let cfg = st.settings.read().unwrap().clone();
-    let reply = bots::handle_incoming_text(&st.db, &cfg, &st.gateway, &req.sender, "whatsapp", &req.text).await;
-    Json(json!({"sender": req.sender, "reply": reply}))
-}
-#[derive(Deserialize)]
-struct WaSendReq { to: Option<String>, message: Option<String> }
-async fn whatsapp_send_msg(State(st): State<Arc<AppState>>, Json(req): Json<WaSendReq>) -> Json<Value> {
-    let cfg = st.settings.read().unwrap().clone();
-    let _ = audit::log_audit(&st.db, "WHATSAPP_OUTBOUND", req.to.as_deref().unwrap_or(&cfg.whatsapp_allowed_number), Some(&json!({"message": req.message})), "STAGED", &cfg.autonomy_mode);
-    Json(json!({"status": "QUEUED", "to": req.to, "configured": !cfg.twilio_account_sid.is_empty()}))
 }
 
 // ── Academic ─────────────────────────────────────────────────────────────────

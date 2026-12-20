@@ -34,14 +34,13 @@ async fn root_banner(State(st): State<Arc<AppState>>) -> Json<Value> {
         "app": cfg.app_name,
         "version": cfg.app_version,
         "runtime": "pure-rust",
-        "mode": "HEADLESS_TELEGRAM_WHATSAPP_ONLY",
+        "mode": "HEADLESS_TELEGRAM_ONLY",
         "control_center_url": "/control-center",
         "rpa_health": "/api/rpa/health",
         "gateway_health": "/health",
         "autonomy_mode": cfg.autonomy_mode,
         "auth_required": !cfg.api_token.trim().is_empty(),
         "telegram_enabled": cfg.telegram_enabled,
-        "whatsapp_enabled": cfg.whatsapp_enabled,
     }))
 }
 
@@ -93,8 +92,7 @@ async fn api_auth_and_security_headers(
 ) -> Response {
     let path = req.uri().path().to_string();
     let is_protected_route = (path.starts_with("/api/") || path.starts_with("/v1/admin/"))
-        && path != "/api/webhooks/telegram"
-        && path != "/api/webhooks/whatsapp";
+        && path != "/api/webhooks/telegram";
 
     if is_protected_route && req.method() != Method::OPTIONS {
         let expected_token = st.settings.read().unwrap().api_token.trim().to_string();

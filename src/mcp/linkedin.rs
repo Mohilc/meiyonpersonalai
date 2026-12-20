@@ -13,11 +13,41 @@ use chrono::Utc;
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 static ZAPIER_LI_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+static LI_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static LI_NO_REDIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 const ZAPIER_COOLDOWN_SECS: u64 = 120;
+
+fn li_http_client() -> &'static reqwest::Client {
+    LI_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(12)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+fn li_no_redirect_client() -> &'static reqwest::Client {
+    LI_NO_REDIRECT_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default()
+    })
+}
 
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
@@ -50,29 +80,29 @@ pub async fn zapier_linkedin_call(
     if now_epoch_secs() < ZAPIER_LI_COOLDOWN_UNTIL.load(Ordering::Relaxed) {
         return Err("Zapier LinkedIn MCP in cooldown after recent HTTP 401/403".into());
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
     let payload = json!({
         "jsonrpc": "2.0",
         "id": Uuid::new_v4().to_string(),
         "method": "tools/call",
         "params": { "name": tool_name, "arguments": arguments }
     });
-    let resp = client
+    let resp = li_http_client()
         .post(url)
+        .timeout(Duration::from_secs(5))
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
         .json(&payload)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            ZAPIER_LI_COOLDOWN_UNTIL.store(now_epoch_secs() + ZAPIER_COOLDOWN_SECS, Ordering::Relaxed);
+            format!("Zapier LinkedIn request error (entering cooldown): {}", e)
+        })?;
 
     let code = resp.status().as_u16();
-    if matches!(code, 401 | 403 | 404 | 429) {
+    if matches!(code, 401 | 403 | 404 | 429) || code >= 500 {
         ZAPIER_LI_COOLDOWN_UNTIL.store(now_epoch_secs() + ZAPIER_COOLDOWN_SECS, Ordering::Relaxed);
-        return Err(format!("Zapier LinkedIn MCP returned HTTP {} (token expired or unauthorized)", code));
+        return Err(format!("Zapier LinkedIn MCP returned HTTP {} (token expired or unavailable)", code));
     }
     if !resp.status().is_success() {
         return Err(format!("Zapier LinkedIn MCP HTTP {}", code));
@@ -96,15 +126,12 @@ async fn fetch_voyager_with_cookie(
     li_at: &str,
     endpoint: &str,
 ) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = li_no_redirect_client();
 
     // Probe LinkedIn homepage once to acquire a live JSESSIONID CSRF token or detect expired li_at
     let seed_resp = client
         .get("https://www.linkedin.com/feed/")
+        .timeout(Duration::from_secs(6))
         .header("Cookie", format!("li_at={}", li_at))
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .send()
@@ -131,13 +158,15 @@ async fn fetch_voyager_with_cookie(
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if loc.contains("/uas/login") || loc.contains("/checkpoint") || loc.contains("/feed") {
+        // Only treat login/checkpoint redirects as expired; valid sessions often redirect /feed/ -> /feed
+        if loc.contains("/uas/login") || loc.contains("/checkpoint") {
             return Err(format!("AUTH_REQUIRED: LinkedIn redirected session ({})", loc));
         }
     }
 
     let api_resp = client
         .get(endpoint)
+        .timeout(Duration::from_secs(6))
         .header("Cookie", format!("li_at={}; JSESSIONID=\"{}\"", li_at, jsession))
         .header("csrf-token", &jsession)
         .header("x-restli-protocol-version", "2.0.0")
@@ -164,9 +193,9 @@ pub async fn get_linkedin_profile(db: &Db, settings: &AppSettings) -> Value {
     let mut auth_status = "UNCONFIGURED";
 
     if !settings.linkedin_access_token.trim().is_empty() {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).build().unwrap_or_default();
-        match client
+        match li_http_client()
             .get("https://api.linkedin.com/v2/userinfo")
+            .timeout(Duration::from_secs(6))
             .bearer_auth(&settings.linkedin_access_token)
             .send()
             .await
@@ -284,24 +313,7 @@ pub async fn list_recent_messages(db: &Db, settings: &AppSettings, limit: usize)
     let mut source = "sqlite_interactions";
     let mut auth_status = "UNKNOWN";
 
-    match zapier_linkedin_call(settings, "linkedin_list_messages", json!({"limit": limit})).await {
-        Ok(z) => {
-            if let Some(arr) = z.as_array().or_else(|| z.get("messages").and_then(|v| v.as_array())) {
-                if !arr.is_empty() {
-                    return json!({
-                        "status": "SUCCESS",
-                        "auth_status": "AUTHENTICATED",
-                        "live_synced": true,
-                        "source": "zapier_linkedin_mcp",
-                        "count": arr.len(),
-                        "interactions": arr,
-                    });
-                }
-            }
-        }
-        Err(e) => errors.push(e),
-    }
-
+    // Prefer direct li_at Voyager session before Zapier to avoid unnecessary MCP relay latency
     let li_at = normalize_li_at(&settings.linkedin_li_at_cookie);
     if !li_at.is_empty() {
         match fetch_voyager_with_cookie(
@@ -315,6 +327,17 @@ pub async fn list_recent_messages(db: &Db, settings: &AppSettings, limit: usize)
                 auth_status = "AUTHENTICATED";
                 let now = Utc::now().to_rfc3339();
                 if let Some(included) = voyager.get("included").and_then(|v| v.as_array()) {
+                    let mut names = std::collections::HashMap::new();
+                    for item in included {
+                        if let Some(urn) = item.get("entityUrn").and_then(|v| v.as_str()) {
+                            let first = item.get("firstName").and_then(|v| v.as_str()).unwrap_or("");
+                            let last = item.get("lastName").and_then(|v| v.as_str()).unwrap_or("");
+                            let full = format!("{} {}", first, last).trim().to_string();
+                            if !full.is_empty() {
+                                names.insert(urn.to_string(), full);
+                            }
+                        }
+                    }
                     if let Ok(conn) = db.open() {
                         for item in included.iter().take(limit) {
                             let urn = item.get("entityUrn").and_then(|v| v.as_str()).unwrap_or("");
@@ -324,11 +347,13 @@ pub async fn list_recent_messages(db: &Db, settings: &AppSettings, limit: usize)
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
                             if !urn.is_empty() && !text.is_empty() {
+                                let sender_urn = item.get("from").or_else(|| item.get("*from")).and_then(|v| v.as_str()).unwrap_or("");
+                                let sender_name = names.get(sender_urn).map(String::as_str).unwrap_or("LinkedIn Contact");
                                 let (safe_txt, _) = communication::sanitize_untrusted_content(text);
                                 let _ = conn.execute(
                                     "INSERT OR IGNORE INTO linkedin_interactions (id, interaction_type, sender_name, sender_title, company, content, status, created_at)
-                                     VALUES (?1, 'MESSAGE', 'LinkedIn Contact', '', '', ?2, 'UNREAD', ?3);",
-                                    params![urn, safe_txt, now],
+                                     VALUES (?1, 'MESSAGE', ?2, '', '', ?3, 'UNREAD', ?4);",
+                                    params![urn, sender_name, safe_txt, now],
                                 );
                             }
                         }
@@ -341,6 +366,26 @@ pub async fn list_recent_messages(db: &Db, settings: &AppSettings, limit: usize)
                 }
                 errors.push(e);
             }
+        }
+    }
+
+    if auth_status != "AUTHENTICATED" {
+        match zapier_linkedin_call(settings, "linkedin_list_messages", json!({"limit": limit})).await {
+            Ok(z) => {
+                if let Some(arr) = z.as_array().or_else(|| z.get("messages").and_then(|v| v.as_array())) {
+                    if !arr.is_empty() {
+                        return json!({
+                            "status": "SUCCESS",
+                            "auth_status": "AUTHENTICATED",
+                            "live_synced": true,
+                            "source": "zapier_linkedin_mcp",
+                            "count": arr.len(),
+                            "interactions": arr,
+                        });
+                    }
+                }
+            }
+            Err(e) => errors.push(e),
         }
     }
     if auth_status != "AUTHENTICATED" {

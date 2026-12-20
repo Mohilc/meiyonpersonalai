@@ -106,18 +106,12 @@ pub struct AppSettings {
     pub zapier_tasks_mcp_id: String,
     pub zapier_tasks_mcp_url: String,
 
-    // Messaging Gateways
+    // Messaging Gateway (Telegram-only)
     pub telegram_enabled: bool,
     pub telegram_bot_token: String,
     pub telegram_allowed_chat_id: String,
     pub telegram_webhook_secret: String,
     pub telegram_allow_open_dm: bool,
-    pub whatsapp_enabled: bool,
-    pub twilio_account_sid: String,
-    pub twilio_auth_token: String,
-    pub twilio_whatsapp_number: String,
-    pub twilio_content_sid: String,
-    pub whatsapp_allowed_number: String,
 
     // RPA & Vault Security
     pub rpa_vault_key: String,
@@ -327,12 +321,6 @@ impl AppSettings {
             telegram_allowed_chat_id: env_str("TELEGRAM_ALLOWED_CHAT_ID", ""),
             telegram_webhook_secret: env_str("TELEGRAM_WEBHOOK_SECRET", ""),
             telegram_allow_open_dm: env_bool("TELEGRAM_ALLOW_OPEN_DM", false),
-            whatsapp_enabled: env_bool("WHATSAPP_ENABLED", true),
-            twilio_account_sid: env_str("TWILIO_ACCOUNT_SID", ""),
-            twilio_auth_token: env_str("TWILIO_AUTH_TOKEN", ""),
-            twilio_whatsapp_number: env_str("TWILIO_WHATSAPP_NUMBER", ""),
-            twilio_content_sid: env_str("TWILIO_CONTENT_SID", ""),
-            whatsapp_allowed_number: env_str("WHATSAPP_ALLOWED_NUMBER", ""),
 
             rpa_vault_key,
             api_token: env_str("MEIYON_API_TOKEN", ""),
@@ -395,7 +383,6 @@ pub fn persist_env_vars(
         "ZAPIER_TASKS_MCP_URL",
         "SERPAPI_API_KEY",
         "TELEGRAM_ALLOWED_CHAT_ID",
-        "WHATSAPP_ALLOWED_NUMBER",
     ];
     let mut cleaned: HashMap<String, String> = HashMap::new();
     for (k, v) in updates {
@@ -427,7 +414,6 @@ pub fn persist_env_vars(
                 "ZAPIER_TASKS_MCP_URL" => s.zapier_tasks_mcp_url = v.clone(),
                 "SERPAPI_API_KEY" => s.serpapi_api_key = v.clone(),
                 "TELEGRAM_ALLOWED_CHAT_ID" => s.telegram_allowed_chat_id = v.clone(),
-                "WHATSAPP_ALLOWED_NUMBER" => s.whatsapp_allowed_number = v.clone(),
                 _ => {}
             }
             unsafe {

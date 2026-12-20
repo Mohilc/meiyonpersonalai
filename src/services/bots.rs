@@ -1,4 +1,4 @@
-//! Telegram Long-Poller & Twilio WhatsApp Messaging Bot Engine (Pure Rust).
+//! Telegram Long-Poller & Bot Command Engine (Pure Rust).
 
 use crate::config::AppSettings;
 use crate::db::Db;
@@ -45,35 +45,21 @@ pub fn log_pairing_status(settings: &AppSettings) {
     }
 }
 
-fn digits_only(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_digit()).collect()
+fn is_authorized_telegram(settings: &AppSettings, sender_id: &str) -> bool {
+    let allowed = settings.telegram_allowed_chat_id.trim();
+    if allowed.is_empty() {
+        return settings.telegram_allow_open_dm;
+    }
+    let sid = sender_id.trim();
+    !sid.is_empty()
+        && allowed
+            .split(',')
+            .any(|entry| !entry.trim().is_empty() && entry.trim() == sid)
 }
 
 pub fn is_authorized_sender(settings: &AppSettings, sender_id: &str, platform: &str) -> bool {
     if platform == "telegram" {
-        let allowed = settings.telegram_allowed_chat_id.trim();
-        if allowed.is_empty() {
-            return settings.telegram_allow_open_dm;
-        }
-        let sid = sender_id.trim();
-        return !sid.is_empty()
-            && allowed
-                .split(',')
-                .any(|entry| !entry.trim().is_empty() && entry.trim() == sid);
-    }
-    if platform == "whatsapp" {
-        let allowed = settings.whatsapp_allowed_number.trim();
-        if allowed.is_empty() {
-            return settings.telegram_allow_open_dm;
-        }
-        let s_digits = digits_only(sender_id);
-        let a_digits = digits_only(allowed);
-        if s_digits.len() < 10 || a_digits.len() < 10 {
-            return false;
-        }
-        let s_tail: String = s_digits.chars().rev().take(10).collect();
-        let a_tail: String = a_digits.chars().rev().take(10).collect();
-        return s_digits == a_digits || s_tail == a_tail;
+        return is_authorized_telegram(settings, sender_id);
     }
     true
 }
@@ -100,7 +86,7 @@ fn is_paired_in_db(db: &Db, sender_id: &str, platform: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Core text command router shared between Telegram, WhatsApp, and API chat triggers.
+/// Core text command router shared between Telegram and API chat triggers.
 pub async fn handle_incoming_text(
     db: &Db,
     settings: &AppSettings,
@@ -684,84 +670,4 @@ pub async fn run_continuous_telegram_poller(
             }
         }
     }
-}
-
-pub async fn handle_whatsapp_webhook(
-    db: &Db,
-    settings: &AppSettings,
-    gateway: &GatewayState,
-    sender: &str,
-    body: &str,
-    media_url: Option<&str>,
-    media_type: Option<&str>,
-) -> String {
-    if !is_authorized_sender(settings, sender, "whatsapp") {
-        return "🔒 Unauthorized: This Personal AI Manager is strictly locked to its executive owner.".into();
-    }
-    if let Some(murl) = media_url.filter(|s| !s.trim().is_empty()) {
-        let hint_kind = if media_type.unwrap_or("").starts_with("audio/")
-            || [".ogg", ".oga", ".opus", ".amr", ".mp3", ".wav", ".m4a", ".webm"]
-                .iter()
-                .any(|ext| murl.to_lowercase().contains(ext))
-        {
-            "audio"
-        } else {
-            "image"
-        };
-        match multimodal::resolve_media_source(settings, murl, hint_kind).await {
-            Ok((bytes, ct)) => {
-                let eff = media_type
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&ct)
-                    .to_lowercase();
-                if eff.starts_with("audio/") || hint_kind == "audio" {
-                    let asr = multimodal::transcribe_audio(db, settings, &bytes, Some(&eff), None, None).await;
-                    let st_str = asr.get("status").and_then(|v| v.as_str()).unwrap_or("ERROR");
-                    if st_str == "SUCCESS" {
-                        let t = asr.get("transcript").and_then(|v| v.as_str()).unwrap_or("");
-                        let det_lang = asr.get("detected_language").and_then(|v| v.as_str());
-                        let lang_name = asr.get("language_name").and_then(|v| v.as_str()).unwrap_or("English");
-                        let is_eng = asr.get("is_english").and_then(|v| v.as_bool()).unwrap_or(true);
-                        let combined = if body.trim().is_empty() {
-                            t.to_string()
-                        } else {
-                            format!("{} {}", t, body.trim())
-                        };
-                        let rep = handle_incoming_text_with_context(
-                            db,
-                            settings,
-                            gateway,
-                            sender,
-                            "whatsapp",
-                            &combined,
-                            det_lang,
-                            true,
-                        )
-                        .await;
-                        return if is_eng {
-                            rep
-                        } else {
-                            format!("({}: \"{}\")\n\n{}", lang_name, t, rep)
-                        };
-                    } else if st_str == "NO_SPEECH" {
-                        return "I received your voice note, though I didn't hear clear speech. Could you say that again?".into();
-                    } else {
-                        return format!(
-                            "⚠️ {}",
-                            asr.get("error").and_then(|v| v.as_str()).unwrap_or("Voice recognition unavailable")
-                        );
-                    }
-                } else if eff.starts_with("image/") {
-                    let vis = multimodal::recognize_image(db, Some(gateway), settings, &bytes, body, None).await;
-                    return format!("👁️ *Image Analyzed:*\n{}", vis.get("analysis").and_then(|v| v.as_str()).unwrap_or("Done."));
-                }
-            }
-            Err(e) if body.trim().is_empty() => {
-                return format!("⚠️ Could not process your WhatsApp voice/media attachment: {}", e);
-            }
-            Err(_) => {}
-        }
-    }
-    handle_incoming_text(db, settings, gateway, sender, "whatsapp", body).await
 }

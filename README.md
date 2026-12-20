@@ -11,7 +11,7 @@
 [![Tests](https://img.shields.io/badge/Tests-22%2F22%20Passing%20(11%20Unit%20%2B%2011%20E2E)-22c55e)](tests/rust_integration_tests.rs)
 [![Deploy](https://img.shields.io/badge/Deploy-Multi--Stage%20Docker%20%2B%20Ollama%20GGUF-2563eb)](Dockerfile)
 
-**Meiyon** (`meiyon v0.2.0`) is an autonomous, security-hardened personal AI chief of staff and Robotic Process Automation (RPA) execution engine written in **Pure Rust**. Designed headless-first for **Telegram**, **WhatsApp**, and **OpenAI-compatible REST clients** (`/v1/chat/completions`), it unifies an 8-agent collaborative swarm, `MeiyonGate` multi-model LLM routing, 35+ language Voice ASR, 3-Tier persistent memory, Hybrid `OKF + RAG + JEV` verification, closed-loop RL optimization (`UCB1 + Beta-Thompson + GRPO/DPO`), and 11-state checkpointed browser/desktop RPA in a single native binary.
+**Meiyon** (`meiyon v0.2.0`) is an autonomous, security-hardened personal AI chief of staff and Robotic Process Automation (RPA) execution engine written in **Pure Rust**. Designed headless-first for **Telegram** and **OpenAI-compatible REST clients** (`/v1/chat/completions`), it unifies an 8-agent collaborative swarm, `MeiyonGate` multi-model LLM routing, 35+ language Voice ASR, 3-Tier persistent memory, Hybrid `OKF + RAG + JEV` verification, closed-loop RL optimization (`UCB1 + Beta-Thompson + GRPO/DPO`), and 11-state checkpointed browser/desktop RPA in a single native binary.
 
 </div>
 
@@ -29,7 +29,7 @@ Meiyon executes every instruction through five isolated layers — separating un
 
 ```mermaid
 flowchart LR
-    U["User Channels: Telegram Voice/Text, WhatsApp, /v1/chat"] --> SEC["Pre-Inference Security Fortress: 13-Rule Injection Firewall + Auth"]
+    U["User Channels: Telegram Voice/Text, /v1/chat"] --> SEC["Pre-Inference Security Fortress: 13-Rule Injection Firewall + Auth"]
     SEC --> ASR["Voice & Language Layer: 5-Tier ASR Cascade + 35+ Script Detector"]
     ASR --> MEM["Tier 0/1/2 Memory Prepare + Hybrid OKF+RAG+JEV Grounding"]
     MEM --> RL["RL Bandit Selector: UCB1 + Beta-Thompson across 4 Policy Arms"]
@@ -62,13 +62,13 @@ Every agent hop and API client targets a virtual model alias resolved dynamicall
 | **`meiyon-auto`** | 1. Optional Local Fine-Tuned `ollama_local` (`meiyon:latest`)<br>2. `nvidia/nemotron-3.5-lightning-30b-a3b` (`enable_thinking=false`)<br>3. `gemini-3.1-flash-lite` (when `GEMINI_API_KEY` is set)<br>4. `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` (`enable_thinking=false`)<br>5. `qwen/qwen4-35b-a3b` | Fast autonomous tool calling & specialist agent loops |
 | **`meiyon-reasoning`** | 1. `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` (thinking ON)<br>2. `qwen/qwen4-35b-a3b`<br>3. `nvidia/nemotron-3-ultra-550b-a55b`<br>4. `gemini-3.1-flash-lite` (when `GEMINI_API_KEY` is set) | Complex research, OKF+RAG+JEV scam forensics, career strategy & deep reasoning |
 | **`meiyon-vision`** | `MeiyonGate` `meiyon-vision` route (`NVIDIA_VISION_MODEL`, e.g., `nvidia/nemotron-3.5-super-vl-120b-a12b`) → **Gemini Vision** (`gemini-2.5-flash`) fallback | Image inspection, screenshot OCR & visual verification ([`src/services/multimodal.rs`](src/services/multimodal.rs)) |
-| **Voice ASR Cascade** | 1. `WHISPER_API_URL` (`whisper-large-v3`) → 2. **Groq** (`whisper-large-v3-turbo`) → 3. **OpenAI** (`whisper-1`) → 4. **Google Gemini** (`gemini-2.5-flash` / `gemini-2.0-flash`) → 5. **NVIDIA NIM Omni** (`nvidia_audio_model`) | Multilingual Telegram/WhatsApp voice notes & stateless audio recognition |
+| **Voice ASR Cascade** | 1. `WHISPER_API_URL` (`whisper-large-v3`) → 2. **Groq** (`whisper-large-v3-turbo`) → 3. **OpenAI** (`whisper-1`) → 4. **Google Gemini** (`gemini-3.1-flash-lite` / `gemini-2.5-flash`) → 5. **NVIDIA NIM Omni** (`nvidia_audio_model`) | Multilingual Telegram voice notes & stateless audio recognition |
 | **`/v1/embeddings`** | Built-in `128`-dimensional deterministic local hashing + semantic vectorizer (`POST /v1/embeddings`) | Zero-latency Tier-2 episodic memory & semantic gateway cache lookup |
 
 ### 2. Why Meiyon Responses Stay Sharp, Fast & Clean ([`src/gateway/mod.rs`](src/gateway/mod.rs), [`src/services/agents.rs`](src/services/agents.rs))
 
 - **Thinking-Tag Hygiene (`clean_model_reply_text`)**: Automatically strips internal `<think>...</think>`, `<thought>...</thought>`, and truncated unclosed `<think>`/`<thought>` reasoning blocks before delivery using Unicode-safe `to_ascii_lowercase()` indexing — preventing chain-of-thought leakage or byte-offset panics across non-ASCII scripts.
-- **Humanized Output Sanitization (`sanitize_human_reply`)**: Strips redundant role labels (`Meiyon:`, `Assistant:`, `AI:`, `Reply:`), eliminates canned filler openings, and prioritizes real grounded data (senders, dates, risk indicators, subject percentages, task titles, and deadlines) without leaking internal config/UI strings into Telegram or WhatsApp chats.
+- **Humanized Output Sanitization (`sanitize_human_reply`)**: Strips redundant role labels (`Meiyon:`, `Assistant:`, `AI:`, `Reply:`), eliminates canned filler openings, and prioritizes real grounded data (senders, dates, risk indicators, subject percentages, task titles, and deadlines) without leaking internal config/UI strings into Telegram chats.
 - **Multi-Turn Cache Isolation**: Exact + Cosine Semantic Cache (`GatewayCache`) accelerates single-turn queries while automatically bypassing semantic cache lookup when `req.messages.len() > 2` (or when tools/media are active), ensuring evolving multi-turn history and updated `<user_memory>` never get shadowed by stale single-turn cached answers.
 - **Precision Routing Guards**: Pure tone/speed feedback (e.g., *"be shorter"*) updates the RL bandit immediately, while mixed instructions (e.g., *"don't be slow, check my gmail"*) bypass the short-circuit and route straight to `comms`. Analytical or topic-filtered queries (*"read"*, *"summarize"*, *"why"*, *"from recruiter"*, etc.) invoke the multi-hop LLM tool loop instead of shallow fast-fact summaries.
 
@@ -125,14 +125,15 @@ Every specialized domain runs as an isolated agent with a **strict per-agent too
 ### 11-State Checkpointed RPA & Headless Messaging ([`src/rpa/`](src/rpa/mod.rs), [`src/services/bots.rs`](src/services/bots.rs))
 - **Full 11-State Task Machine**: `CREATED` → `PLANNING` → `VALIDATING` → `WAITING_FOR_APPROVAL` → `QUEUED` → `RUNNING` → `PAUSED` → `COMPLETED` / `FAILED` / `CANCELLED`, with crash recovery re-queueing interrupted tasks on startup.
 - **Browser & Desktop Adapters**: Headless Chrome CDP (`chromiumoxide`) for live navigation, DOM inspection, and screenshots + allowlist-restricted desktop automation (`enigo`).
-- **Headless Telegram & WhatsApp**: Handles text commands, voice notes (downloaded with size & URL safety checks and routed automatically to ASR + multilingual agent), photos, interactive inline buttons, and scheduled IST reminder dispatches.
+- **Headless Telegram**: Handles natural-language text, voice notes (downloaded with size & URL safety checks and routed automatically to ASR + multilingual agent), photos, slash commands, and scheduled IST reminder dispatches.
+- **Fast, Reliable Gmail & LinkedIn Sync**: Strips spaces from 16-char Google App Passwords automatically, reuses pooled HTTP + rustls `TlsConnector` clients, avoids false LinkedIn `/feed` redirect expiries, and puts slow/failing Zapier endpoints into cooldown on timeouts/5xx so inbox checks never hang.
 
 ---
 
 ## Security Fortress ([`src/gateway/security.rs`](src/gateway/security.rs), [`src/security/`](src/security/mod.rs), [`src/api/mod.rs`](src/api/mod.rs))
 
 - **Pre-Inference Injection Firewall**: A compiled 13-rule DFA `RegexSet` with Base64 recursive decode scanning and Unicode zero-width/homoglyph normalization blocks instruction overrides, role breakouts (`<|im_start|>`, `[INST]`), secret dumps, exfiltration hijacks, and arbitrary shell execution.
-- **Fail-Closed Messaging & API Auth**: Requires `MEIYON_API_TOKEN` constant-time Bearer/`X-API-Key` validation when configured; enforces `TELEGRAM_ALLOWED_CHAT_ID` / `TELEGRAM_WEBHOOK_SECRET` and Twilio `X-Twilio-Signature` validation (`WHATSAPP_ALLOWED_NUMBER`).
+- **Fail-Closed Messaging & API Auth**: Requires `MEIYON_API_TOKEN` constant-time Bearer/`X-API-Key` validation when configured and enforces `TELEGRAM_ALLOWED_CHAT_ID` / `TELEGRAM_WEBHOOK_SECRET`.
 - **DLP Secret Redaction & Tool Isolation**: Wraps untrusted webpage/tool payloads (`isolate_tool_output`) so retrieved emails or web pages cannot hijack system prompts, and redacts API keys/tokens/Bearer secrets before output delivery or logging.
 - **Strict HITL Approvals & Encrypted Vault**: Blocks `{"approved": true}` spoofing on external emails, LinkedIn posts/invites, form autofills, or desktop launches without a verified `APPROVED` record in `approval_requests`. Sensitive tokens are sealed via **AES-256-GCM** (`RPA_VAULT_KEY`).
 - **SSRF & Header Hardening**: Blocks private/loopback/link-local/cloud-metadata IPs on outbound fetches; enforces `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, strict `Referrer-Policy`, `Permissions-Policy`, and Control Center CSP headers.
@@ -144,7 +145,7 @@ Every specialized domain runs as an isolated agent with a **strict per-agent too
 | Area | Highlights |
 | :--- | :--- |
 | **Gateway (OpenAI-Compat)** | `POST /v1/chat/completions`, `GET /v1/models`, `POST /v1/embeddings`, `POST /v1/security/scan`, `GET /health`, `GET /metrics`, `GET /v1/admin/usage` |
-| **Multi-Agent, Voice & Bots** | `GET /api/communication/agents`, `POST /api/communication/agent/chat`, `POST /api/communication/agent/chat/multimodal`, `POST /api/communication/agent/workflow`, `POST /api/communication/voice/recognize`, `POST /api/communication/voice/chat`, `POST /api/communication/language/detect`, `POST /api/communication/vision/recognize`, `POST /api/webhooks/telegram`, `POST /api/webhooks/whatsapp` |
+| **Multi-Agent, Voice & Bots** | `GET /api/communication/agents`, `POST /api/communication/agent/chat`, `POST /api/communication/agent/chat/multimodal`, `POST /api/communication/agent/workflow`, `POST /api/communication/voice/recognize`, `POST /api/communication/voice/chat`, `POST /api/communication/language/detect`, `POST /api/communication/vision/recognize`, `POST /api/webhooks/telegram` |
 | **3-Tier Memory, OKF & RL** | `GET/POST/DELETE /api/memory`, `POST /api/memory/extract`, `DELETE /api/memory/{id}`, `GET /api/verification/okf`, `POST /api/verification/rag-jev`, `GET /api/learning/rl/status`, `GET /api/learning/rl/episodes` |
 | **Training & Datasets** | `GET /api/training/awesome-datasets`, `POST /api/training/ingest-awesome`, `POST /api/training/export`, `GET /api/training/dataset`, `POST /api/training/export-rl`, `GET /api/training/status` |
 | **RPA Engine & Approvals** | `GET /api/rpa/health`, `GET/POST /api/rpa/tasks`, `POST /api/rpa/tasks/{id}/execute\|pause\|resume\|cancel\|retry`, `GET /api/rpa/approvals`, `POST /api/rpa/approvals/{id}/approve\|reject`, `GET/POST /api/rpa/workflows`, `GET/POST /api/rpa/schedules`, `POST /api/rpa/browser/*`, `POST /api/rpa/desktop/*`, `GET /api/rpa/ws` |

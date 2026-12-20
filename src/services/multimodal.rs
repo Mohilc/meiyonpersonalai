@@ -118,21 +118,7 @@ pub async fn resolve_media_source(
         let mut current = validate_external_url(raw, false).map_err(|e| format!("Blocked unsafe media URL: {}", e))?;
         for _ in 0..4 {
             validate_external_url(&current, false).map_err(|e| format!("Blocked unsafe media redirect: {}", e))?;
-            let parsed_u = url::Url::parse(&current).map_err(|e| e.to_string())?;
-            let mut req_builder = client.get(&current);
-            if parsed_u
-                .host_str()
-                .map(|h| h.eq_ignore_ascii_case("api.twilio.com") || h.ends_with(".twilio.com"))
-                .unwrap_or(false)
-                && !settings.twilio_account_sid.trim().is_empty()
-                && !settings.twilio_auth_token.trim().is_empty()
-            {
-                req_builder = req_builder.basic_auth(
-                    settings.twilio_account_sid.trim(),
-                    Some(settings.twilio_auth_token.trim()),
-                );
-            }
-            let resp = req_builder.send().await.map_err(|e| e.to_string())?;
+            let resp = client.get(&current).send().await.map_err(|e| e.to_string())?;
             if resp.status().is_redirection() {
                 if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
                     current = url::Url::parse(&current)
@@ -234,7 +220,7 @@ pub async fn recognize_image(
 
     if analysis.is_empty() && !settings.gemini_api_key.trim().is_empty() {
         let model = if settings.gemini_vision_model.trim().is_empty() {
-            "gemini-2.5-flash"
+            "gemini-3.1-flash-lite"
         } else {
             &settings.gemini_vision_model
         };
@@ -479,7 +465,7 @@ pub async fn transcribe_audio_stateless(
         if !primary_gem.is_empty() {
             gem_models.push(primary_gem);
         }
-        for def_m in ["gemini-2.5-flash", "gemini-2.0-flash"] {
+        for def_m in ["gemini-3.1-flash-lite", "gemini-2.5-flash"] {
             if !gem_models.contains(&def_m) {
                 gem_models.push(def_m);
             }

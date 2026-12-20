@@ -698,7 +698,7 @@ fn run_specialist_fast_with_lang<'a>(
         };
 
         let sys_prompt = format!(
-            "You are Meiyon, {}'s close friend and genuinely sharp personal assistant texting him on Telegram/WhatsApp ({}: {}).\n\
+            "You are Meiyon, {}'s close friend and genuinely sharp personal assistant texting him on Telegram ({}: {}).\n\
             {}\n\
             {}\n\
             How to sound human:\n\
@@ -1229,7 +1229,7 @@ pub async fn run_collaborative_agent_with_language(
                 settings,
                 &polish_prompt,
                 Some(&format!(
-                    "You are Meiyon, {}'s warm, genuinely human friend and personal assistant texting on Telegram/WhatsApp. {} Talk naturally like a real person — never stiff, robotic, or corporate — and finish every sentence cleanly.",
+                    "You are Meiyon, {}'s warm, genuinely human friend and personal assistant texting on Telegram. {} Talk naturally like a real person — never stiff, robotic, or corporate — and finish every sentence cleanly.",
                     prof_name, lang_directive
                 )),
                 &[],
@@ -1319,7 +1319,7 @@ pub async fn run_collaborative_agent_with_language(
                 settings,
                 &synth_prompt,
                 Some(&format!(
-                    "You are Meiyon, {}'s warm, sharp human friend texting on Telegram/WhatsApp. {} Keep it natural, easy to read, reassuring, and factually grounded.",
+                    "You are Meiyon, {}'s warm, sharp human friend texting on Telegram. {} Keep it natural, easy to read, reassuring, and factually grounded.",
                     prof_name, lang_directive
                 )),
                 &[],

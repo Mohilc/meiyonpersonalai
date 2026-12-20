@@ -19,7 +19,7 @@ use regex::Regex;
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -28,7 +28,40 @@ use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
 static ZAPIER_GMAIL_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+static GMAIL_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static IMAP_TLS_CONNECTOR: OnceLock<Option<TlsConnector>> = OnceLock::new();
 const ZAPIER_COOLDOWN_SECS: u64 = 120;
+
+fn gmail_http_client() -> &'static reqwest::Client {
+    GMAIL_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+fn imap_tls_connector() -> Result<TlsConnector, String> {
+    IMAP_TLS_CONNECTOR
+        .get_or_init(|| {
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+            Some(TlsConnector::from(Arc::new(config)))
+        })
+        .clone()
+        .ok_or_else(|| "Failed to initialize IMAP TLS root store".to_string())
+}
 
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
@@ -85,6 +118,12 @@ pub fn resolve_gmail_credentials(db: &Db, settings: &AppSettings) -> ResolvedGma
             if let Some(v) = pull_vault("gmail_oauth_refresh_token") { creds.refresh_token = v; }
         }
     }
+    // Google displays 16-char App Passwords in 4-char space-separated groups; IMAP/SMTP require spaces removed
+    creds.app_password = creds
+        .app_password
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '"')
+        .collect();
     creds
 }
 
@@ -124,10 +163,6 @@ pub async fn zapier_gmail_call(
         return Err("Zapier Gmail MCP in cooldown after recent auth/rate error".into());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
     let payload = json!({
         "jsonrpc": "2.0",
         "id": Uuid::new_v4().to_string(),
@@ -135,19 +170,23 @@ pub async fn zapier_gmail_call(
         "params": { "name": tool_name, "arguments": arguments }
     });
 
-    let resp = client
+    let resp = gmail_http_client()
         .post(url)
+        .timeout(Duration::from_secs(5))
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("Zapier request error: {}", e))?;
+        .map_err(|e| {
+            ZAPIER_GMAIL_COOLDOWN_UNTIL.store(now_epoch_secs() + ZAPIER_COOLDOWN_SECS, Ordering::Relaxed);
+            format!("Zapier request error (entering cooldown): {}", e)
+        })?;
 
     let status_u16 = resp.status().as_u16();
-    if matches!(status_u16, 401 | 403 | 404 | 429) {
+    if matches!(status_u16, 401 | 403 | 404 | 429) || status_u16 >= 500 {
         ZAPIER_GMAIL_COOLDOWN_UNTIL.store(now_epoch_secs() + ZAPIER_COOLDOWN_SECS, Ordering::Relaxed);
-        return Err(format!("Zapier Gmail MCP returned HTTP {} (server token expired or unauthorized)", status_u16));
+        return Err(format!("Zapier Gmail MCP returned HTTP {} (server token expired or unavailable)", status_u16));
     }
     if !resp.status().is_success() {
         return Err(format!("Zapier Gmail MCP HTTP {}", status_u16));
@@ -444,7 +483,7 @@ async fn read_imap_response_exact<S: tokio::io::AsyncRead + Unpin>(
 
     loop {
         let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(12), reader.read_line(&mut line))
+        let n = tokio::time::timeout(Duration::from_secs(8), reader.read_line(&mut line))
             .await
             .map_err(|_| format!("IMAP read timeout waiting for {}", tag))?
             .map_err(|e| e.to_string())?;
@@ -507,23 +546,13 @@ async fn fetch_via_imap_tls(creds: &ResolvedGmailCreds, limit: usize) -> Result<
     if creds.address.is_empty() || creds.app_password.is_empty() {
         return Err("GMAIL_ADDRESS or GMAIL_APP_PASSWORD not set".into());
     }
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| e.to_string())?
-    .with_root_certificates(root_store)
-    .with_no_client_auth();
-
-    let connector = TlsConnector::from(Arc::new(config));
-    let tcp = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(("imap.gmail.com", 993)))
+    let connector = imap_tls_connector()?;
+    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(("imap.gmail.com", 993)))
         .await
         .map_err(|_| "IMAP TCP connect timeout".to_string())?
         .map_err(|e| format!("IMAP TCP connect failed: {}", e))?;
     let server_name = rustls::pki_types::ServerName::try_from("imap.gmail.com").map_err(|e| e.to_string())?;
-    let tls = tokio::time::timeout(Duration::from_secs(8), connector.connect(server_name, tcp))
+    let tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
         .await
         .map_err(|_| "IMAP TLS handshake timeout".to_string())?
         .map_err(|e| format!("IMAP TLS failed: {}", e))?;
@@ -531,7 +560,7 @@ async fn fetch_via_imap_tls(creds: &ResolvedGmailCreds, limit: usize) -> Result<
     let (r, mut w) = tokio::io::split(tls);
     let mut reader = BufReader::new(r);
     let mut banner = String::new();
-    let _ = reader.read_line(&mut banner).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut banner)).await;
 
     let clean_user = creds.address.replace(['"', '\r', '\n'], "");
     let clean_pass = creds.app_password.replace(['"', '\r', '\n'], "");
@@ -863,12 +892,9 @@ pub async fn send_email(
                     body
                 );
                 let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_mime.as_bytes());
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(12))
-                    .build()
-                    .unwrap_or_default();
-                if let Ok(resp) = client
+                if let Ok(resp) = gmail_http_client()
                     .post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send")
+                    .timeout(std::time::Duration::from_secs(10))
                     .bearer_auth(&tok)
                     .json(&json!({"raw": encoded}))
                     .send()

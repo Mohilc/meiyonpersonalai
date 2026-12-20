@@ -60,15 +60,12 @@ async fn setup_test_server() -> TestHarness {
     cfg.mcp_simulation_fallback = true;
     cfg.telegram_enabled = false;
     cfg.autonomy_mode = "MODE_B_SUPERVISED".into();
-    // Isolate test harness from host .env secrets / outbound IMAP/Zapier/Twilio calls
+    // Isolate test harness from host .env secrets / outbound IMAP/Zapier calls
     cfg.api_token = String::new();
     cfg.allowed_origins.clear();
     cfg.telegram_webhook_secret = String::new();
     cfg.telegram_allowed_chat_id = String::new();
     cfg.telegram_allow_open_dm = false;
-    cfg.twilio_account_sid = String::new();
-    cfg.twilio_auth_token = String::new();
-    cfg.whatsapp_allowed_number = String::new();
     cfg.gmail_address = String::new();
     cfg.gmail_app_password = String::new();
     cfg.zapier_gmail_mcp_url = String::new();
@@ -111,7 +108,7 @@ async fn test_headless_root_control_center_and_gateway_routes() {
     let h = setup_test_server().await;
 
     let root: Value = h.client.get(format!("{}/", h.base_url)).send().await.unwrap().json().await.unwrap();
-    assert_eq!(root["mode"], "HEADLESS_TELEGRAM_WHATSAPP_ONLY");
+    assert_eq!(root["mode"], "HEADLESS_TELEGRAM_ONLY");
     assert_eq!(root["runtime"], "pure-rust");
     assert_eq!(root["control_center_url"], "/control-center");
 
@@ -590,13 +587,11 @@ async fn test_security_hardening_and_inbox_diagnostics() {
     assert!(gm_sync["transport_errors"].as_array().is_some());
     assert!(gm_sync["messages"].as_array().unwrap().len() >= 1);
 
-    // 6. Fail-closed Telegram/WhatsApp bot auth + Webhook secret/signature verification + Bearer API gate
+    // 6. Fail-closed Telegram bot auth + Webhook secret verification + Bearer API gate
     {
         let mut w = h.state.settings.write().unwrap();
         assert!(!meiyon::services::bots::is_authorized_sender(&w, "999999999", "telegram"));
-        assert!(!meiyon::services::bots::is_authorized_sender(&w, "whatsapp:+10000000000", "whatsapp"));
         w.telegram_webhook_secret = "tg-secret-xyz".into();
-        w.twilio_auth_token = "twilio-secret-abc".into();
         w.api_token = "meiyon-prod-bearer-999".into();
     }
 
@@ -619,16 +614,6 @@ async fn test_security_hardening_and_inbox_diagnostics() {
         .await
         .unwrap();
     assert_eq!(tg_ok.status().as_u16(), 200);
-
-    let wa_bad = h
-        .client
-        .post(format!("{}/api/webhooks/whatsapp", h.base_url))
-        .header("x-twilio-signature", "invalid==")
-        .form(&[("From", "whatsapp:+15551234567"), ("Body", "/emails")])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(wa_bad.status().as_u16(), 401);
 
     let api_unauth = h
         .client
@@ -1217,24 +1202,6 @@ async fn test_voice_recognition_and_universal_language_support() {
     assert_eq!(mchat["kind"], "audio");
     assert_eq!(mchat["asr"]["status"], "SUCCESS");
     assert_eq!(mchat["agent"]["status"], "SUCCESS");
-
-    // 7. WhatsApp webhook handles empty body + failed media download with clear error (never silent empty greeting)
-    {
-        let mut s = h.state.settings.write().unwrap();
-        s.whatsapp_allowed_number = "+919876543210".into();
-    }
-    let cfg = h.state.settings.read().unwrap().clone();
-    let wa_err = meiyon::services::bots::handle_whatsapp_webhook(
-        &h.state.db,
-        &cfg,
-        &h.state.gateway,
-        "whatsapp:+919876543210",
-        "",
-        Some("http://127.0.0.1:1/unreachable.ogg"),
-        Some("audio/ogg"),
-    )
-    .await;
-    assert!(wa_err.contains("Could not process your WhatsApp"));
 }
 
 #[tokio::test]
