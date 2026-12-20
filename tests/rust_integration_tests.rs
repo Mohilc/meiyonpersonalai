@@ -1450,3 +1450,109 @@ async fn test_model_response_quality_and_cleanliness() {
         .unwrap_or("")
         .contains("Control Center"));
 }
+
+#[tokio::test]
+async fn test_agent_skills_and_exact_attendance_math() {
+    use meiyon::models::AttendanceRecordCreate;
+    use meiyon::services::academic;
+    use meiyon::services::agents::{agent_skills_prompt, AGENT_REGISTRY};
+
+    let h = setup_test_server().await;
+
+    // 1. All 8 agents expose 2 shared checks + 2 specialist skills via /api/communication/agents
+    let net: Value = h
+        .client
+        .get(format!("{}/api/communication/agents", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agents_arr = net["agents"].as_array().unwrap();
+    assert_eq!(agents_arr.len(), 8);
+    for a in agents_arr {
+        let id = a["id"].as_str().unwrap();
+        let skills: Vec<&str> = a["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(skills.len(), 4, "agent {} should have 2 shared + 2 specialist skills", id);
+        assert!(skills.contains(&"verify-outcome"));
+        assert!(skills.contains(&"recover-tools"));
+        let prompt = agent_skills_prompt(id);
+        for sk in &skills {
+            assert!(prompt.contains(sk), "prompt for {} missing skill {}", id, sk);
+        }
+    }
+    assert_eq!(AGENT_REGISTRY.len(), 8);
+
+    // 2. Empty attendance (0 held) is safe without dividing by zero
+    let empty_sum = academic::get_attendance_summary(&h.state.db);
+    assert_eq!(empty_sum.total_classes, 0);
+    assert_eq!(empty_sum.overall_percentage, 0.0);
+
+    // 3. Exact 75% skill formula: 32 attended of 45 held -> max(0, 3*45 - 4*32) = 7 consecutive classes needed
+    for _ in 0..32 {
+        academic::mark_attendance(
+            &h.state.db,
+            &AttendanceRecordCreate {
+                subject: "AI".into(),
+                status: "PRESENT".into(),
+                date: None,
+                period: 1,
+                notes: None,
+            },
+        )
+        .unwrap();
+    }
+    for _ in 0..13 {
+        academic::mark_attendance(
+            &h.state.db,
+            &AttendanceRecordCreate {
+                subject: "AI".into(),
+                status: "ABSENT".into(),
+                date: None,
+                period: 1,
+                notes: None,
+            },
+        )
+        .unwrap();
+    }
+    let sum32 = academic::get_attendance_summary(&h.state.db);
+    assert!(!sum32.is_safe);
+    assert_eq!(sum32.subjects[0].classes_needed_for_75, 7);
+
+    // Attending 7 more reaches 39/52 == exactly 75% (0 needed, safe)
+    for _ in 0..7 {
+        academic::mark_attendance(
+            &h.state.db,
+            &AttendanceRecordCreate {
+                subject: "AI".into(),
+                status: "PRESENT".into(),
+                date: None,
+                period: 1,
+                notes: None,
+            },
+        )
+        .unwrap();
+    }
+    let sum39 = academic::get_attendance_summary(&h.state.db);
+    assert!(sum39.is_safe);
+    assert_eq!(sum39.subjects[0].classes_needed_for_75, 0);
+
+    // 4. OKF indexes the real canonical agent-skills runbook cleanly
+    let okf_res = meiyon::services::okf::query_okf_bundle(
+        std::path::Path::new("knowledge"),
+        "agent skills verify-outcome calculate-attendance",
+        5,
+        true,
+        0.05,
+    );
+    let okf_str = serde_json::to_string(&okf_res).unwrap_or_default();
+    assert!(okf_str.contains("agent-skills") || okf_str.contains("verify-outcome"));
+    assert!(std::path::Path::new(".agents/skills/meiyon-agent-skills/SKILL.md").exists());
+    assert!(std::path::Path::new("knowledge/agent-skills.md").exists());
+}

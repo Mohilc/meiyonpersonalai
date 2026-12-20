@@ -85,19 +85,17 @@ pub fn get_attendance_summary(db: &Db) -> OverallAttendanceSummary {
         let tot = att + abs;
         total_att += att;
         total_abs += abs;
-        let pct = if tot > 0 { ((att as f64 / tot as f64) * 1000.0).round() / 10.0 } else { 100.0 };
-        let needed = if tot > 0 && (att as f64 / tot as f64) < 0.75 {
-            ((0.75 * tot as f64 - att as f64) / 0.25).ceil().max(1.0) as i64
-        } else {
-            0
-        };
+        let pct = if tot > 0 { ((att as f64 / tot as f64) * 1000.0).round() / 10.0 } else { 0.0 };
+        // Exact integer formula (`max(0, 3*held - 4*attended)`) compared BEFORE rounding
+        let is_safe = tot == 0 || 4 * att >= 3 * tot;
+        let needed = if tot > 0 { (3 * tot - 4 * att).max(0) } else { 0 };
         subjects.push(SubjectAttendanceSummary {
             subject: sub,
             total_classes: tot,
             attended: att,
             absent: abs,
             percentage: pct,
-            is_safe: pct >= 75.0,
+            is_safe,
             classes_needed_for_75: needed,
         });
     }
@@ -106,15 +104,16 @@ pub fn get_attendance_summary(db: &Db) -> OverallAttendanceSummary {
     let overall_pct = if total_cls > 0 {
         ((total_att as f64 / total_cls as f64) * 1000.0).round() / 10.0
     } else {
-        100.0
+        0.0
     };
+    let overall_safe = total_cls == 0 || 4 * total_att >= 3 * total_cls;
 
     OverallAttendanceSummary {
         total_classes: total_cls,
         total_attended: total_att,
         total_absent: total_abs,
         overall_percentage: overall_pct,
-        is_safe: overall_pct >= 75.0,
+        is_safe: overall_safe,
         subjects,
         recent_absences: get_absent_history(db, 10),
     }

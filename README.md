@@ -8,7 +8,7 @@
 [![LLM Gateway](https://img.shields.io/badge/Gateway-MeiyonGate%20Multi--Model%20Router-00d4ff)](src/gateway/mod.rs)
 [![Agents](https://img.shields.io/badge/Swarm-8%20Collaborative%20Agents-7c3aed)](src/services/agents.rs)
 [![Languages](https://img.shields.io/badge/Voice%20%26%20Text-35%2B%20Languages-10b981)](src/services/language.rs)
-[![Tests](https://img.shields.io/badge/Tests-22%2F22%20Passing%20(11%20Unit%20%2B%2011%20E2E)-22c55e)](tests/rust_integration_tests.rs)
+[![Tests](https://img.shields.io/badge/Tests-23%2F23%20Passing%20(11%20Unit%20%2B%2012%20E2E)-22c55e)](tests/rust_integration_tests.rs)
 [![Deploy](https://img.shields.io/badge/Deploy-Multi--Stage%20Docker%20%2B%20Ollama%20GGUF-2563eb)](Dockerfile)
 
 **Meiyon** (`meiyon v0.2.0`) is an autonomous, security-hardened personal AI chief of staff and Robotic Process Automation (RPA) execution engine written in **Pure Rust**. Designed headless-first for **Telegram** and **OpenAI-compatible REST clients** (`/v1/chat/completions`), it unifies an 8-agent collaborative swarm, `MeiyonGate` multi-model LLM routing, 35+ language Voice ASR, 3-Tier persistent memory, Hybrid `OKF + RAG + JEV` verification, closed-loop RL optimization (`UCB1 + Beta-Thompson + GRPO/DPO`), and 11-state checkpointed browser/desktop RPA in a single native binary.
@@ -86,18 +86,18 @@ Meiyon builds multi-task alignment datasets directly inside its Rust backend ([`
 
 ## 8-Agent Collaborative Swarm ([`src/services/agents.rs`](src/services/agents.rs))
 
-Every specialized domain runs as an isolated agent with a **strict per-agent tool allowlist** and bounded peer-to-peer collaboration (`ask_agent_for_help`, max recursion depth `3`, max handoffs `4`, cycle detection, and SQLite handoff audit logging). Cross-domain prompts execute matching specialists **in parallel** via `futures_util::future::join_all`:
+Every specialized domain runs as an isolated agent with a **strict per-agent tool allowlist**, **assigned operational skills** ([`.agents/skills/meiyon-agent-skills/SKILL.md`](.agents/skills/meiyon-agent-skills/SKILL.md) + [`knowledge/agent-skills.md`](knowledge/agent-skills.md), exposed via `GET /api/communication/agents`), and bounded peer-to-peer collaboration (`ask_agent_for_help`, max recursion depth `3`, max handoffs `4`, cycle detection, and SQLite handoff audit logging). Cross-domain prompts execute matching specialists **in parallel** via `futures_util::future::join_all`. All 8 agents enforce the shared **`verify-outcome`** and **`recover-tools`** checks plus two specialist skills:
 
-| Agent ID | Role | Registered Tools & Core Capabilities |
-| :--- | :--- | :--- |
-| **`supervisor`** | Master Router & Coordinator | Coordinates multi-domain tasks, queries executive briefings, 3-tier memory, and OKF/RAG+JEV; synthesizes parallel peer outputs |
-| **`comms`** | Gmail & LinkedIn Specialist | Live Gmail sync (OAuth2 REST -> TLS IMAP -> Zapier MCP), placement email scanning, email reading & HITL-gated reply/send staging, LinkedIn profile/messages/posts |
-| **`academic`** | Attendance & Assignments Specialist | Tracks overall & per-subject attendance %, `75%` threshold alerts & catch-up class counts, deadlines, and pure-Rust PDF report generation (`printpdf`) |
-| **`career`** | Applications, Jobs & Form Autofill | Discovers AI/ML fresher opportunities, verifies employer legitimacy, tailors resumes, and parses/generates SSRF-checked Greenhouse/Lever/Workday autofill scripts |
-| **`planner`** | Tasks, Reminders & Self-Learning | Manages tasks (`P1_URGENT`–`P4_LOW`), IST natural-time reminders, 3-tier memory (`save`/`search`/`forget`), and RL self-reflection |
-| **`research`** | Google Search & Company Intel | Executes SerpAPI live search, company/domain verification, and knowledge-grounded research synthesis |
-| **`security_rag`** | Security & Hybrid OKF+RAG+JEV | Combines canonical `knowledge/*.md` OKF graphs, 3-axis Joint Evidence Verification (`JEV`), and sender/ATS phishing verification |
-| **`perception`** | Vision & Voice Multimodal | Processes image URLs/uploads (OCR/vision) and transcribes multi-language voice recordings via the 5-tier ASR cascade |
+| Agent ID | Role | Assigned Skills (`+ verify-outcome, recover-tools`) | Registered Tools & Core Capabilities |
+| :--- | :--- | :--- | :--- |
+| **`supervisor`** | Master Router & Coordinator | `route-intent`, `merge-handoffs` | Coordinates multi-domain tasks, queries executive briefings, 3-tier memory, and OKF/RAG+JEV; synthesizes parallel peer outputs |
+| **`comms`** | Gmail & LinkedIn Specialist | `triage-inbox`, `stage-reply` | Live Gmail sync (OAuth2 REST -> TLS IMAP -> Zapier MCP), placement email scanning, email reading & HITL-gated reply/send staging, LinkedIn profile/messages/posts |
+| **`academic`** | Attendance & Assignments Specialist | `calculate-attendance`, `prioritize-deadlines` | Tracks overall & per-subject attendance %, exact `max(0, 3*held - 4*attended)` pre-rounding 75% compliance math, deadlines, and pure-Rust PDF report generation (`printpdf`) |
+| **`career`** | Applications, Jobs & Form Autofill | `match-jobs`, `prepare-application` | Discovers AI/ML fresher opportunities, verifies employer legitimacy, tailors resumes, and parses/generates SSRF-checked Greenhouse/Lever/Workday autofill scripts |
+| **`planner`** | Tasks, Reminders & Self-Learning | `schedule-once`, `update-memory` | Manages tasks (`P1_URGENT`–`P4_LOW`), IST natural-time reminders, 3-tier memory (`save`/`search`/`forget`), and RL self-reflection |
+| **`research`** | Google Search & Company Intel | `ground-answer`, `resolve-conflicts` | Executes SerpAPI live search, company/domain verification, and knowledge-grounded research synthesis |
+| **`security_rag`** | Security & Hybrid OKF+RAG+JEV | `verify-recruiter`, `explain-risk` | Combines canonical `knowledge/*.md` OKF graphs, 3-axis Joint Evidence Verification (`JEV`), and sender/ATS phishing verification |
+| **`perception`** | Vision & Voice Multimodal | `extract-image`, `transcribe-speech` | Processes image URLs/uploads (OCR/vision) and transcribes multi-language voice recordings via the 5-tier ASR cascade |
 
 ---
 
@@ -190,7 +190,7 @@ Multi-stage compilation builds the stripped `/app/bin/meiyon` binary from `rust:
 
 ## Verification & Automated Tests
 
-Run the full Rust test suite (`11` library unit tests + `11` end-to-end HTTP integration tests = **`22` total tests**):
+Run the full Rust test suite (`11` library unit tests + `12` end-to-end HTTP integration tests = **`23` total tests**):
 
 ```bash
 cargo test --all-targets
