@@ -2099,3 +2099,128 @@ async fn test_telegram_conversation_commands_and_chunking() {
     assert!(status_txt.contains("crate 0.2.0"));
     assert!(status_txt.contains("Saved chats:"));
 }
+
+#[tokio::test]
+async fn test_ordered_execution_contract_phases_and_guardrails() {
+    use meiyon::services::agents::{
+        classify_execution_risk, execute_verified_agent_tool, is_state_changing_tool,
+        WorkflowRunCtx, MEIYON_EXECUTION_CONTRACT,
+    };
+
+    // 1. Execution contract constant & OKF node integrity
+    for marker in [
+        "1. Classify",
+        "2. Retrieve First",
+        "3. Plan & Route",
+        "4. Act With Guardrails",
+        "5. Verify & Self-Evaluate",
+        "6. Respond & Log RL Signal",
+        "READ_ONLY",
+        "STATE_CHANGE",
+        "NO_MATCH_FOUND",
+        "VERIFIED | PARTIAL | FAILED | NEEDS_CONFIRMATION",
+    ] {
+        assert!(MEIYON_EXECUTION_CONTRACT.contains(marker), "missing contract marker {}", marker);
+    }
+    assert!(std::path::Path::new("knowledge/meiyon-execution-contract.md").exists());
+    let okf_res = meiyon::services::okf::query_okf_bundle(
+        std::path::Path::new("knowledge"),
+        "ordered execution contract read_only state_change verification",
+        5,
+        true,
+        0.05,
+    );
+    let okf_str = serde_json::to_string(&okf_res).unwrap_or_default();
+    assert!(okf_str.contains("execution-contract") || okf_str.contains("STATE_CHANGE"));
+
+    // 2. Risk classification & read vs state-change separation
+    assert_eq!(classify_execution_risk("Check my college attendance"), "READ_ONLY");
+    assert_eq!(classify_execution_risk("Send email reply to recruiter"), "STATE_CHANGE");
+    assert!(!is_state_changing_tool("get_recent_inbox_emails"));
+    assert!(!is_state_changing_tool("ask_agent_for_help"));
+    assert!(is_state_changing_tool("send_email_message"));
+    assert!(is_state_changing_tool("save_memory"));
+
+    // 3. Plan & Route guardrails: max_depth == 2, self-call block, depth limit block
+    let h = setup_test_server().await;
+    let cfg = h.state.settings.read().unwrap().clone();
+    let mut ctx = WorkflowRunCtx::new("contract_s1", "api", "academic");
+    assert_eq!(ctx.max_depth, 2);
+
+    // Self-call blocked immediately
+    let self_call = execute_verified_agent_tool(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        &mut ctx,
+        "academic",
+        "ask_agent_for_help",
+        &json!({"target_agent": "academic", "task_or_question": "self", "reason": "test"}),
+    )
+    .await;
+    assert_eq!(self_call["status"], "BLOCKED_CYCLE");
+
+    // Depth limit (>= 2) blocked
+    ctx.depth = 2;
+    let deep_call = execute_verified_agent_tool(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        &mut ctx,
+        "academic",
+        "ask_agent_for_help",
+        &json!({"target_agent": "comms", "task_or_question": "check mail", "reason": "depth limit"}),
+    )
+    .await;
+    assert_eq!(deep_call["status"], "BLOCKED_LIMIT");
+
+    // 4. Verified READ_ONLY retry at most once (on unknown peer agent error) vs 0 retry on STATE_CHANGE
+    let mut ctx_ver = WorkflowRunCtx::new("contract_s2", "api", "supervisor");
+    let _unknown_peer = execute_verified_agent_tool(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        &mut ctx_ver,
+        "supervisor",
+        "ask_agent_for_help",
+        &json!({"target_agent": "nonexistent_peer", "task_or_question": "hi", "reason": "test"}),
+    )
+    .await;
+    assert_eq!(ctx_ver.tool_verifications.len(), 1);
+    assert_eq!(ctx_ver.tool_verifications[0]["risk"], "READ_ONLY");
+    assert_eq!(ctx_ver.tool_verifications[0]["status"], "FAILED");
+    assert_eq!(ctx_ver.tool_verifications[0]["retried"], true);
+
+    let save_bad = execute_verified_agent_tool(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        &mut ctx_ver,
+        "supervisor",
+        "save_memory",
+        &json!({"fact": "My password is mysecretpassword123"}),
+    )
+    .await;
+    assert!(save_bad.get("error").is_some());
+    assert_eq!(ctx_ver.tool_verifications.len(), 2);
+    assert_eq!(ctx_ver.tool_verifications[1]["risk"], "STATE_CHANGE");
+    assert_eq!(ctx_ver.tool_verifications[1]["retried"], false);
+
+    // 5. End-to-end chat returns structured execution_contract telemetry
+    let read_res: Value = h
+        .client
+        .post(format!("{}/api/communication/agent/chat", h.base_url))
+        .json(&json!({"message": "check my attendance", "platform": "api", "session_id": "contract_read"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(read_res["status"], "SUCCESS");
+    assert_eq!(read_res["execution_contract"]["status"], "VERIFIED");
+    assert_eq!(read_res["execution_contract"]["risk_level"], "READ_ONLY");
+    assert_eq!(read_res["execution_contract"]["handoff_max_depth"], 2);
+    assert_eq!(read_res["execution_contract"]["retrieval_status"], "RETRIEVED");
+    assert_eq!(read_res["execution_contract"]["blockers"], "None");
+}

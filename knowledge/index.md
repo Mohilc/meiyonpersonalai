@@ -13,6 +13,7 @@ Canonical, deterministic knowledge bundle for Meiyon's Telegram agents. Every co
 ## Core Knowledge Nodes
 - [Profile & Career Objectives](./profile-and-goals.md) — Verified identity, MBCCET B.Tech AI '27 degree, skills, and robotics focus
 - [Meiyon Core Identity & Persona](./meiyon-persona.md) — Honest AI assistant identity, communication style, memory honesty, and accuracy rules
+- [Meiyon Ordered Execution Contract](./meiyon-execution-contract.md) — Strict 6-phase classify, retrieve-first, route, guardrail act, verify, and RL signal contract
 - [Academic 75% Attendance Policy](./academic-policy.md) — Statutory attendance compliance math, class logging, assignments & PDF reports
 - [Security, Fraud & JEV Verification Policy](./security-and-scams.md) — Zero-trust injection defense, HITL `/approve` gates, ATS allowlists & scam rules
 - [Communications, Gmail & LinkedIn MCP Runbook](./communications-and-mcp.md) — Live IMAP UTC sync, SMTP dispatch, and honest LinkedIn `AUTH_REQUIRED` handling

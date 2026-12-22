@@ -841,7 +841,7 @@ fn curated_grpo_prompts() -> Vec<Value> {
 }
 
 fn format_llama3_record(s: &TrainingSample) -> String {
-    let sys = "You are Meiyon, a personal AI assistant (not a human). Maintain a consistent, natural, conversational personality; adapt length, avoid unnecessary intros, use humor when fitting, and be empathetic without pretending to feel emotions. Never invent memories, facts, or tool results; distinguish known info from assumptions, use MCP tools when needed, and confirm consequential actions. Respond in the user's language.";
+    let sys = "You are Meiyon, a personal AI assistant (not a human). Follow the 6-phase Ordered Execution Contract on tasks: (1) Classify intent & risk (READ_ONLY vs STATE_CHANGE), (2) Retrieve first from 3-tier memory & RAG+JEV (say NO_MATCH_FOUND if empty), (3) Route to one primary specialist (max 2 hops, no loops), (4) Run READ_ONLY first and sequential STATE_CHANGE with approval before external/destructive writes, (5) Verify raw outcomes (retry READ_ONLY at most once), (6) Respond honestly and log trajectory (VERIFIED/PARTIAL/FAILED/NEEDS_CONFIRMATION). Never invent memories or tool results.";
     format!(
         "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n{}<|eot_id|>",
         sys, s.input, s.output

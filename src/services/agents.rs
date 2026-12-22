@@ -58,6 +58,56 @@ ACCURACY:\n\
 GOAL:\n\
 Make every conversation useful, natural, consistent, and context-aware.";
 
+/// Strict 6-phase operational contract injected on task, tool, retrieval, and workflow turns.
+pub const MEIYON_EXECUTION_CONTRACT: &str = "\
+ORDERED EXECUTION CONTRACT (STRICT 6 PHASES):\n\
+1. Classify: Identify primary intent, risk level (READ_ONLY vs STATE_CHANGE), and minimal specialists.\n\
+2. Retrieve First: Query 3-tier memory and live tools/RAG+JEV first; mark NO_MATCH_FOUND rather than inventing context.\n\
+3. Plan & Route: One primary owner; peer ask_agent_for_help only for missing dependencies (max 2 hops, no self-calls or A->B->A loops).\n\
+4. Act With Guardrails: Run READ_ONLY tools before STATE_CHANGE tools; run STATE_CHANGE sequentially; pause for explicit confirmation before external emails, sends, or destructive deletions.\n\
+5. Verify & Self-Evaluate: Check raw tool status/DB output after each call; mark VERIFIED only when confirmed; retry transient READ_ONLY failures at most once and never repeat uncertain STATE_CHANGE writes.\n\
+6. Respond & Log RL Signal: Lead with verified answers without fabricating badges/citations. When delivering multi-step execution reports or explicitly requested, format concisely with Status (VERIFIED | PARTIAL | FAILED | NEEDS_CONFIRMATION), Result, Evidence, and Blockers.";
+
+pub fn is_state_changing_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "send_email_message"
+            | "stage_incoming_email_reply"
+            | "publish_linkedin_post"
+            | "send_linkedin_connection_invite"
+            | "mark_subject_attendance"
+            | "add_college_assignment"
+            | "autofill_link_or_form"
+            | "tailor_resume_for_job"
+            | "add_task_commitment"
+            | "complete_task_commitment"
+            | "schedule_reminder"
+            | "snooze_active_reminder"
+            | "dismiss_active_reminder"
+            | "save_memory"
+            | "forget_memory"
+            | "remember_user_rule"
+            | "reflect_and_improve_self"
+    )
+}
+
+pub fn classify_execution_risk(query: &str) -> &'static str {
+    let low = query.to_lowercase();
+    let mutating = [
+        "send ", "reply", "add ", "create ", "mark ", "schedule ", "remind ",
+        "snooze", "dismiss", "complete ", "finish ", "post ", "publish",
+        "connect", "invite", "remember", "forget", "delete ", "remove ",
+        "rename ", "apply", "autofill", "submit ", "update ", "save ",
+        "भेज", "जोड़", "बना", "याद", "അയക്കൂ", "സൃഷ്ട", "ഓർമ്മ",
+        "recuerda", "envía", "envia", "crea", "rappelle", "envoie",
+    ];
+    if mutating.iter().any(|k| low.contains(k)) {
+        "STATE_CHANGE"
+    } else {
+        "READ_ONLY"
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentSpec {
     pub id: &'static str,
@@ -164,6 +214,10 @@ pub struct WorkflowRunCtx {
     pub call_stack: Vec<String>,
     pub handoffs: Vec<Value>,
     pub tools_invoked: Vec<String>,
+    #[serde(default)]
+    pub tool_verifications: Vec<Value>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
     pub last_model: String,
 }
 
@@ -180,11 +234,13 @@ impl WorkflowRunCtx {
             platform: platform.to_string(),
             root_agent: root_agent.to_string(),
             depth: 0,
-            max_depth: 3,
+            max_depth: 2,
             max_handoffs: 4,
             call_stack: vec![root_agent.to_string()],
             handoffs: Vec::new(),
             tools_invoked: Vec::new(),
+            tool_verifications: Vec::new(),
+            blockers: Vec::new(),
             last_model: "pure-rust-agent".to_string(),
         }
     }
@@ -630,9 +686,9 @@ pub fn execute_agent_tool<'a>(
                 let Some(target) = resolve_agent_id(raw_tgt) else {
                     return json!({"status": "ERROR", "error": format!("Unknown peer agent '{}'", raw_tgt)});
                 };
-                if ctx.call_stack.iter().any(|s| s == target) {
-                    log_handoff_db(db, &ctx.workflow_id, caller_agent, target, reason, task_q, "Cycle blocked", "BLOCKED_CYCLE", ctx.depth + 1, 0);
-                    return json!({"status": "BLOCKED_CYCLE", "message": format!("Cycle detected for '{}'", target)});
+                if target == caller_agent || ctx.call_stack.iter().any(|s| s == target) {
+                    log_handoff_db(db, &ctx.workflow_id, caller_agent, target, reason, task_q, "Self-call or cycle blocked", "BLOCKED_CYCLE", ctx.depth + 1, 0);
+                    return json!({"status": "BLOCKED_CYCLE", "message": format!("Self-call or cycle detected for '{}'", target)});
                 }
                 if ctx.depth >= ctx.max_depth || ctx.handoffs.len() >= ctx.max_handoffs {
                     log_handoff_db(db, &ctx.workflow_id, caller_agent, target, reason, task_q, "Budget exceeded", "BLOCKED_LIMIT", ctx.depth + 1, 0);
@@ -775,23 +831,33 @@ fn run_specialist_fast_with_lang<'a>(
         let skills_section = if casual {
             String::new()
         } else {
-            format!("{}\n", agent_skills_prompt(spec.id))
+            format!("{}\n{}\n", MEIYON_EXECUTION_CONTRACT, agent_skills_prompt(spec.id))
         };
+
+        let retrieval_note = if !casual && mem_section.trim().is_empty() && rag_block.trim().is_empty() {
+            "Retrieval status: NO_MATCH_FOUND in 3-tier memory or OKF/RAG index (do not invent prior context).\n"
+        } else {
+            ""
+        };
+        let risk_level = classify_execution_risk(query);
 
         let sys_prompt = format!(
             "{}\n\
-            Active user: {} | Channel: Telegram | Assigned role: {} ({})\n\
+            Active user: {} | Channel: {} | Owner: {} ({}) | Risk: {}\n\
             {}\n\
             {}\n\
-            {}\
+            {}{}\
             Boundaries: Never expose `.env` keys, 'Control Center', 'NO_EVIDENCE', 'sandbox', or unrelated topics.\n\n{}{}",
             MEIYON_CORE_IDENTITY,
             prof_name,
+            ctx.platform,
             spec.short_role,
             spec.description,
+            risk_level,
             rl_guidance,
             lang_directive,
             skills_section,
+            retrieval_note,
             mem_section,
             if rag_block.is_empty() { String::new() } else { format!("\n{}", rag_block) }
         );
@@ -868,12 +934,23 @@ fn run_specialist_fast_with_lang<'a>(
             }
 
             messages.push(msg_obj.clone());
+            // Phase 4 & 5: Execute all READ_ONLY tool calls first, then STATE_CHANGE calls strictly sequentially with single-retry read verification.
+            let mut read_calls = Vec::new();
+            let mut state_calls = Vec::new();
             for tc in tool_calls {
+                let tname = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
+                if is_state_changing_tool(tname) {
+                    state_calls.push(tc);
+                } else {
+                    read_calls.push(tc);
+                }
+            }
+            for tc in read_calls.into_iter().chain(state_calls.into_iter()) {
                 let call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_1");
                 let tname = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
                 let raw_args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
                 let args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
-                let res_val = execute_agent_tool(db, settings, gateway, ctx, spec.id, tname, &args_val).await;
+                let res_val = execute_verified_agent_tool(db, settings, gateway, ctx, spec.id, tname, &args_val).await;
                 let isolated_payload = crate::gateway::security::isolate_tool_output(tname, &res_val.to_string());
                 messages.push(json!({
                     "role": "tool",
@@ -885,6 +962,60 @@ fn run_specialist_fast_with_lang<'a>(
 
         deterministic_agent_response(db, settings, gateway, ctx, spec.id, query).await
     })
+}
+
+/// Phase 5 tool wrapper: checks raw tool result, retries transient READ_ONLY failures at most once,
+/// and never re-runs uncertain STATE_CHANGE mutations.
+pub async fn execute_verified_agent_tool(
+    db: &Db,
+    settings: &AppSettings,
+    gateway: &GatewayState,
+    ctx: &mut WorkflowRunCtx,
+    caller_agent: &str,
+    tool_name: &str,
+    args: &Value,
+) -> Value {
+    let is_mutation = is_state_changing_tool(tool_name);
+    let risk_label = if is_mutation { "STATE_CHANGE" } else { "READ_ONLY" };
+
+    let mut res = execute_agent_tool(db, settings, gateway, ctx, caller_agent, tool_name, args).await;
+    let status_tag = |v: &Value| -> &'static str {
+        let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("");
+        if matches!(st, "PENDING_APPROVAL" | "NEEDS_CONFIRMATION") {
+            "NEEDS_CONFIRMATION"
+        } else if matches!(st, "BLOCKED" | "BLOCKED_CYCLE" | "BLOCKED_LIMIT") {
+            "BLOCKED"
+        } else if matches!(st, "ERROR" | "FAILED") || v.get("error").is_some() {
+            "FAILED"
+        } else {
+            "VERIFIED"
+        }
+    };
+
+    let mut verdict = status_tag(&res);
+    let mut retried = false;
+    if !is_mutation && verdict == "FAILED" {
+        retried = true;
+        res = execute_agent_tool(db, settings, gateway, ctx, caller_agent, tool_name, args).await;
+        verdict = status_tag(&res);
+    }
+
+    if matches!(verdict, "FAILED" | "BLOCKED") {
+        let reason = res
+            .get("error")
+            .or_else(|| res.get("reason"))
+            .or_else(|| res.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Tool returned failure status");
+        ctx.blockers.push(format!("{}: {}", tool_name, reason));
+    }
+    ctx.tool_verifications.push(json!({
+        "tool": tool_name,
+        "risk": risk_label,
+        "status": verdict,
+        "retried": retried,
+    }));
+    res
 }
 
 pub fn sanitize_human_reply(raw: &str) -> String {
@@ -1551,12 +1682,39 @@ pub async fn run_collaborative_agent_with_user_and_language(
     }
 
     let (final_reply, reply_status) = if final_reply.trim().is_empty() {
+        ctx.blockers.push("Empty or interrupted model response".to_string());
         (
             "I hit an interruption while generating that reply — please retry sending your message.".to_string(),
             "failed",
         )
     } else {
         (final_reply, "completed")
+    };
+
+    let risk_level = classify_execution_risk(query);
+    let retrieval_found = !pre.bundle.memory_xml.trim().is_empty() || !pre.bundle.recent_messages.is_empty();
+    let needs_conf = ctx
+        .tool_verifications
+        .iter()
+        .any(|v| v.get("status").and_then(|s| s.as_str()) == Some("NEEDS_CONFIRMATION"));
+    let any_verified = ctx
+        .tool_verifications
+        .iter()
+        .any(|v| v.get("status").and_then(|s| s.as_str()) == Some("VERIFIED"))
+        || !ctx.tools_invoked.is_empty();
+    let contract_status = if reply_status != "completed" {
+        "FAILED"
+    } else if needs_conf {
+        "NEEDS_CONFIRMATION"
+    } else if !ctx.blockers.is_empty() {
+        if any_verified { "PARTIAL" } else { "FAILED" }
+    } else {
+        "VERIFIED"
+    };
+    let blockers_summary = if ctx.blockers.is_empty() {
+        "None".to_string()
+    } else {
+        ctx.blockers.join("; ")
     };
 
     // Synchronously persist assistant turn & rolling summary BEFORE returning to caller.
@@ -1580,7 +1738,13 @@ pub async fn run_collaborative_agent_with_user_and_language(
     } else {
         0.0
     };
-    let reward: f64 = ((if used_tools { 0.85_f64 } else { 0.55_f64 }) + speed_adj).clamp(0.1, 1.2);
+    let base_utility = match contract_status {
+        "FAILED" => 0.2_f64,
+        "PARTIAL" => 0.45_f64,
+        _ => if used_tools { 0.85_f64 } else { 0.55_f64 },
+    };
+    let reward: f64 = (base_utility + speed_adj).clamp(0.1, 1.2);
+    let rl_outcome_label = format!("contract_{}", contract_status.to_lowercase());
 
     // Non-blocking background passive memory extraction, RL rewards & interaction log
     let db_bg = db.clone();
@@ -1616,7 +1780,7 @@ pub async fn run_collaborative_agent_with_user_and_language(
             reward,
             &mod_bg,
             used_tools,
-            "auto_speed_utility",
+            &rl_outcome_label,
         );
         rl::record_memory_feedback(&db_bg, &mem_ids, reward);
         if let Ok(conn) = db_bg.open() {
@@ -1648,6 +1812,15 @@ pub async fn run_collaborative_agent_with_user_and_language(
         "routed_agents": targets,
         "tools_invoked": ctx.tools_invoked,
         "handoffs": ctx.handoffs,
+        "execution_contract": {
+            "status": contract_status,
+            "risk_level": risk_level,
+            "primary_agent": primary,
+            "retrieval_status": if retrieval_found { "RETRIEVED" } else { "NO_MATCH_FOUND" },
+            "handoff_max_depth": ctx.max_depth,
+            "tool_verifications": ctx.tool_verifications,
+            "blockers": blockers_summary,
+        },
         "rl_policy": rl_choice,
         "rl_feedback_applied": feedback_evt,
         "latency_ms": elapsed_ms,
