@@ -8,7 +8,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
-ENV CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=1 \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
+    CARGO_PROFILE_RELEASE_LTO=false \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --bin meiyon && strip /build/target/release/meiyon
