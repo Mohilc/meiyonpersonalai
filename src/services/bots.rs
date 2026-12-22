@@ -652,6 +652,23 @@ pub async fn send_telegram_chat_action(client: &Client, settings: &AppSettings, 
     let _ = client.post(url).json(&json!({"chat_id": chat_id, "action": "typing"})).send().await;
 }
 
+fn safe_reqwest_err(e: reqwest::Error) -> String {
+    use std::error::Error as _;
+    let clean = e.without_url();
+    let mut parts = vec![clean.to_string()];
+    let mut cur = clean.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    let joined = parts.join(" -> ");
+    static BOT_RE: OnceLock<Regex> = OnceLock::new();
+    BOT_RE
+        .get_or_init(|| Regex::new(r"bot\d+:[A-Za-z0-9_-]+").unwrap())
+        .replace_all(&joined, "bot[REDACTED]")
+        .into_owned()
+}
+
 fn is_safe_telegram_markdown(text: &str) -> bool {
     let stars = text.chars().filter(|&c| c == '*').count();
     let ticks = text.chars().filter(|&c| c == '`').count();
@@ -698,7 +715,7 @@ pub async fn send_telegram_message(client: &Client, settings: &AppSettings, chat
                 tracing::warn!("Telegram sendMessage HTTP {}: {}", code, body);
             }
             Err(e) => {
-                tracing::warn!("Telegram sendMessage network error: {}", e);
+                tracing::warn!("Telegram sendMessage network error: {}", safe_reqwest_err(e));
             }
         }
         if !sent {
@@ -884,7 +901,7 @@ pub async fn run_continuous_telegram_poller(
 ) {
     let client = Client::builder()
         .timeout(Duration::from_secs(32))
-        .connect_timeout(Duration::from_secs(3))
+        .connect_timeout(Duration::from_secs(8))
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true)
         .build()
@@ -945,7 +962,7 @@ pub async fn run_continuous_telegram_poller(
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
             Err(e) => {
-                tracing::warn!("Telegram getUpdates network error: {}", e);
+                tracing::warn!("Telegram getUpdates network error: {}", safe_reqwest_err(e));
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
         }
