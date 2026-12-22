@@ -1590,3 +1590,60 @@ fn test_meiyon_core_persona_and_okf_node() {
     let okf_str = serde_json::to_string(&okf_res).unwrap_or_default();
     assert!(okf_str.contains("meiyon-persona") || okf_str.contains("not a human"));
 }
+
+#[tokio::test]
+async fn test_hybrid_memory_unicode_and_drive_parser() {
+    use meiyon::memory::hybrid_sync::parse_public_drive_entries;
+    use meiyon::memory::store::{cosine_similarity, embed_text, MemoryStore};
+
+    // 1. Unicode embeddings are non-zero & match Hindi/Malayalam queries (previously dropped by [a-z0-9]+)
+    let v_hi_1 = embed_text("मुझे रस्ट और एआई पसंद है");
+    let v_hi_2 = embed_text("मेरा पसंद रस्ट एआई");
+    assert!(v_hi_1.iter().any(|&x| x != 0.0));
+    assert!(cosine_similarity(&v_hi_1, &v_hi_2) > 0.3);
+
+    let v_ml = embed_text("എന്റെ പ്രോജക്ട് ഡ്രോൺ റോബോട്ടിക്സ് ആണ്");
+    assert!(v_ml.iter().any(|&x| x != 0.0));
+
+    // 2. Public Google Drive embeddedfolderview parser matches real Drive folder HTML structure
+    let sample_html = r#"<div class="flip-entry" id="entry-1ekpsw8aVRboz-3dIjfdwfNzQLngYhh9z"><div class="flip-entry-title">known_phishing_patterns.txt</div></div><div class="flip-entry" id="entry-1xYDAyvVU9xq2w8xGAegt82ty1xs_Zbbd"><div class="flip-entry-title">recruiter_directory.json</div></div>"#;
+    let parsed = parse_public_drive_entries(sample_html);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].1, "known_phishing_patterns.txt");
+    assert_eq!(parsed[1].1, "recruiter_directory.json");
+
+    // 3. Snapshot export & merge preserves newer rows cleanly + hybrid status endpoint works
+    let h = setup_test_server().await;
+    let store = MemoryStore::new(h.state.db.clone());
+    store.upsert_core_memory("default", "stack", "Rust + Axum").unwrap();
+    let snap = store.export_snapshot();
+    assert_eq!(snap.core_memories.len(), 1);
+    store.clear_user_memories("default", None);
+    let merged = store.merge_snapshot(&snap);
+    assert_eq!(merged["core_merged"], 1);
+    assert_eq!(store.get_core_memories("default")[0].value, "Rust + Axum");
+
+    let st: Value = h
+        .client
+        .get(format!("{}/api/memory/hybrid/status", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["architecture"], "sqlite_wal + supabase_aes256gcm + google_drive_docs");
+    assert_eq!(st["local_counts"]["core"], 1);
+
+    let root: Value = h
+        .client
+        .get(format!("{}/", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(root["persona"], "meiyon-ai-v2");
+    assert_eq!(root["skills_count"], 18);
+}

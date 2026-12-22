@@ -30,14 +30,23 @@ fn chatter_re() -> &'static Regex {
 }
 
 pub fn detect_memory_intent(text: &str) -> MemoryIntentInfo {
+    static FORGET_RE: OnceLock<Regex> = OnceLock::new();
+    static SAVE_RE1: OnceLock<Regex> = OnceLock::new();
+    static SAVE_RE2: OnceLock<Regex> = OnceLock::new();
+    static STANDING_RE: OnceLock<Regex> = OnceLock::new();
+    static CALL_ME_RE: OnceLock<Regex> = OnceLock::new();
+    static CORR1_RE: OnceLock<Regex> = OnceLock::new();
+    static CORR2_RE: OnceLock<Regex> = OnceLock::new();
+    static CORR3_RE: OnceLock<Regex> = OnceLock::new();
+
     let clean = text.trim();
     if clean.is_empty() {
         return MemoryIntentInfo { intent: "NONE".into(), sync_required: false, payload: String::new() };
     }
 
-    let forget_re = Regex::new(
+    let forget_re = FORGET_RE.get_or_init(|| Regex::new(
         r"(?i)^(?:please\s+)?(?:forget|erase|remove|delete|drop|stop remembering|recuerda olvidar|olvida|oublie|vergiss)(?:\s+(?:that|this|about|my\s+memory\s+(?:of|about)?|the\s+memory\s+(?:of|about)?))?[:\s]+(.+)$"
-    ).unwrap();
+    ).unwrap());
     if let Some(c) = forget_re.captures(clean) {
         return MemoryIntentInfo { intent: "FORGET".into(), sync_required: true, payload: c[1].trim().to_string() };
     }
@@ -51,9 +60,9 @@ pub fn detect_memory_intent(text: &str) -> MemoryIntentInfo {
         }
     }
 
-    let save_re1 = Regex::new(
+    let save_re1 = SAVE_RE1.get_or_init(|| Regex::new(
         r"(?i)^(?:hey\s+meiyon[,\s]+)?(?:please\s+)?(?:remember|note down|keep in mind|save|store|don't forget|do not forget|never forget|recuerda|no olvides|souviens[- ]toi|n'oublie pas|merke dir|vergiss nicht)(?:\s+(?:that|this|que|dass))?[:\s,]+(.+)$"
-    ).unwrap();
+    ).unwrap());
     if let Some(c) = save_re1.captures(clean) {
         return MemoryIntentInfo { intent: "EXPLICIT_SAVE".into(), sync_required: true, payload: c[1].trim().to_string() };
     }
@@ -71,27 +80,27 @@ pub fn detect_memory_intent(text: &str) -> MemoryIntentInfo {
         }
     }
 
-    let save_re2 = Regex::new(r"(?i)^(?:from now on|going forward|always remember)[,\s]+(.+)$").unwrap();
+    let save_re2 = SAVE_RE2.get_or_init(|| Regex::new(r"(?i)^(?:from now on|going forward|always remember)[,\s]+(.+)$").unwrap());
     if let Some(c) = save_re2.captures(clean) {
         return MemoryIntentInfo { intent: "STANDING_RULE".into(), sync_required: true, payload: c[1].trim().to_string() };
     }
 
     if !clean.ends_with('?') {
-        let standing = Regex::new(r"(?i)^(?:always|never)\s+.+$").unwrap();
-        let call_me = Regex::new(r"(?i)^(?:call me|address me as)\s+[a-zA-Z0-9 _-]{2,40}$").unwrap();
+        let standing = STANDING_RE.get_or_init(|| Regex::new(r"(?i)^(?:always|never)\s+.+$").unwrap());
+        let call_me = CALL_ME_RE.get_or_init(|| Regex::new(r"(?i)^(?:call me|address me as)\s+[a-zA-Z0-9 _-]{2,40}$").unwrap());
         if standing.is_match(clean) || call_me.is_match(clean) {
             return MemoryIntentInfo { intent: "STANDING_RULE".into(), sync_required: true, payload: clean.to_string() };
         }
 
-        let corr1 = Regex::new(r"(?i)^(?:actually|wait,?\s*actually|correction|update)[,:\s]+(.+)$").unwrap();
+        let corr1 = CORR1_RE.get_or_init(|| Regex::new(r"(?i)^(?:actually|wait,?\s*actually|correction|update)[,:\s]+(.+)$").unwrap());
         if let Some(c) = corr1.captures(clean) {
             return MemoryIntentInfo { intent: "CORRECTION".into(), sync_required: true, payload: c[1].trim().to_string() };
         }
-        let corr2 = Regex::new(r"(?i)^instead\s+of\s+.+?,\s*(.+)$").unwrap();
+        let corr2 = CORR2_RE.get_or_init(|| Regex::new(r"(?i)^instead\s+of\s+.+?,\s*(.+)$").unwrap());
         if let Some(c) = corr2.captures(clean) {
             return MemoryIntentInfo { intent: "CORRECTION".into(), sync_required: true, payload: c[1].trim().to_string() };
         }
-        let corr3 = Regex::new(r"(?i)^i\s+(?:switched|moved|migrated|changed|upgraded)\s+(?:to|from)\s+.+$").unwrap();
+        let corr3 = CORR3_RE.get_or_init(|| Regex::new(r"(?i)^i\s+(?:switched|moved|migrated|changed|upgraded)\s+(?:to|from)\s+.+$").unwrap());
         if corr3.is_match(clean) {
             return MemoryIntentInfo { intent: "CORRECTION".into(), sync_required: true, payload: clean.to_string() };
         }
@@ -101,29 +110,38 @@ pub fn detect_memory_intent(text: &str) -> MemoryIntentInfo {
 }
 
 pub fn distill_atomic_fact(raw_clause: &str) -> String {
-    let ws = Regex::new(r"\s+").unwrap();
+    static WS_RE: OnceLock<Regex> = OnceLock::new();
+    static STRIP_PREF_RE: OnceLock<Regex> = OnceLock::new();
+    static TRANSFORMS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+
+    let ws = WS_RE.get_or_init(|| Regex::new(r"\s+").unwrap());
     let mut clause = ws.replace_all(raw_clause.trim(), " ").to_string();
-    let strip_pref = Regex::new(
+    let strip_pref = STRIP_PREF_RE.get_or_init(|| Regex::new(
         r"(?i)^(?:remember\s+that|remember\s+this|don't\s+forget\s+that|never\s+forget|save\s+this|note\s+that|actually|correction)\s*[:,\s]*"
-    ).unwrap();
+    ).unwrap());
     clause = strip_pref.replace(&clause, "").trim().to_string();
 
-    let transforms = [
-        (r"(?i)\bmy\b", "User's"),
-        (r"(?i)\bmine\b", "the user's"),
-        (r"(?i)\bi'm\b", "User is"),
-        (r"(?i)\bi am\b", "User is"),
-        (r"(?i)\bi've\b", "User has"),
-        (r"(?i)\bi have\b", "User has"),
-        (r"(?i)\bi'll\b", "User will"),
-        (r"(?i)\bi don't\b", "User does not"),
-        (r"(?i)\bi do not\b", "User does not"),
-        (r"(?i)\bi\s+(switched|moved|migrated|changed|prefer|use|work|study|live|like|love|dislike|want|need|build|run)\b", "User $1"),
-        (r"(?i)\bi\b", "User"),
-        (r"(?i)\bme\b", "user"),
-    ];
-    for (pat, repl) in transforms {
-        clause = Regex::new(pat).unwrap().replace_all(&clause, repl).to_string();
+    let transforms = TRANSFORMS.get_or_init(|| {
+        [
+            (r"(?i)\bmy\b", "User's"),
+            (r"(?i)\bmine\b", "the user's"),
+            (r"(?i)\bi'm\b", "User is"),
+            (r"(?i)\bi am\b", "User is"),
+            (r"(?i)\bi've\b", "User has"),
+            (r"(?i)\bi have\b", "User has"),
+            (r"(?i)\bi'll\b", "User will"),
+            (r"(?i)\bi don't\b", "User does not"),
+            (r"(?i)\bi do not\b", "User does not"),
+            (r"(?i)\bi\s+(switched|moved|migrated|changed|prefer|use|work|study|live|like|love|dislike|want|need|build|run)\b", "User $1"),
+            (r"(?i)\bi\b", "User"),
+            (r"(?i)\bme\b", "user"),
+        ]
+        .into_iter()
+        .map(|(p, r)| (Regex::new(p).unwrap(), r))
+        .collect()
+    });
+    for (re, repl) in transforms {
+        clause = re.replace_all(&clause, *repl).to_string();
     }
     clause = ws.replace_all(clause.trim(), " ").to_string();
     if clause.is_empty() { return String::new(); }

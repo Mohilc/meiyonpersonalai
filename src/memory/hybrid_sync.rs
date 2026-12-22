@@ -1,0 +1,410 @@
+//! Hybrid 3-Tier Memory Synchronization Engine:
+//! 1. Hot Tier: Local SQLite WAL (`core_memories`, `episodic_memories`, `session_summaries`) — <1ms reads/writes.
+//! 2. Cloud Persistence Tier: AES-256-GCM encrypted JSON snapshot in Supabase Storage (`memory/hybrid_memory.enc`)
+//!    so Render/Docker restarts NEVER wipe memories — safe even if the storage bucket is public.
+//! 3. Google Drive Hybrid Knowledge Tier: Reads `GOOGLE_DRIVE_FOLDER_ID` via OAuth v3 when available,
+//!    falling back to read-only public `embeddedfolderview` parsing for `.txt`/`.md`/`.json` docs
+//!    (hardcoded `drive.google.com` host, 256 KB cap, sanitized before indexing into `verification_vectors`).
+
+use crate::config::AppSettings;
+use crate::db::Db;
+use crate::memory::store::{CoreMemory, EpisodicMemory, MemoryStore, SessionSummary};
+use crate::security::{decrypt_secret, encrypt_secret, isolate_untrusted_content};
+use crate::services::{supabase, verification_rag};
+use chrono::Utc;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
+
+const HYBRID_REMOTE_PATH: &str = "memory/hybrid_memory.enc";
+const PUSH_DEBOUNCE_MS: i64 = 30_000;
+const MAX_DRIVE_DOC_BYTES: usize = 262_144;
+
+static LAST_PUSH_MS: AtomicI64 = AtomicI64::new(0);
+static HYBRID_STATE: OnceLock<RwLock<HybridRuntimeStatus>> = OnceLock::new();
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HybridRuntimeStatus {
+    pub last_hydrate_at: Option<String>,
+    pub last_push_at: Option<String>,
+    pub last_drive_sync_at: Option<String>,
+    pub last_drive_mode: Option<String>,
+    pub last_drive_docs: usize,
+    pub last_error: Option<String>,
+}
+
+fn status_lock() -> &'static RwLock<HybridRuntimeStatus> {
+    HYBRID_STATE.get_or_init(|| RwLock::new(HybridRuntimeStatus::default()))
+}
+
+fn drive_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+fn safe_folder_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_\-]{6,128}$").unwrap())
+}
+
+fn entry_pair_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"id="entry-([A-Za-z0-9_\-]{10,80})".{0,1200}?class="flip-entry-title">([^<]{1,180})</div>"#).unwrap()
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySnapshot {
+    pub version: u32,
+    pub exported_at: String,
+    pub core_memories: Vec<CoreMemory>,
+    pub episodic_memories: Vec<EpisodicMemory>,
+    pub session_summaries: Vec<SessionSummary>,
+}
+
+/// Parses `(file_id, file_name)` entries from Google Drive's `embeddedfolderview` HTML.
+pub fn parse_public_drive_entries(html: &str) -> Vec<(String, String)> {
+    let flat = html.replace(['\r', '\n'], " ");
+    let mut out = Vec::new();
+    for cap in entry_pair_re().captures_iter(&flat) {
+        let fid = cap.get(1).map(|m| m.as_str().trim().to_string()).unwrap_or_default();
+        let fname = cap
+            .get(2)
+            .map(|m| m.as_str().trim().replace("&amp;", "&").to_string())
+            .unwrap_or_default();
+        if !fid.is_empty() && !fname.is_empty() && !out.iter().any(|(id, _)| id == &fid) {
+            out.push((fid, fname));
+        }
+    }
+    out
+}
+
+fn classify_drive_doc(fname: &str) -> &'static str {
+    let low = fname.to_lowercase();
+    if low.contains("allow") || low.contains("trusted") || low.contains("verified") {
+        "ALLOWLIST"
+    } else if low.contains("recruiter") || low.contains("directory") {
+        "RECRUITER_DIRECTORY"
+    } else if low.contains("scam") || low.contains("phishing") {
+        "SCAM_PATTERN"
+    } else {
+        "GENERAL_REFERENCE"
+    }
+}
+
+fn is_supported_text_doc(fname: &str) -> bool {
+    let low = fname.to_lowercase();
+    [".txt", ".md", ".json", ".csv"].iter().any(|ext| low.ends_with(ext))
+}
+
+/// Pulls text/markdown/JSON docs from `GOOGLE_DRIVE_FOLDER_ID` (OAuth v3 first, else public read-only folder).
+pub async fn sync_drive_knowledge(db: &Db, settings: &AppSettings) -> Value {
+    let folder = settings.google_drive_folder_id.trim();
+    if folder.is_empty() || !safe_folder_re().is_match(folder) {
+        return json!({"status": "UNCONFIGURED", "mode": "unconfigured", "docs_synced": 0});
+    }
+
+    let client = drive_http_client();
+    let mut mode = "unconfigured";
+    let mut fetched_docs: Vec<verification_rag::VerificationDocInput> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. Authenticated Google Drive REST API v3 if OAuth token is present
+    if !settings.gmail_oauth_access_token.trim().is_empty() {
+        let list_url = format!(
+            "https://www.googleapis.com/drive/v3/files?q='{}'+in+parents+and+trashed=false&fields=files(id,name,mimeType,modifiedTime)",
+            folder
+        );
+        if let Ok(resp) = client
+            .get(&list_url)
+            .bearer_auth(settings.gmail_oauth_access_token.trim())
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<Value>().await {
+                    if let Some(files) = body.get("files").and_then(|v| v.as_array()) {
+                        for f in files.iter().take(20) {
+                            let fid = f.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let fname = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let mod_t = f.get("modifiedTime").and_then(|v| v.as_str()).unwrap_or("");
+                            if fid.is_empty() || !safe_folder_re().is_match(fid) || !is_supported_text_doc(fname) {
+                                continue;
+                            }
+                            let dl = format!("https://www.googleapis.com/drive/v3/files/{}?alt=media", fid);
+                            if let Ok(fr) = client.get(&dl).bearer_auth(settings.gmail_oauth_access_token.trim()).send().await {
+                                if fr.status().is_success() {
+                                    if let Ok(bytes) = fr.bytes().await {
+                                        if bytes.len() <= MAX_DRIVE_DOC_BYTES {
+                                            let txt = String::from_utf8_lossy(&bytes);
+                                            let iso = isolate_untrusted_content(&txt);
+                                            fetched_docs.push(verification_rag::VerificationDocInput {
+                                                doc_id: format!("gdrive_{}", fid),
+                                                file_name: fname.to_string(),
+                                                category: classify_drive_doc(fname).to_string(),
+                                                last_modified: mod_t.to_string(),
+                                                source_platform: "GoogleDriveOAuth".to_string(),
+                                                content: iso.safe_text,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !fetched_docs.is_empty() {
+                            mode = "oauth_drive_v3";
+                        }
+                    }
+                }
+            } else {
+                errors.push(format!("Drive OAuth HTTP {}", resp.status().as_u16()));
+            }
+        }
+    }
+
+    // 2. Public read-only Google Drive folder fallback (`embeddedfolderview`)
+    if fetched_docs.is_empty() {
+        let embed_url = format!("https://drive.google.com/embeddedfolderview?id={}#list", folder);
+        match client.get(&embed_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(html) = resp.text().await {
+                    let entries = parse_public_drive_entries(&html);
+                    for (fid, fname) in entries.into_iter().take(20) {
+                        if !safe_folder_re().is_match(&fid) || !is_supported_text_doc(&fname) {
+                            continue;
+                        }
+                        let dl = format!("https://drive.google.com/uc?export=download&id={}", fid);
+                        if let Ok(fr) = client.get(&dl).send().await {
+                            if fr.status().is_success() {
+                                if let Ok(bytes) = fr.bytes().await {
+                                    if !bytes.is_empty() && bytes.len() <= MAX_DRIVE_DOC_BYTES {
+                                        let txt = String::from_utf8_lossy(&bytes);
+                                        if txt.trim_start().starts_with("<!DOCTYPE html") {
+                                            continue;
+                                        }
+                                        let iso = isolate_untrusted_content(&txt);
+                                        fetched_docs.push(verification_rag::VerificationDocInput {
+                                            doc_id: format!("gdrive_{}", fid),
+                                            file_name: fname.clone(),
+                                            category: classify_drive_doc(&fname).to_string(),
+                                            last_modified: Utc::now().to_rfc3339(),
+                                            source_platform: "GoogleDrivePublic".to_string(),
+                                            content: iso.safe_text,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !fetched_docs.is_empty() {
+                        mode = "read_only_public_folder";
+                    } else {
+                        errors.push("Drive folder listed but no readable .txt/.md/.json docs downloaded".into());
+                    }
+                }
+            }
+            Ok(resp) => errors.push(format!("Drive folder HTTP {}", resp.status().as_u16())),
+            Err(e) => errors.push(format!("Drive connect error: {}", e)),
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let count = fetched_docs.len();
+    let upsert_res = if !fetched_docs.is_empty() {
+        verification_rag::upsert_documents_to_index(db, &fetched_docs).ok()
+    } else {
+        None
+    };
+
+    if let Ok(mut st) = status_lock().write() {
+        st.last_drive_sync_at = Some(now);
+        st.last_drive_mode = Some(mode.to_string());
+        st.last_drive_docs = count;
+        if count == 0 && !errors.is_empty() {
+            st.last_error = Some(errors.join("; "));
+        }
+    }
+
+    json!({
+        "status": if count > 0 { "SUCCESS" } else { "NO_DOCS" },
+        "mode": mode,
+        "folder_id": folder,
+        "docs_synced": count,
+        "index_result": upsert_res,
+        "errors": errors,
+    })
+}
+
+/// Encrypts local 3-tier memory snapshot (AES-256-GCM) and uploads to Supabase Storage.
+pub async fn push_encrypted_snapshot(db: &Db, settings: &AppSettings) -> Value {
+    if !supabase::is_configured(settings) {
+        return json!({"status": "UNCONFIGURED", "message": "Supabase not configured"});
+    }
+    let store = MemoryStore::new(db.clone());
+    let snap = store.export_snapshot();
+    let counts = json!({
+        "core": snap.core_memories.len(),
+        "episodic": snap.episodic_memories.len(),
+        "summaries": snap.session_summaries.len(),
+    });
+    let Ok(plain) = serde_json::to_string(&snap) else {
+        return json!({"status": "ERROR", "error": "Snapshot serialization failed"});
+    };
+    let Ok(enc_blob) = encrypt_secret(&plain, &settings.rpa_vault_key) else {
+        return json!({"status": "ERROR", "error": "Vault encryption failed"});
+    };
+
+    let tmp_path = settings.data_dir.join("hybrid_memory.enc");
+    if let Some(parent) = tmp_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&tmp_path, enc_blob.as_bytes()).is_err() {
+        return json!({"status": "ERROR", "error": "Failed to stage encrypted snapshot"});
+    }
+    let upload = supabase::upload_file(
+        settings,
+        &tmp_path,
+        Some(HYBRID_REMOTE_PATH),
+        None,
+        Some("text/plain"),
+    )
+    .await;
+    let _ = std::fs::remove_file(&tmp_path);
+
+    if let Some(u) = upload {
+        let now = Utc::now().to_rfc3339();
+        if let Ok(mut st) = status_lock().write() {
+            st.last_push_at = Some(now.clone());
+            st.last_error = None;
+        }
+        return json!({
+            "status": "SYNCED",
+            "encrypted": true,
+            "remote_path": HYBRID_REMOTE_PATH,
+            "counts": counts,
+            "uploaded_at": now,
+            "upload": u,
+        });
+    }
+
+    if let Ok(mut st) = status_lock().write() {
+        st.last_error = Some("Supabase encrypted snapshot upload failed".into());
+    }
+    json!({"status": "ERROR", "error": "Supabase upload failed"})
+}
+
+/// Downloads encrypted Supabase snapshot, decrypts with `RPA_VAULT_KEY`, and merges newer rows into SQLite.
+pub async fn hydrate_from_supabase(db: &Db, settings: &AppSettings) -> Value {
+    if !supabase::is_configured(settings) {
+        return json!({"status": "UNCONFIGURED"});
+    }
+    let tmp_path = settings.data_dir.join("hybrid_memory_restore.enc");
+    let ok = supabase::download_file(settings, HYBRID_REMOTE_PATH, &tmp_path, None).await;
+    if !ok || !tmp_path.exists() {
+        return json!({"status": "NOT_FOUND"});
+    }
+    let raw = std::fs::read_to_string(&tmp_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp_path);
+    let Ok(plain) = decrypt_secret(raw.trim(), &settings.rpa_vault_key) else {
+        if let Ok(mut st) = status_lock().write() {
+            st.last_error = Some("Failed to decrypt Supabase memory snapshot (check RPA_VAULT_KEY match)".into());
+        }
+        return json!({"status": "DECRYPT_ERROR"});
+    };
+    let Ok(snap) = serde_json::from_str::<MemorySnapshot>(&plain) else {
+        return json!({"status": "PARSE_ERROR"});
+    };
+
+    let store = MemoryStore::new(db.clone());
+    let merged = store.merge_snapshot(&snap);
+    let now = Utc::now().to_rfc3339();
+    if let Ok(mut st) = status_lock().write() {
+        st.last_hydrate_at = Some(now.clone());
+    }
+    json!({
+        "status": "HYDRATED",
+        "hydrated_at": now,
+        "merged": merged,
+    })
+}
+
+/// Non-blocking startup hydration for ephemeral containers (Render/Docker).
+pub fn hydrate_on_startup(db: Db, settings: AppSettings) {
+    tokio::spawn(async move {
+        if settings.supabase_auto_sync && supabase::is_configured(&settings) {
+            let res = hydrate_from_supabase(&db, &settings).await;
+            tracing::info!("Hybrid memory startup hydrate: {}", res);
+        }
+        if !settings.google_drive_folder_id.trim().is_empty() {
+            let res = sync_drive_knowledge(&db, &settings).await;
+            tracing::info!("Google Drive hybrid knowledge sync: {}", res);
+        }
+    });
+}
+
+/// Debounced background encrypted snapshot push (at most once every 30s).
+pub fn maybe_push_debounced(db: Db, settings: AppSettings) {
+    if !settings.supabase_auto_sync || !supabase::is_configured(&settings) {
+        return;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let prev = LAST_PUSH_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < PUSH_DEBOUNCE_MS {
+        return;
+    }
+    LAST_PUSH_MS.store(now_ms, Ordering::Relaxed);
+    tokio::spawn(async move {
+        let _ = push_encrypted_snapshot(&db, &settings).await;
+    });
+}
+
+pub async fn run_full_hybrid_sync(db: &Db, settings: &AppSettings) -> Value {
+    let pull = hydrate_from_supabase(db, settings).await;
+    let push = push_encrypted_snapshot(db, settings).await;
+    let drive = sync_drive_knowledge(db, settings).await;
+    let store = MemoryStore::new(db.clone());
+    json!({
+        "status": "COMPLETED",
+        "local_counts": store.count_memories(),
+        "supabase_pull": pull,
+        "supabase_push": push,
+        "google_drive": drive,
+    })
+}
+
+pub fn get_hybrid_status(db: &Db, settings: &AppSettings) -> Value {
+    let store = MemoryStore::new(db.clone());
+    let rt = status_lock().read().map(|s| s.clone()).unwrap_or_default();
+    let folder = settings.google_drive_folder_id.trim();
+    let drive_mode = if !folder.is_empty() && !settings.gmail_oauth_access_token.trim().is_empty() {
+        "oauth_drive_v3_with_public_fallback"
+    } else if !folder.is_empty() {
+        "read_only_public_folder"
+    } else {
+        "unconfigured"
+    };
+    json!({
+        "architecture": "sqlite_wal + supabase_aes256gcm + google_drive_docs",
+        "local_counts": store.count_memories(),
+        "supabase_configured": supabase::is_configured(settings),
+        "supabase_auto_sync": settings.supabase_auto_sync,
+        "supabase_remote_path": HYBRID_REMOTE_PATH,
+        "google_drive_folder_configured": !folder.is_empty(),
+        "google_drive_mode": drive_mode,
+        "runtime": rt,
+    })
+}

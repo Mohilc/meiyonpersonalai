@@ -31,11 +31,19 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_FAST_MODEL
+        value: "gemini-3.1-flash-lite"
       - key: SERPAPI_API_KEY
         sync: false
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: "meiyon-storage"
+      - key: SUPABASE_AUTO_SYNC
+        value: "true"
+      - key: GOOGLE_DRIVE_FOLDER_ID
         sync: false
       - key: GMAIL_ADDRESS
         sync: false

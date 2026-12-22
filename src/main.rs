@@ -29,6 +29,8 @@ async fn main() {
     }
 
     verification_rag::ensure_baseline_indexed(&db);
+    // Hydrate encrypted Supabase hybrid memory & public/OAuth Google Drive docs asynchronously
+    meiyon::memory::hybrid_sync::hydrate_on_startup(db.clone(), cfg.clone());
 
     let shared_settings = Arc::new(RwLock::new(cfg));
     let gateway = GatewayState::from_env();

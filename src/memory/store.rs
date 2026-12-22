@@ -6,7 +6,6 @@ use regex::Regex;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::OnceLock;
 use uuid::Uuid;
 
 pub const VALID_CATEGORIES: &[&str] = &["preference", "fact", "rule", "task_outcome"];
@@ -27,23 +26,36 @@ const CONCEPT_CLUSTERS: &[(&str, &[&str])] = &[
     ("_c_database", &["supabase", "postgres", "postgresql", "pgvector", "sqlite", "mysql", "redis", "mongodb", "database", "db"]),
     ("_c_preference_rule", &["prefer", "preference", "favorite", "always", "never", "rule", "style", "tone", "constraint", "avoid"]),
     ("_c_task_outcome", &["task", "completed", "finished", "failed", "deployed", "outcome", "result", "fixed", "shipped"]),
-    ("_c_academic", &["college", "attendance", "exam", "assignment", "subject", "semester", "mbccet", "btech"]),
-    ("_c_career", &["job", "internship", "resume", "application", "recruiter", "interview", "company", "offer"]),
+    ("_c_academic", &["college", "attendance", "exam", "assignment", "subject", "semester", "mbccet", "btech", "test", "quiz", "class", "lecture"]),
+    ("_c_career", &["job", "internship", "resume", "application", "recruiter", "interview", "company", "offer", "role", "hiring"]),
     ("_c_robotics", &["drone", "uav", "yolo", "tensorrt", "robotics", "vision", "gstreamer", "telemetry", "edge"]),
+    ("_c_location", &["live", "city", "home", "address", "location", "where", "kerala", "india", "campus"]),
+    ("_c_schedule", &["schedule", "calendar", "time", "morning", "night", "daily", "routine", "reminder", "meeting", "deadline"]),
+    ("_c_identity_family", &["name", "call", "birthday", "born", "family", "father", "dad", "mother", "mom", "brother", "sister", "friend"]),
+    ("_c_contact", &["email", "gmail", "phone", "number", "contact", "linkedin", "github", "telegram"]),
+    ("_c_ui_theme", &["dark", "light", "theme", "mode", "format", "short", "concise", "brief", "bullet", "language"]),
 ];
 
-fn tok_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[a-z0-9]+").unwrap())
-}
-
+/// Unicode-aware tokenizer supporting English + all 35+ world scripts (Hindi, Malayalam, Tamil, Arabic, CJK, Cyrillic, etc.).
 pub fn tokenize_terms(text: &str) -> Vec<String> {
     let low = text.to_lowercase();
-    tok_re()
-        .find_iter(&low)
-        .map(|m| m.as_str().to_string())
-        .filter(|t| t.len() >= 2 && !STOPWORDS.contains(&t.as_str()))
-        .collect()
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in low.chars() {
+        if ch.is_alphanumeric() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            if cur.chars().count() >= 2 && !STOPWORDS.contains(&cur.as_str()) {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if !cur.is_empty() && cur.chars().count() >= 2 && !STOPWORDS.contains(&cur.as_str()) {
+        out.push(cur);
+    }
+    out
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -642,6 +654,93 @@ impl MemoryStore {
             "turns_deleted": t_del,
             "summaries_deleted": s_del
         })
+    }
+
+    pub fn count_memories(&self) -> serde_json::Value {
+        let Ok(conn) = self.db.open() else {
+            return serde_json::json!({"core": 0, "episodic": 0, "summaries": 0, "turns": 0});
+        };
+        let core: i64 = conn.query_row("SELECT COUNT(*) FROM core_memories;", [], |r| r.get(0)).unwrap_or(0);
+        let episodic: i64 = conn.query_row("SELECT COUNT(*) FROM episodic_memories;", [], |r| r.get(0)).unwrap_or(0);
+        let summaries: i64 = conn.query_row("SELECT COUNT(*) FROM session_summaries;", [], |r| r.get(0)).unwrap_or(0);
+        let turns: i64 = conn.query_row("SELECT COUNT(*) FROM session_turns;", [], |r| r.get(0)).unwrap_or(0);
+        serde_json::json!({"core": core, "episodic": episodic, "summaries": summaries, "turns": turns})
+    }
+
+    pub fn export_snapshot(&self) -> crate::memory::hybrid_sync::MemorySnapshot {
+        let mut core_memories = Vec::new();
+        let mut episodic_memories = Vec::new();
+        let mut session_summaries = Vec::new();
+        if let Ok(conn) = self.db.open() {
+            if let Ok(mut stmt) = conn.prepare("SELECT id, user_id, key, value, updated_at FROM core_memories ORDER BY updated_at ASC;") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok(CoreMemory { id: r.get(0)?, user_id: r.get(1)?, key: r.get(2)?, value: r.get(3)?, updated_at: r.get(4)? })
+                }) {
+                    core_memories = rows.filter_map(|x| x.ok()).collect();
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare("SELECT id, user_id, fact, category, importance, source_session_id, created_at, updated_at FROM episodic_memories ORDER BY updated_at DESC LIMIT 1000;") {
+                if let Ok(rows) = stmt.query_map([], map_episodic_row) {
+                    episodic_memories = rows.filter_map(|x| x.ok()).collect();
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare("SELECT session_id, user_id, summary, last_summarized_msg_id, updated_at FROM session_summaries ORDER BY updated_at DESC LIMIT 200;") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok(SessionSummary { session_id: r.get(0)?, user_id: r.get(1)?, summary: r.get(2)?, last_summarized_msg_id: r.get(3)?, updated_at: r.get(4)? })
+                }) {
+                    session_summaries = rows.filter_map(|x| x.ok()).collect();
+                }
+            }
+        }
+        crate::memory::hybrid_sync::MemorySnapshot {
+            version: 1,
+            exported_at: Utc::now().to_rfc3339(),
+            core_memories,
+            episodic_memories,
+            session_summaries,
+        }
+    }
+
+    pub fn merge_snapshot(&self, snap: &crate::memory::hybrid_sync::MemorySnapshot) -> serde_json::Value {
+        let mut core_merged = 0usize;
+        let mut ep_merged = 0usize;
+        let mut sum_merged = 0usize;
+        if let Ok(conn) = self.db.open() {
+            for c in &snap.core_memories {
+                if conn.execute(
+                    "INSERT INTO core_memories (id, user_id, key, value, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                     WHERE excluded.updated_at > core_memories.updated_at;",
+                    params![c.id, c.user_id, c.key, c.value, c.updated_at],
+                ).map(|n| n > 0).unwrap_or(false) {
+                    core_merged += 1;
+                }
+            }
+            for e in &snap.episodic_memories {
+                let emb_json = serde_json::to_string(&embed_text(&e.fact)).unwrap_or_else(|_| "[]".into());
+                if conn.execute(
+                    "INSERT INTO episodic_memories (id, user_id, fact, category, importance, embedding, source_session_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(id) DO UPDATE SET fact = excluded.fact, category = excluded.category, importance = excluded.importance, embedding = excluded.embedding, updated_at = excluded.updated_at
+                     WHERE excluded.updated_at > episodic_memories.updated_at;",
+                    params![e.id, e.user_id, e.fact, e.category, e.importance, emb_json, e.source_session_id, e.created_at, e.updated_at],
+                ).map(|n| n > 0).unwrap_or(false) {
+                    ep_merged += 1;
+                }
+            }
+            for s in &snap.session_summaries {
+                if conn.execute(
+                    "INSERT INTO session_summaries (session_id, user_id, summary, last_summarized_msg_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(session_id, user_id) DO UPDATE SET summary = excluded.summary, last_summarized_msg_id = excluded.last_summarized_msg_id, updated_at = excluded.updated_at
+                     WHERE excluded.updated_at > session_summaries.updated_at;",
+                    params![s.session_id, s.user_id, s.summary, s.last_summarized_msg_id, s.updated_at],
+                ).map(|n| n > 0).unwrap_or(false) {
+                    sum_merged += 1;
+                }
+            }
+        }
+        serde_json::json!({"core_merged": core_merged, "episodic_merged": ep_merged, "summaries_merged": sum_merged})
     }
 }
 

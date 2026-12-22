@@ -129,9 +129,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/learning/rl/status", get(rl_status))
         .route("/api/learning/rl/reward", post(rl_reward))
         .route("/api/learning/rl/episodes", get(rl_episodes))
-        // 3-Tier Memory
+        // 3-Tier Hybrid Memory (SQLite WAL + Encrypted Supabase + Google Drive)
         .route("/api/memory", get(list_3tier_memories).post(save_3tier_memory).delete(clear_3tier_memories))
         .route("/api/memory/extract", post(extract_3tier_memory))
+        .route("/api/memory/hybrid/status", get(memory_hybrid_status))
+        .route("/api/memory/hybrid/sync", post(memory_hybrid_sync))
         .route("/api/memory/{memory_id}", delete(delete_3tier_memory))
         // Supabase
         .route("/api/supabase/status", get(supabase_status))
@@ -1144,7 +1146,11 @@ fn def_imp() -> i64 { 4 }
 async fn save_3tier_memory(State(st): State<Arc<AppState>>, Json(req): Json<SaveMemReq>) -> impl IntoResponse {
     let mm = MemoryManager::new(st.db.clone());
     match mm.save_explicit_memory(&req.user_id, &req.fact, &req.category, req.importance, req.is_core, &req.key, req.session_id.as_deref()) {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Ok(v) => {
+            let cfg = st.settings.read().unwrap().clone();
+            crate::memory::hybrid_sync::maybe_push_debounced(st.db.clone(), cfg);
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -1160,16 +1166,36 @@ struct ExtractMemReq {
 }
 async fn extract_3tier_memory(State(st): State<Arc<AppState>>, Json(req): Json<ExtractMemReq>) -> Json<Value> {
     let mm = MemoryManager::new(st.db.clone());
-    Json(mm.process_turn(&req.user_id, &req.session_id, &req.user_message, &req.assistant_message, false, false))
+    let out = mm.process_turn(&req.user_id, &req.session_id, &req.user_message, &req.assistant_message, false, false);
+    let cfg = st.settings.read().unwrap().clone();
+    crate::memory::hybrid_sync::maybe_push_debounced(st.db.clone(), cfg);
+    Json(out)
+}
+async fn memory_hybrid_status(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let cfg = st.settings.read().unwrap().clone();
+    Json(crate::memory::hybrid_sync::get_hybrid_status(&st.db, &cfg))
+}
+async fn memory_hybrid_sync(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let cfg = st.settings.read().unwrap().clone();
+    Json(crate::memory::hybrid_sync::run_full_hybrid_sync(&st.db, &cfg).await)
 }
 async fn delete_3tier_memory(State(st): State<Arc<AppState>>, Path(memory_id): Path<String>, Query(q): Query<CommonQuery>) -> impl IntoResponse {
     let mm = MemoryManager::new(st.db.clone());
     let deleted = mm.store.delete_memory_by_id(&memory_id, q.user_id.as_deref());
-    if deleted { (StatusCode::OK, Json(json!({"deleted": true, "id": memory_id}))).into_response() } else { err_resp(StatusCode::NOT_FOUND, "Memory not found".into()) }
+    if deleted {
+        let cfg = st.settings.read().unwrap().clone();
+        crate::memory::hybrid_sync::maybe_push_debounced(st.db.clone(), cfg);
+        (StatusCode::OK, Json(json!({"deleted": true, "id": memory_id}))).into_response()
+    } else {
+        err_resp(StatusCode::NOT_FOUND, "Memory not found".into())
+    }
 }
 async fn clear_3tier_memories(State(st): State<Arc<AppState>>, Query(q): Query<CommonQuery>) -> Json<Value> {
     let mm = MemoryManager::new(st.db.clone());
-    Json(mm.store.clear_user_memories(q.user_id.as_deref().unwrap_or("default"), q.session_id.as_deref()))
+    let out = mm.store.clear_user_memories(q.user_id.as_deref().unwrap_or("default"), q.session_id.as_deref());
+    let cfg = st.settings.read().unwrap().clone();
+    crate::memory::hybrid_sync::maybe_push_debounced(st.db.clone(), cfg);
+    Json(out)
 }
 
 // ── Supabase, Search, Verification, Training, Autofill ───────────────────────

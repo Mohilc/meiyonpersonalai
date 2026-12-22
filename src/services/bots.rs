@@ -405,6 +405,26 @@ pub async fn handle_incoming_text_with_context(
     if matches!(cmd.as_str(), "/reminders" | "/memory") {
         return learning::build_one_by_one_reminder_and_memory_list(db);
     }
+    if cmd == "/status" {
+        let hyb = crate::memory::hybrid_sync::get_hybrid_status(db, settings);
+        let counts = &hyb["local_counts"];
+        let primary_fast = if !settings.gemini_api_key.trim().is_empty() {
+            "gemini-3.1-flash-lite -> nemotron-3.5-lightning"
+        } else {
+            "nemotron-3.5-lightning -> nano-omni"
+        };
+        return format!(
+            "Meiyon v{} (meiyon-ai-v2)\nAgents: 8 | Skills: 18 | Channel: Telegram\nFast route: {}\nMemory: {} core, {} episodic, {} summaries\nHybrid Supabase (AES-256-GCM): {}\nGoogle Drive: {} ({})",
+            settings.app_version,
+            primary_fast,
+            counts["core"].as_i64().unwrap_or(0),
+            counts["episodic"].as_i64().unwrap_or(0),
+            counts["summaries"].as_i64().unwrap_or(0),
+            if hyb["supabase_configured"].as_bool().unwrap_or(false) { "ready" } else { "unconfigured" },
+            if hyb["google_drive_folder_configured"].as_bool().unwrap_or(false) { "connected" } else { "unconfigured" },
+            hyb["google_drive_mode"].as_str().unwrap_or("unconfigured"),
+        );
+    }
 
     // 8. Multi-agent collaborative execution for general / complex instructions
     let res = agents::run_collaborative_agent_with_language(
@@ -643,6 +663,7 @@ pub async fn run_continuous_telegram_poller(
         );
         match client.get(&url).send().await {
             Ok(resp) if resp.status().as_u16() == 409 => {
+                tracing::warn!("Telegram getUpdates 409 Conflict — another bot instance is polling this token.");
                 tokio::time::sleep(Duration::from_secs(6)).await;
             }
             Ok(resp) if resp.status().is_success() => {
@@ -665,8 +686,14 @@ pub async fn run_continuous_telegram_poller(
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            _ => {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                tracing::warn!("Telegram getUpdates returned HTTP {}", code);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            Err(e) => {
+                tracing::warn!("Telegram getUpdates network error: {}", e);
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
         }
     }

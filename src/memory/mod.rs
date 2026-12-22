@@ -1,4 +1,5 @@
 pub mod extractor;
+pub mod hybrid_sync;
 pub mod manager;
 pub mod retriever;
 pub mod store;
