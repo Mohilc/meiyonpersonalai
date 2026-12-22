@@ -1,3 +1,14 @@
+---
+title: Meiyon Personal AI
+emoji: 🤖
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+license: mit
+---
+
 <div align="center">
 
 <img src="assets/meiyon_hero.jpg" alt="Meiyon Executive Personal AI Manager Hero Banner" width="100%" />
@@ -8,7 +19,7 @@
 [![LLM Gateway](https://img.shields.io/badge/Gateway-MeiyonGate%20Multi--Model%20Router-00d4ff)](src/gateway/mod.rs)
 [![Agents](https://img.shields.io/badge/Swarm-8%20Collaborative%20Agents-7c3aed)](src/services/agents.rs)
 [![Languages](https://img.shields.io/badge/Voice%20%26%20Text-35%2B%20Languages-10b981)](src/services/language.rs)
-[![Tests](https://img.shields.io/badge/Tests-25%2F25%20Passing%20(11%20Unit%20%2B%2014%20E2E)-22c55e)](tests/rust_integration_tests.rs)
+[![Tests](https://img.shields.io/badge/Tests-28%2F28%20Passing%20(11%20Unit%20%2B%2017%20E2E)-22c55e)](tests/rust_integration_tests.rs)
 [![Deploy](https://img.shields.io/badge/Deploy-Multi--Stage%20Docker%20%2B%20Ollama%20GGUF-2563eb)](Dockerfile)
 
 **Meiyon** (`meiyon v0.2.0`) is an autonomous, security-hardened personal AI chief of staff and Robotic Process Automation (RPA) execution engine written in **Pure Rust**. Designed headless-first for **Telegram** and **OpenAI-compatible REST clients** (`/v1/chat/completions`), it unifies an 8-agent collaborative swarm, `MeiyonGate` multi-model LLM routing, 35+ language Voice ASR, 3-Tier persistent memory, Hybrid `OKF + RAG + JEV` verification, closed-loop RL optimization (`UCB1 + Beta-Thompson + GRPO/DPO`), and 11-state checkpointed browser/desktop RPA in a single native binary.
@@ -20,6 +31,17 @@
 ## System Architecture
 
 Meiyon executes every instruction through five isolated layers — separating untrusted user channels and external webpages from internal memory, tool credentials, and model routing:
+
+---
+title: Meiyon Personal AI
+emoji: 🤖
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+license: mit
+---
 
 <div align="center">
   <img src="assets/meiyon_system_architecture.jpg" alt="Meiyon 8-Agent Personal AI Manager & RPA System Architecture" width="100%" />
@@ -47,6 +69,17 @@ flowchart LR
 ## Multi-Model Architecture & Self-Learning Pipeline
 
 Meiyon separates **live low-latency routing** from **continuous offline fine-tuning** so responses stay fast, grounded, and progressively more aligned over time without touching production secrets:
+
+---
+title: Meiyon Personal AI
+emoji: 🤖
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+license: mit
+---
 
 <div align="center">
   <img src="assets/meiyon_model_pipeline.jpg" alt="Meiyon Multi-Model Routing & Self-Learning Pipeline" width="100%" />
@@ -191,7 +224,7 @@ Multi-stage compilation builds the stripped `/app/bin/meiyon` binary from `rust:
 
 ## Verification & Automated Tests
 
-Run the full Rust test suite (`11` library unit tests + `16` end-to-end HTTP integration tests = **`27` total tests**):
+Run the full Rust test suite (`11` library unit tests + `17` end-to-end HTTP integration tests = **`28` total tests**):
 
 ```bash
 cargo test --all-targets

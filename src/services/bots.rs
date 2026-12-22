@@ -4,6 +4,7 @@ use crate::config::AppSettings;
 use crate::db::Db;
 use crate::gateway::GatewayState;
 use crate::mcp::{gmail, linkedin};
+use crate::memory::MemoryManager;
 use crate::models::ApprovalDecision;
 use crate::services::{
     academic, agents, audit, briefing, communication, learning, multimodal, profile, rag_jev,
@@ -86,6 +87,70 @@ fn is_paired_in_db(db: &Db, sender_id: &str, platform: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn active_conv_setting_key(platform: &str, sender_id: &str) -> String {
+    format!("active_conv_{}_{}", platform.trim(), sender_id.trim())
+}
+
+fn get_active_conversation_id(db: &Db, platform: &str, sender_id: &str) -> String {
+    let default_sid = format!("{}_{}", platform, sender_id);
+    let key = active_conv_setting_key(platform, sender_id);
+    let Ok(conn) = db.open() else {
+        return default_sid;
+    };
+    let stored: Option<String> = conn
+        .query_row("SELECT value FROM system_settings WHERE key = ?1;", params![key], |r| r.get(0))
+        .optional()
+        .unwrap_or(None);
+    stored
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_sid)
+}
+
+fn set_active_conversation_id(db: &Db, platform: &str, sender_id: &str, conv_id: &str) {
+    let key = active_conv_setting_key(platform, sender_id);
+    if let Ok(conn) = db.open() {
+        let _ = conn.execute(
+            "INSERT INTO system_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            params![key, conv_id.trim()],
+        );
+    }
+}
+
+/// Splits long Telegram replies cleanly on newline/space boundaries within Telegram's 4096-char limit.
+pub fn chunk_telegram_message(text: &str, max_chars: usize) -> Vec<String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_chars.max(200);
+    if clean.chars().count() <= cap {
+        return vec![clean.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut rem = clean;
+    while !rem.is_empty() {
+        if rem.chars().count() <= cap {
+            chunks.push(rem.trim().to_string());
+            break;
+        }
+        let mut split_byte = rem.char_indices().nth(cap).map(|(i, _)| i).unwrap_or(rem.len());
+        let slice = &rem[..split_byte];
+        if let Some(pos) = slice.rfind('\n').or_else(|| slice.rfind(' ')) {
+            if pos >= split_byte / 2 {
+                split_byte = pos;
+            }
+        }
+        let head = rem[..split_byte].trim();
+        if !head.is_empty() {
+            chunks.push(head.to_string());
+        }
+        rem = rem[split_byte..].trim_start();
+    }
+    chunks
+}
+
 /// Core text command router shared between Telegram and API chat triggers.
 pub async fn handle_incoming_text(
     db: &Db,
@@ -95,7 +160,7 @@ pub async fn handle_incoming_text(
     platform: &str,
     text: &str,
 ) -> String {
-    handle_incoming_text_with_context(db, settings, gateway, sender_id, platform, text, None, false).await
+    handle_incoming_text_with_full_context(db, settings, gateway, sender_id, platform, text, None, None, false).await
 }
 
 pub async fn handle_incoming_text_with_context(
@@ -105,6 +170,20 @@ pub async fn handle_incoming_text_with_context(
     sender_id: &str,
     platform: &str,
     text: &str,
+    language_hint: Option<&str>,
+    is_voice: bool,
+) -> String {
+    handle_incoming_text_with_full_context(db, settings, gateway, sender_id, platform, text, None, language_hint, is_voice).await
+}
+
+pub async fn handle_incoming_text_with_full_context(
+    db: &Db,
+    settings: &AppSettings,
+    gateway: &GatewayState,
+    sender_id: &str,
+    platform: &str,
+    text: &str,
+    client_message_id: Option<&str>,
     language_hint: Option<&str>,
     is_voice: bool,
 ) -> String {
@@ -133,23 +212,130 @@ pub async fn handle_incoming_text_with_context(
         return "Hey! What can I help you with?".into();
     }
     let cmd = clean.to_lowercase();
-    let sid = format!("{}_{}", platform, sender_id);
+    let sid = get_active_conversation_id(db, platform, sender_id);
 
     // 1. /start or /help
     if matches!(cmd.as_str(), "/start" | "/help" | "help") {
         let name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
         return format!(
             "Hey {}! I'm Meiyon, your personal AI assistant. Talk to me naturally anytime — or use quick shortcuts when you want something direct:\n\n\
+            • `/new [title]` — Start a fresh conversation (keeps long-term memory)\n\
+            • `/chats` or `/history` — List saved chats & `/open <num>` to restore one\n\
+            • `/rename <title>` — Rename the active conversation\n\
+            • `/status` — Show active chat, memory counts & live build status\n\
             • `/briefing` — Your daily snapshot & priorities\n\
             • `/emails` — Check Gmail & scan for interview leads\n\
             • `/email 1` or `/reply 1` — Open an email or draft a reply for your go-ahead\n\
             • `/linkedin` — Recruiter messages & session check\n\
             • `/attendance` — College 75% attendance status\n\
-            • `/tasks` / `/reminders` — To-dos & IST reminders\n\
+            • `/tasks` / `/reminders` / `/memory` — To-dos, reminders & saved memories\n\
             • `/approvals` — Items waiting on your `yes <id>` / `no <id>`\n\n\
             What should we tackle first?",
             name
         );
+    }
+
+    // 1b. Persistent Conversation Commands (/new, /chats, /history, /open, /switch, /rename)
+    if cmd == "/new" || cmd.starts_with("/new ") {
+        let title_hint = clean.get(4..).map(str::trim).filter(|s| !s.is_empty());
+        let mm = MemoryManager::new(db.clone());
+        return match mm.store.create_conversation("default", title_hint, platform) {
+            Ok(c) => {
+                set_active_conversation_id(db, platform, sender_id, &c.id);
+                let short_id: String = c.id.chars().take(8).collect();
+                format!(
+                    "Started a fresh conversation: *{}* (`{}`).\nYour long-term core & episodic memories across past chats remain active — just send your next message.",
+                    c.title, short_id
+                )
+            }
+            Err(e) => format!("Couldn't start a new conversation right now: {}", e),
+        };
+    }
+
+    if matches!(cmd.as_str(), "/chats" | "/history" | "/conversations") {
+        let mm = MemoryManager::new(db.clone());
+        let convs = mm.store.list_conversations("default", false, 10);
+        if convs.is_empty() {
+            return "No saved conversations yet — send any message or `/new` to start one.".into();
+        }
+        let lines: Vec<String> = convs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let short_id: String = c.id.chars().take(8).collect();
+                let active_tag = if c.id == sid { " [ACTIVE]" } else { "" };
+                format!(
+                    "{}. *{}*{} (`{}` — {} msgs)",
+                    i + 1,
+                    c.title,
+                    active_tag,
+                    short_id,
+                    c.message_count
+                )
+            })
+            .collect();
+        return format!(
+            "Saved conversations (newest first):\n\n{}\n\nUse `/open 1` (or `/open <id>`) to restore one, or `/new` for a fresh thread.",
+            lines.join("\n")
+        );
+    }
+
+    if let Some(target_arg) = cmd
+        .strip_prefix("/open ")
+        .or_else(|| cmd.strip_prefix("/switch "))
+    {
+        let raw_tgt = clean.splitn(2, ' ').nth(1).unwrap_or("").trim();
+        let target = raw_tgt;
+        let _ = target_arg;
+        let mm = MemoryManager::new(db.clone());
+        let convs = mm.store.list_conversations("default", false, 50);
+        let resolved = if let Ok(idx) = target.parse::<usize>() {
+            idx.checked_sub(1).and_then(|i| convs.get(i)).cloned()
+        } else {
+            convs
+                .into_iter()
+                .find(|c| c.id == target || c.id.starts_with(target))
+        };
+        return match resolved {
+            Some(c) => {
+                set_active_conversation_id(db, platform, sender_id, &c.id);
+                let msgs = mm.store.get_conversation_messages("default", &c.id, 200);
+                let tail: Vec<String> = msgs
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .rev()
+                    .map(|m| {
+                        let who = if m.role == "user" { "You" } else { "Meiyon" };
+                        let clip: String = m.content.chars().take(160).collect();
+                        format!("• *{}:* {}", who, clip)
+                    })
+                    .collect();
+                let preview = if tail.is_empty() {
+                    "No messages yet in this chat.".to_string()
+                } else {
+                    format!("Recent messages:\n{}", tail.join("\n"))
+                };
+                format!("Switched to *{}* (`{}`).\n\n{}", c.title, &c.id[..c.id.len().min(8)], preview)
+            }
+            None => "Couldn't find that conversation. Send `/chats` to see numbers & IDs.".into(),
+        };
+    }
+
+    if cmd.starts_with("/rename ") {
+        let new_title = clean.get(8..).map(str::trim).unwrap_or("");
+        if new_title.is_empty() {
+            return "Usage: `/rename My Project Chat`".into();
+        }
+        let mm = MemoryManager::new(db.clone());
+        return match mm.store.rename_conversation("default", &sid, Some(new_title), None) {
+            Ok(Some(c)) => format!("Renamed active conversation to *{}*.", c.title),
+            Ok(None) => {
+                let _ = mm.store.ensure_conversation("default", &sid, Some(new_title), platform);
+                format!("Saved active conversation title as *{}*.", new_title)
+            }
+            Err(e) => format!("Couldn't rename conversation: {}", e),
+        };
     }
 
     // 2. /agents
@@ -408,14 +594,26 @@ pub async fn handle_incoming_text_with_context(
     if cmd == "/status" {
         let hyb = crate::memory::hybrid_sync::get_hybrid_status(db, settings);
         let counts = &hyb["local_counts"];
+        let mm = MemoryManager::new(db.clone());
+        let convs = mm.store.list_conversations("default", false, 200);
+        let active_title = mm
+            .store
+            .get_conversation("default", &sid)
+            .ok()
+            .flatten()
+            .map(|c| format!("{} ({})", c.title, &c.id[..c.id.len().min(8)]))
+            .unwrap_or_else(|| sid.clone());
         let primary_fast = if !settings.gemini_api_key.trim().is_empty() {
             "gemini-3.1-flash-lite -> nemotron-3.5-lightning"
         } else {
             "nemotron-3.5-lightning -> nano-omni"
         };
         return format!(
-            "Meiyon v{} (meiyon-ai-v2)\nAgents: 8 | Skills: 18 | Channel: Telegram\nFast route: {}\nMemory: {} core, {} episodic, {} summaries\nHybrid Supabase (AES-256-GCM): {}\nGoogle Drive: {} ({})",
+            "Meiyon v{} (crate {} | meiyon-ai-v2)\nAgents: 8 | Skills: 18 | Channel: Telegram\nActive chat: {}\nSaved chats: {}\nFast route: {}\nMemory: {} core, {} episodic, {} summaries\nHybrid Supabase (AES-256-GCM): {}\nGoogle Drive: {} ({})",
             settings.app_version,
+            env!("CARGO_PKG_VERSION"),
+            active_title,
+            convs.len(),
             primary_fast,
             counts["core"].as_i64().unwrap_or(0),
             counts["episodic"].as_i64().unwrap_or(0),
@@ -427,13 +625,15 @@ pub async fn handle_incoming_text_with_context(
     }
 
     // 8. Multi-agent collaborative execution for general / complex instructions
-    let res = agents::run_collaborative_agent_with_language(
+    let res = agents::run_collaborative_agent_with_user_and_language(
         db,
         settings,
         gateway,
+        "default",
         clean,
         platform,
         &sid,
+        client_message_id,
         language_hint,
         is_voice,
     )
@@ -463,24 +663,49 @@ pub async fn send_telegram_message(client: &Client, settings: &AppSettings, chat
     if settings.telegram_bot_token.trim().is_empty() {
         return false;
     }
+    let chunks = chunk_telegram_message(text, 3900);
+    if chunks.is_empty() {
+        return false;
+    }
     let url = format!("https://api.telegram.org/bot{}/sendMessage", settings.telegram_bot_token.trim());
-    // Skip legacy Markdown on unbalanced markers or URLs/snake_case to avoid HTTP 400 double-RTT stalls
-    let payload = if is_safe_telegram_markdown(text) {
-        json!({"chat_id": chat_id, "text": text, "parse_mode": "Markdown"})
-    } else {
-        json!({"chat_id": chat_id, "text": text})
-    };
-    if let Ok(resp) = client.post(&url).json(&payload).send().await {
-        if resp.status().is_success() {
-            return true;
-        }
-        if resp.status().as_u16() == 400 && payload.get("parse_mode").is_some() {
-            if let Ok(retry) = client.post(&url).json(&json!({"chat_id": chat_id, "text": text})).send().await {
-                return retry.status().is_success();
+    let mut all_ok = true;
+    for chunk in chunks {
+        // Skip legacy Markdown on unbalanced markers or URLs/snake_case to avoid HTTP 400 double-RTT stalls
+        let payload = if is_safe_telegram_markdown(&chunk) {
+            json!({"chat_id": chat_id, "text": chunk, "parse_mode": "Markdown"})
+        } else {
+            json!({"chat_id": chat_id, "text": chunk})
+        };
+        let mut sent = false;
+        match client.post(&url).json(&payload).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                sent = true;
+            }
+            Ok(resp) if resp.status().as_u16() == 400 && payload.get("parse_mode").is_some() => {
+                if let Ok(retry) = client.post(&url).json(&json!({"chat_id": chat_id, "text": chunk})).send().await {
+                    if retry.status().is_success() {
+                        sent = true;
+                    } else {
+                        let code = retry.status().as_u16();
+                        let body = retry.text().await.unwrap_or_default();
+                        tracing::warn!("Telegram sendMessage fallback HTTP {}: {}", code, body);
+                    }
+                }
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let body = resp.text().await.unwrap_or_default();
+                tracing::warn!("Telegram sendMessage HTTP {}: {}", code, body);
+            }
+            Err(e) => {
+                tracing::warn!("Telegram sendMessage network error: {}", e);
             }
         }
+        if !sent {
+            all_ok = false;
+        }
     }
-    false
+    all_ok
 }
 
 async fn download_telegram_file(client: &Client, settings: &AppSettings, file_id: &str) -> Option<(Vec<u8>, String)> {
@@ -522,6 +747,10 @@ pub async fn handle_telegram_message_payload(
                 .map(|n| n.to_string())
                 .or_else(|| v.as_str().map(str::to_string))
         })?;
+    let msg_cmid = msg
+        .get("message_id")
+        .and_then(|v| v.as_i64())
+        .map(|n| format!("tg_{}_{}", chat_id, n));
     let raw_text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let is_pair_cmd = raw_text.trim().to_lowercase().starts_with("/pair");
     if !is_pair_cmd
@@ -565,13 +794,14 @@ pub async fn handle_telegram_message_payload(
                     } else {
                         format!("{} {}", transcript, caption)
                     };
-                    let agent_reply = handle_incoming_text_with_context(
+                    let agent_reply = handle_incoming_text_with_full_context(
                         db,
                         settings,
                         gateway,
                         &chat_id,
                         "telegram",
                         &combined,
+                        msg_cmid.as_deref(),
                         det_lang,
                         true,
                     )
@@ -629,7 +859,17 @@ pub async fn handle_telegram_message_payload(
     if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
         let (_, reply) = tokio::join!(
             send_telegram_chat_action(client, settings, &chat_id),
-            handle_incoming_text(db, settings, gateway, &chat_id, "telegram", text)
+            handle_incoming_text_with_full_context(
+                db,
+                settings,
+                gateway,
+                &chat_id,
+                "telegram",
+                text,
+                msg_cmid.as_deref(),
+                None,
+                false,
+            )
         );
         send_telegram_message(client, settings, &chat_id, &reply).await;
         return Some(reply);
@@ -649,11 +889,23 @@ pub async fn run_continuous_telegram_poller(
         .tcp_nodelay(true)
         .build()
         .unwrap_or_default();
+    let mut logged_active = false;
     loop {
         let cfg = settings.read().unwrap().clone();
         if !cfg.telegram_enabled || cfg.telegram_bot_token.trim().is_empty() {
+            if logged_active {
+                tracing::info!("Telegram poller paused (disabled or missing TELEGRAM_BOT_TOKEN).");
+                logged_active = false;
+            }
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
+        }
+        if !logged_active {
+            tracing::info!(
+                "Telegram long-poller active (owner allowlist configured: {}).",
+                !cfg.telegram_allowed_chat_id.trim().is_empty()
+            );
+            logged_active = true;
         }
         let offset = LAST_TG_OFFSET.load(Ordering::Relaxed);
         let url = format!(
@@ -688,7 +940,8 @@ pub async fn run_continuous_telegram_poller(
             }
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                tracing::warn!("Telegram getUpdates returned HTTP {}", code);
+                let body = resp.text().await.unwrap_or_default();
+                tracing::warn!("Telegram getUpdates returned HTTP {}: {}", code, body);
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
             Err(e) => {

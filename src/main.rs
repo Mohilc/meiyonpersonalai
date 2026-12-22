@@ -38,6 +38,15 @@ async fn main() {
     rpa.spawn_workers();
 
     bots::log_pairing_status(&shared_settings.read().unwrap());
+    {
+        let c = shared_settings.read().unwrap();
+        tracing::info!(
+            "Telegram config: enabled={}, token_present={}, allowed_chat_configured={}",
+            c.telegram_enabled,
+            !c.telegram_bot_token.trim().is_empty(),
+            !c.telegram_allowed_chat_id.trim().is_empty()
+        );
+    }
     // Start concurrent Telegram long-poller when enabled
     let poller_db = db.clone();
     let poller_cfg = shared_settings.clone();

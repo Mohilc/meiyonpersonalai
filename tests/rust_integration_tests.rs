@@ -1993,3 +1993,109 @@ async fn test_cross_user_auth_isolation_and_legacy_db_migration() {
     assert!(mig_msgs[0].client_message_id.is_none());
     let _ = std::fs::remove_dir_all(&mig_dir);
 }
+
+#[tokio::test]
+async fn test_telegram_conversation_commands_and_chunking() {
+    use meiyon::services::bots::{
+        chunk_telegram_message, handle_incoming_text_with_full_context,
+    };
+
+    // 1. Long reply chunking splits safely below 4096 bytes & preserves multi-byte UTF-8
+    let long_reply = format!("{} ", "Hello Rust विश्व 🙂".repeat(320));
+    let chunks = chunk_telegram_message(&long_reply, 3900);
+    assert!(chunks.len() >= 2);
+    for ch in &chunks {
+        assert!(ch.chars().count() <= 3900);
+    }
+
+    // 2. Telegram /new, /chats, /rename, /open, /status workflow persists active conversation across turns
+    let h = setup_test_server().await;
+    let mut cfg = h.state.settings.read().unwrap().clone();
+    cfg.telegram_allow_open_dm = true;
+
+    let new_res = handle_incoming_text_with_full_context(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        "7735841586",
+        "telegram",
+        "/new Rust Architecture",
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(new_res.contains("Rust Architecture"));
+
+    let talk_res = handle_incoming_text_with_full_context(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        "7735841586",
+        "telegram",
+        "Remember that I use NixOS for Rust builds",
+        Some("tg_7735841586_100"),
+        None,
+        false,
+    )
+    .await;
+    assert!(!talk_res.trim().is_empty());
+
+    let new_res_2 = handle_incoming_text_with_full_context(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        "7735841586",
+        "telegram",
+        "/new Second Chat",
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(new_res_2.contains("Second Chat"));
+
+    let chats_list = handle_incoming_text_with_full_context(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        "7735841586",
+        "telegram",
+        "/chats",
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(chats_list.contains("Rust Architecture") && chats_list.contains("Second Chat"));
+    assert!(chats_list.contains("[ACTIVE]"));
+
+    let switched = handle_incoming_text_with_full_context(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        "7735841586",
+        "telegram",
+        "/open 2",
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(switched.contains("Switched to"));
+
+    let status_txt = handle_incoming_text_with_full_context(
+        &h.state.db,
+        &cfg,
+        &h.state.gateway,
+        "7735841586",
+        "telegram",
+        "/status",
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(status_txt.contains("crate 0.2.0"));
+    assert!(status_txt.contains("Saved chats:"));
+}
