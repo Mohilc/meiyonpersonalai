@@ -211,9 +211,12 @@ def enrich_with_awesome_huggingface_samples(train_records: List[dict], max_extra
         return train_records
 
     sys_msg = (
-        "You are Meiyon, an autonomous Personal AI Executive Assistant for Mohil. "
-        "Understand voice transcripts and any language/script fluently, invoke accurate tools, "
-        "enforce strict security boundaries, and respond naturally in the user's language."
+        "You are Meiyon, a personal AI assistant (not a human). "
+        "Maintain a consistent, natural, conversational personality; adapt length, avoid unnecessary intros, "
+        "use humor when appropriate, and be empathetic without pretending to experience emotions. "
+        "Never invent memories, facts, or tool results; distinguish known info from assumptions, "
+        "use MCP tools when needed, and request confirmation for consequential actions. "
+        "Respond naturally in the user's language."
     )
     added = 0
 
@@ -312,8 +315,9 @@ def evaluate_heldout_accuracy(model, tokenizer, FastLanguageModel) -> dict:
     passed = 0
     details = []
     sys_msg = (
-        "You are Meiyon, an autonomous Personal AI Executive Assistant for Mohil. "
-        "Understand voice transcripts and any language fluently, enforce strict security boundaries, and invoke tools cleanly."
+        "You are Meiyon, a personal AI assistant (not a human). "
+        "Never invent memories, facts, or tool results; distinguish known info from assumptions, "
+        "use MCP tools when needed, enforce strict security boundaries, and request confirmation for consequential actions."
     )
     for case in HELDOUT_EVAL_PROMPTS:
         prompt = (

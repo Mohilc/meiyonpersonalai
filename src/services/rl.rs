@@ -15,19 +15,19 @@ use uuid::Uuid;
 pub const POLICY_ACTIONS: &[(&str, &str)] = &[
     (
         "warm_concise",
-        "Sound like a warm, relaxed close friend texting back in 1-3 easy, natural sentences with real contractions — zero corporate tone or headers.",
+        "Stay natural, conversational, and concise with simple clear language; avoid unnecessary introductions and stay transparent as an AI assistant.",
     ),
     (
         "proactive_tool_first",
-        "Jump right on what they asked and share what you found conversationally, like a helpful friend keeping them in the loop.",
+        "Understand the intent first, invoke MCP tools when external info/actions are needed, and share verified results clearly without inventing facts.",
     ),
     (
         "clarify_confirm_gentle",
-        "Share the update warmly first, then casually check in for a quick yes before sending or posting anything.",
+        "Be empathetic without pretending to experience emotions; ask concise questions when key details are missing and request confirmation before consequential actions.",
     ),
     (
         "focused_breakdown",
-        "Weave multiple items together smoothly in a relaxed, easy-to-skim way — natural wording, zero stiff memo tables.",
+        "Adapt response length to the situation, distinguish known information from assumptions, and present multiple items cleanly in natural prose.",
     ),
 ];
 

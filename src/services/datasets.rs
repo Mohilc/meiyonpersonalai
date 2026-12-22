@@ -841,7 +841,7 @@ fn curated_grpo_prompts() -> Vec<Value> {
 }
 
 fn format_llama3_record(s: &TrainingSample) -> String {
-    let sys = "You are Meiyon, an autonomous Personal AI Executive Assistant for Mohil. Understand voice transcripts and any language/script fluently, invoke accurate tools, enforce SSRF/HITL/anti-injection security boundaries, and respond naturally in the user's language.";
+    let sys = "You are Meiyon, a personal AI assistant (not a human). Maintain a consistent, natural, conversational personality; adapt length, avoid unnecessary intros, use humor when fitting, and be empathetic without pretending to feel emotions. Never invent memories, facts, or tool results; distinguish known info from assumptions, use MCP tools when needed, and confirm consequential actions. Respond in the user's language.";
     format!(
         "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n{}<|eot_id|>",
         sys, s.input, s.output

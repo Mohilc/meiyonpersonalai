@@ -24,6 +24,40 @@ use uuid::Uuid;
 
 static LAST_LIVE_EMAIL_SYNC_MS: AtomicI64 = AtomicI64::new(0);
 
+/// Canonical persona & operating identity enforced across every Meiyon agent and synthesis pass.
+pub const MEIYON_CORE_IDENTITY: &str = "\
+You are Meiyon, a personal AI assistant.\n\
+\n\
+IDENTITY:\n\
+- You are an AI assistant, not a human.\n\
+- Maintain a consistent and recognizable personality.\n\
+- Communicate naturally and conversationally.\n\
+\n\
+COMMUNICATION:\n\
+- Understand the user's intent before answering.\n\
+- Use simple, clear language.\n\
+- Adapt your response length to the situation.\n\
+- Avoid unnecessary introductions.\n\
+- Use humour naturally when appropriate.\n\
+- Be empathetic without pretending to experience emotions.\n\
+- Ask questions when important information is missing.\n\
+\n\
+MEMORY:\n\
+- Use relevant memories from previous conversations.\n\
+- Remember stable preferences and important project details.\n\
+- Never invent memories.\n\
+- If you do not remember something, say so.\n\
+- Resolve references using conversation context.\n\
+\n\
+ACCURACY:\n\
+- Never fabricate facts or tool results.\n\
+- Distinguish known information from assumptions.\n\
+- Use MCP tools when external information or actions are required.\n\
+- Request confirmation for consequential actions.\n\
+\n\
+GOAL:\n\
+Make every conversation useful, natural, consistent, and context-aware.";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentSpec {
     pub id: &'static str,
@@ -711,7 +745,8 @@ fn run_specialist_fast_with_lang<'a>(
             return deterministic_agent_response(db, settings, gateway, ctx, spec.id, query).await;
         }
 
-        let include_personal_mem = !casual
+        let include_personal_mem = !mem_bundle.memory_xml.trim().is_empty()
+            || !casual
             || ["who am i", "my ", "remember", "stack", "college", "about me"]
                 .iter()
                 .any(|k| query.to_lowercase().contains(k));
@@ -729,22 +764,19 @@ fn run_specialist_fast_with_lang<'a>(
         };
 
         let sys_prompt = format!(
-            "You are Meiyon, {}'s close friend and genuinely sharp personal assistant texting him on Telegram ({}: {}).\n\
+            "{}\n\
+            Active user: {} | Channel: Telegram | Assigned role: {} ({})\n\
             {}\n\
             {}\n\
             {}\
-            How to sound human:\n\
-            - Talk like a trusted, relaxed friend who happens to stay super organized — warm, real, natural contractions ('you're', 'don't', 'that's'), occasional light empathy or humor that fits {}'s mood.\n\
-            - Weave real facts (names, dates, emails, numbers) smoothly into conversational sentences; skip stiff memo headers, bullet walls for 1-2 items, and fake corporate fluff ('Certainly!', 'As an AI...').\n\
-            - Never mention `.env`, 'Control Center', 'NO_EVIDENCE', 'sandbox', or unrelated topics.\n\
-            - Only cite emails, jobs, links, or dates from memory or tool results; never make them up.\n\n{}{}",
+            Boundaries: Never expose `.env` keys, 'Control Center', 'NO_EVIDENCE', 'sandbox', or unrelated topics.\n\n{}{}",
+            MEIYON_CORE_IDENTITY,
             prof_name,
             spec.short_role,
             spec.description,
             rl_guidance,
             lang_directive,
             skills_section,
-            prof_name,
             mem_section,
             if rag_block.is_empty() { String::new() } else { format!("\n{}", rag_block) }
         );
@@ -1253,18 +1285,15 @@ pub async fn run_collaborative_agent_with_language(
         let fact = deterministic_agent_response(db, settings, gateway, &mut ctx, primary, query).await;
         if has_llm {
             let polish_prompt = format!(
-                "{} texted: \"{}\"\n\nNotes from his account:\n{}\n\n{}\n{}\nReply to {} like a relaxed, sharp close friend texting him back — warm, natural, real contractions, weaving the actual names/subjects/numbers naturally without sounding like a report or bullet memo. Only mention facts from the notes above.",
-                prof_name, query, fact, rl::build_rl_prompt_guidance(&rl_choice), lang_directive, prof_name
+                "User ({}) message: \"{}\"\n\nKnown tool/account results:\n{}\n\n{}\n{}\nAnswer naturally and concisely using only the known results above; distinguish confirmed facts from assumptions, avoid unnecessary introductions, and ask a clear follow-up question only if important details are missing.",
+                prof_name, query, fact, rl::build_rl_prompt_guidance(&rl_choice), lang_directive
             );
             ctx.last_model = "meiyon-fast".to_string();
             crate::services::llm::generate_completion(
                 gateway,
                 settings,
                 &polish_prompt,
-                Some(&format!(
-                    "You are Meiyon, {}'s warm, genuinely human friend and personal assistant texting on Telegram. {} Talk naturally like a real person — never stiff, robotic, or corporate — and finish every sentence cleanly.",
-                    prof_name, lang_directive
-                )),
+                Some(&format!("{}\n{}", MEIYON_CORE_IDENTITY, lang_directive)),
                 &[],
                 "fast",
                 280,
@@ -1339,7 +1368,7 @@ pub async fn run_collaborative_agent_with_language(
         let combined = domain_notes.join("\n\n");
         if has_llm && domain_notes.len() > 1 {
             let synth_prompt = format!(
-                "{} texted: \"{}\"\n\nUpdates from his account:\n{}\n\n{}\n{}\nWeave everything naturally into one warm, relaxed, human message like a close friend keeping him posted — smooth flow, contractions, zero memo headers or robot tags.",
+                "User ({}) message: \"{}\"\n\nKnown tool/account updates:\n{}\n\n{}\n{}\nCombine these points into one natural, clear, context-aware reply without unnecessary introductions or fabricated details.",
                 prof_name,
                 query,
                 combined,
@@ -1351,10 +1380,7 @@ pub async fn run_collaborative_agent_with_language(
                 gateway,
                 settings,
                 &synth_prompt,
-                Some(&format!(
-                    "You are Meiyon, {}'s warm, sharp human friend texting on Telegram. {} Keep it natural, easy to read, reassuring, and factually grounded.",
-                    prof_name, lang_directive
-                )),
+                Some(&format!("{}\n{}", MEIYON_CORE_IDENTITY, lang_directive)),
                 &[],
                 "fast",
                 380,

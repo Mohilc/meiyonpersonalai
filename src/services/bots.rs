@@ -139,7 +139,7 @@ pub async fn handle_incoming_text_with_context(
     if matches!(cmd.as_str(), "/start" | "/help" | "help") {
         let name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
         return format!(
-            "Hey {}! Good to have you here. You can talk to me completely naturally — like texting a teammate — or use quick shortcuts whenever you want something fast:\n\n\
+            "Hey {}! I'm Meiyon, your personal AI assistant. Talk to me naturally anytime — or use quick shortcuts when you want something direct:\n\n\
             • `/briefing` — Your daily snapshot & priorities\n\
             • `/emails` — Check Gmail & scan for interview leads\n\
             • `/email 1` or `/reply 1` — Open an email or draft a reply for your go-ahead\n\

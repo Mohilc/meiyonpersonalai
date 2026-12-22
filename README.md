@@ -8,7 +8,7 @@
 [![LLM Gateway](https://img.shields.io/badge/Gateway-MeiyonGate%20Multi--Model%20Router-00d4ff)](src/gateway/mod.rs)
 [![Agents](https://img.shields.io/badge/Swarm-8%20Collaborative%20Agents-7c3aed)](src/services/agents.rs)
 [![Languages](https://img.shields.io/badge/Voice%20%26%20Text-35%2B%20Languages-10b981)](src/services/language.rs)
-[![Tests](https://img.shields.io/badge/Tests-23%2F23%20Passing%20(11%20Unit%20%2B%2012%20E2E)-22c55e)](tests/rust_integration_tests.rs)
+[![Tests](https://img.shields.io/badge/Tests-24%2F24%20Passing%20(11%20Unit%20%2B%2013%20E2E)-22c55e)](tests/rust_integration_tests.rs)
 [![Deploy](https://img.shields.io/badge/Deploy-Multi--Stage%20Docker%20%2B%20Ollama%20GGUF-2563eb)](Dockerfile)
 
 **Meiyon** (`meiyon v0.2.0`) is an autonomous, security-hardened personal AI chief of staff and Robotic Process Automation (RPA) execution engine written in **Pure Rust**. Designed headless-first for **Telegram** and **OpenAI-compatible REST clients** (`/v1/chat/completions`), it unifies an 8-agent collaborative swarm, `MeiyonGate` multi-model LLM routing, 35+ language Voice ASR, 3-Tier persistent memory, Hybrid `OKF + RAG + JEV` verification, closed-loop RL optimization (`UCB1 + Beta-Thompson + GRPO/DPO`), and 11-state checkpointed browser/desktop RPA in a single native binary.
@@ -190,7 +190,7 @@ Multi-stage compilation builds the stripped `/app/bin/meiyon` binary from `rust:
 
 ## Verification & Automated Tests
 
-Run the full Rust test suite (`11` library unit tests + `12` end-to-end HTTP integration tests = **`23` total tests**):
+Run the full Rust test suite (`11` library unit tests + `13` end-to-end HTTP integration tests = **`24` total tests**):
 
 ```bash
 cargo test --all-targets

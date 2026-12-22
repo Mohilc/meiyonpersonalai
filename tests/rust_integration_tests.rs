@@ -1556,3 +1556,37 @@ async fn test_agent_skills_and_exact_attendance_math() {
     assert!(std::path::Path::new(".agents/skills/meiyon-agent-skills/SKILL.md").exists());
     assert!(std::path::Path::new("knowledge/agent-skills.md").exists());
 }
+
+#[test]
+fn test_meiyon_core_persona_and_okf_node() {
+    use meiyon::services::agents::MEIYON_CORE_IDENTITY;
+    use meiyon::services::rl::POLICY_ACTIONS;
+
+    assert!(MEIYON_CORE_IDENTITY.contains("You are Meiyon, a personal AI assistant."));
+    assert!(MEIYON_CORE_IDENTITY.contains("not a human"));
+    assert!(MEIYON_CORE_IDENTITY.contains("without pretending to experience emotions"));
+    assert!(MEIYON_CORE_IDENTITY.contains("Never invent memories"));
+    assert!(MEIYON_CORE_IDENTITY.contains("Distinguish known information from assumptions"));
+    assert!(MEIYON_CORE_IDENTITY.contains("Request confirmation for consequential actions"));
+    assert!(!MEIYON_CORE_IDENTITY.to_lowercase().contains("close friend"));
+    assert!(!MEIYON_CORE_IDENTITY.to_lowercase().contains("real person"));
+
+    for (name, dir) in POLICY_ACTIONS {
+        assert!(
+            !dir.to_lowercase().contains("close friend"),
+            "RL policy {} still uses human-friend framing",
+            name
+        );
+    }
+
+    assert!(std::path::Path::new("knowledge/meiyon-persona.md").exists());
+    let okf_res = meiyon::services::okf::query_okf_bundle(
+        std::path::Path::new("knowledge"),
+        "not a human never invent memories persona",
+        5,
+        true,
+        0.05,
+    );
+    let okf_str = serde_json::to_string(&okf_res).unwrap_or_default();
+    assert!(okf_str.contains("meiyon-persona") || okf_str.contains("not a human"));
+}
