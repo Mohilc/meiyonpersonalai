@@ -35,6 +35,7 @@ impl Db {
     pub fn init(&self, autonomy_mode: &str) -> rusqlite::Result<()> {
         let conn = self.open()?;
         conn.execute_batch(FULL_SCHEMA_SQL)?;
+        run_migrations(&conn)?;
         seed_defaults(&conn, autonomy_mode)?;
         Ok(())
     }
@@ -385,7 +386,19 @@ CREATE TABLE IF NOT EXISTS agent_handoffs (
     created_at TEXT NOT NULL
 );
 
--- Persistent 3-Tier Memory Architecture
+-- Persistent Conversations & 3-Tier Memory Architecture
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT 'New conversation',
+    platform TEXT NOT NULL DEFAULT 'web',
+    is_archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_user_updated
+    ON conversations (user_id, is_archived, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS core_memories (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
@@ -418,6 +431,8 @@ CREATE TABLE IF NOT EXISTS session_summaries (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (user_id, session_id)
 );
+CREATE INDEX IF NOT EXISTS idx_session_summaries_user_updated
+    ON session_summaries (user_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS session_turns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -425,6 +440,8 @@ CREATE TABLE IF NOT EXISTS session_turns (
     user_id TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
     content TEXT NOT NULL,
+    client_message_id TEXT,
+    status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('pending', 'completed', 'failed', 'interrupted')),
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_session_turns_lookup ON session_turns (user_id, session_id, id DESC);
@@ -566,6 +583,47 @@ CREATE TABLE IF NOT EXISTS agent_interactions (
 CREATE INDEX IF NOT EXISTS idx_agent_interactions_session
     ON agent_interactions (session_id, created_at DESC);
 "#;
+
+fn column_exists(conn: &Connection, table: &str, col: &str) -> bool {
+    let mut stmt = match conn.prepare(&format!("PRAGMA table_info({});", table)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1));
+    if let Ok(iter) = rows {
+        for name in iter.flatten() {
+            if name == col {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Safe idempotent schema migrations for existing SQLite databases (preserves all rows & WAL).
+fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
+    if !column_exists(conn, "session_turns", "client_message_id") {
+        conn.execute("ALTER TABLE session_turns ADD COLUMN client_message_id TEXT;", [])?;
+    }
+    if !column_exists(conn, "session_turns", "status") {
+        conn.execute(
+            "ALTER TABLE session_turns ADD COLUMN status TEXT NOT NULL DEFAULT 'completed';",
+            [],
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_session_turns_dedup
+            ON session_turns (user_id, session_id, role, client_message_id)
+            WHERE client_message_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_session_turns_asc
+            ON session_turns (user_id, session_id, id ASC);
+         INSERT OR IGNORE INTO conversations (id, user_id, title, platform, is_archived, created_at, updated_at)
+            SELECT session_id, user_id, 'Restored conversation', 'restored', 0, MIN(created_at), MAX(created_at)
+            FROM session_turns
+            GROUP BY user_id, session_id;",
+    )?;
+    Ok(())
+}
 
 fn seed_defaults(conn: &Connection, autonomy_mode: &str) -> rusqlite::Result<()> {
     let now_iso = Utc::now().to_rfc3339();

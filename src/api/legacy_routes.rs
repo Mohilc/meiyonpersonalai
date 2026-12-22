@@ -46,6 +46,7 @@ struct CommonQuery {
     format: Option<String>,
     refresh: Option<bool>,
     live_fetch: Option<bool>,
+    include_archived: Option<bool>,
 }
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -129,6 +130,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/learning/rl/status", get(rl_status))
         .route("/api/learning/rl/reward", post(rl_reward))
         .route("/api/learning/rl/episodes", get(rl_episodes))
+        // Persistent Conversations (CRUD, Restore & Idempotent Messaging)
+        .route("/api/conversations", get(list_conversations).post(create_conversation))
+        .route("/api/conversations/{conversation_id}", get(get_conversation).patch(update_conversation).delete(delete_conversation))
+        .route("/api/conversations/{conversation_id}/messages", get(list_conversation_messages).post(send_conversation_message))
         // 3-Tier Hybrid Memory (SQLite WAL + Encrypted Supabase + Google Drive)
         .route("/api/memory", get(list_3tier_memories).post(save_3tier_memory).delete(clear_3tier_memories))
         .route("/api/memory/extract", post(extract_3tier_memory))
@@ -172,6 +177,31 @@ pub fn router() -> Router<Arc<AppState>> {
 
 fn err_resp(code: StatusCode, msg: String) -> axum::response::Response {
     (code, Json(json!({"detail": msg}))).into_response()
+}
+
+/// Resolves the authorized `user_id` for conversation & memory routes.
+/// When authentication is enabled (`MEIYON_API_TOKEN` or `MEIYON_USER_TOKENS`),
+/// client-supplied `user_id` is ALWAYS ignored in favor of the server-verified identity.
+fn resolve_api_user(
+    headers: &HeaderMap,
+    cfg: &crate::config::AppSettings,
+    client_supplied: Option<&str>,
+) -> Result<String, axum::response::Response> {
+    let (auth_enforced, resolved) = crate::api::resolve_request_user(headers, &cfg.api_token, &cfg.user_tokens);
+    if auth_enforced {
+        resolved.ok_or_else(|| {
+            err_resp(
+                StatusCode::UNAUTHORIZED,
+                "Unauthorized: valid API token required.".into(),
+            )
+        })
+    } else {
+        Ok(client_supplied
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string())
+    }
 }
 
 // ── Profile ──────────────────────────────────────────────────────────────────
@@ -954,41 +984,73 @@ struct AgentChatReq {
     #[serde(default = "def_api_sid")]
     session_id: String,
     #[serde(default)]
+    client_message_id: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
     language_hint: Option<String>,
 }
 fn def_api_plat() -> String { "api".into() }
 fn def_api_sid() -> String { "default".into() }
-async fn agent_workflow(State(st): State<Arc<AppState>>, Json(req): Json<AgentChatReq>) -> Json<Value> {
+async fn agent_workflow(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AgentChatReq>,
+) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
-    Json(
-        agents::run_collaborative_agent_with_language(
-            &st.db,
-            &cfg,
-            &st.gateway,
-            &req.message,
-            &req.platform,
-            &req.session_id,
-            req.language_hint.as_deref(),
-            false,
-        )
-        .await,
+    let uid = match resolve_api_user(&headers, &cfg, req.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let res = agents::run_collaborative_agent_with_user_and_language(
+        &st.db,
+        &cfg,
+        &st.gateway,
+        &uid,
+        &req.message,
+        &req.platform,
+        &req.session_id,
+        req.client_message_id.as_deref(),
+        req.language_hint.as_deref(),
+        false,
     )
+    .await;
+    let code = if res.get("status").and_then(|v| v.as_str()) == Some("FORBIDDEN") {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::OK
+    };
+    (code, Json(res)).into_response()
 }
-async fn agent_chat(State(st): State<Arc<AppState>>, Json(req): Json<AgentChatReq>) -> Json<Value> {
+async fn agent_chat(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AgentChatReq>,
+) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
-    Json(
-        agents::run_collaborative_agent_with_language(
-            &st.db,
-            &cfg,
-            &st.gateway,
-            &req.message,
-            &req.platform,
-            &req.session_id,
-            req.language_hint.as_deref(),
-            false,
-        )
-        .await,
+    let uid = match resolve_api_user(&headers, &cfg, req.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let res = agents::run_collaborative_agent_with_user_and_language(
+        &st.db,
+        &cfg,
+        &st.gateway,
+        &uid,
+        &req.message,
+        &req.platform,
+        &req.session_id,
+        req.client_message_id.as_deref(),
+        req.language_hint.as_deref(),
+        false,
     )
+    .await;
+    let code = if res.get("status").and_then(|v| v.as_str()) == Some("FORBIDDEN") {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::OK
+    };
+    (code, Json(res)).into_response()
 }
 
 // ── Webhooks ─────────────────────────────────────────────────────────────────
@@ -1107,23 +1169,212 @@ async fn rl_episodes(State(st): State<Arc<AppState>>, Query(q): Query<CommonQuer
     Json(json!(rl::list_recent_episodes(&st.db, q.limit.unwrap_or(20) as i64)))
 }
 
+// ── Persistent Conversations (CRUD, Restore & Idempotent Messaging) ──────────
+#[derive(Deserialize, Default)]
+struct CreateConvReq {
+    title: Option<String>,
+    #[serde(default = "def_web_plat")]
+    platform: String,
+    #[serde(default)]
+    user_id: Option<String>,
+}
+fn def_web_plat() -> String { "web".into() }
+
+#[derive(Deserialize, Default)]
+struct UpdateConvReq {
+    title: Option<String>,
+    is_archived: Option<bool>,
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SendConvMsgReq {
+    message: String,
+    #[serde(default)]
+    client_message_id: Option<String>,
+    #[serde(default)]
+    language_hint: Option<String>,
+    #[serde(default = "def_web_plat")]
+    platform: String,
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+async fn list_conversations(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CommonQuery>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, q.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let mm = MemoryManager::new(st.db.clone());
+    let convs = mm.store.list_conversations(&uid, q.include_archived.unwrap_or(false), q.limit.unwrap_or(50));
+    (StatusCode::OK, Json(json!({"user_id": uid, "conversations": convs}))).into_response()
+}
+
+async fn create_conversation(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateConvReq>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, req.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let mm = MemoryManager::new(st.db.clone());
+    match mm.store.create_conversation(&uid, req.title.as_deref(), &req.platform) {
+        Ok(c) => (StatusCode::CREATED, Json(json!(c))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn get_conversation(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Query(q): Query<CommonQuery>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, q.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let mm = MemoryManager::new(st.db.clone());
+    match mm.store.get_conversation(&uid, &conversation_id) {
+        Ok(Some(conv)) => {
+            let messages = mm.store.get_conversation_messages(&uid, &conversation_id, q.limit.unwrap_or(200));
+            (StatusCode::OK, Json(json!({"conversation": conv, "messages": messages}))).into_response()
+        }
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Conversation not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn update_conversation(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Json(req): Json<UpdateConvReq>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, req.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let mm = MemoryManager::new(st.db.clone());
+    match mm.store.rename_conversation(&uid, &conversation_id, req.title.as_deref(), req.is_archived) {
+        Ok(Some(conv)) => (StatusCode::OK, Json(json!(conv))).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Conversation not found".into()),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_conversation(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Query(q): Query<CommonQuery>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, q.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let mm = MemoryManager::new(st.db.clone());
+    match mm.store.delete_conversation(&uid, &conversation_id) {
+        Ok(true) => (StatusCode::OK, Json(json!({"deleted": true, "id": conversation_id}))).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Conversation not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn list_conversation_messages(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Query(q): Query<CommonQuery>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, q.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let mm = MemoryManager::new(st.db.clone());
+    match mm.store.get_conversation(&uid, &conversation_id) {
+        Ok(Some(_)) => {
+            let messages = mm.store.get_conversation_messages(&uid, &conversation_id, q.limit.unwrap_or(200));
+            (StatusCode::OK, Json(json!({"conversation_id": conversation_id, "messages": messages}))).into_response()
+        }
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Conversation not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn send_conversation_message(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Json(req): Json<SendConvMsgReq>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, req.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if req.message.trim().is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Message cannot be empty".into());
+    }
+    let res = agents::run_collaborative_agent_with_user_and_language(
+        &st.db,
+        &cfg,
+        &st.gateway,
+        &uid,
+        &req.message,
+        &req.platform,
+        &conversation_id,
+        req.client_message_id.as_deref(),
+        req.language_hint.as_deref(),
+        false,
+    )
+    .await;
+    let code = if res.get("status").and_then(|v| v.as_str()) == Some("FORBIDDEN") {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::OK
+    };
+    (code, Json(res)).into_response()
+}
+
 // ── Persistent 3-Tier Memory ─────────────────────────────────────────────────
-async fn list_3tier_memories(State(st): State<Arc<AppState>>, Query(q): Query<CommonQuery>) -> Json<Value> {
-    let uid = q.user_id.as_deref().unwrap_or("default");
+async fn list_3tier_memories(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CommonQuery>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, q.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let sid = q.session_id.as_deref().unwrap_or("default");
     let mm = MemoryManager::new(st.db.clone());
-    let core = mm.store.get_core_memories(uid);
-    let episodic = mm.store.list_episodic_memories(uid, q.category.as_deref(), q.limit.unwrap_or(100) as i64);
-    let summary = mm.store.get_session_summary(uid, sid);
-    let recent = mm.store.get_recent_session_messages(uid, sid, 8);
-    Json(json!({
+    let core = mm.store.get_core_memories(&uid);
+    let episodic = mm.store.list_episodic_memories(&uid, q.category.as_deref(), q.limit.unwrap_or(100) as i64);
+    let summary = mm.store.get_session_summary(&uid, sid);
+    let recent = mm.store.get_recent_session_messages(&uid, sid, 8);
+    (StatusCode::OK, Json(json!({
         "user_id": uid,
         "session_id": sid,
         "core_memories": core,
         "episodic_memories": episodic,
         "session_summary": summary,
         "recent_messages": recent,
-    }))
+    }))).into_response()
 }
 #[derive(Deserialize)]
 struct SaveMemReq {
@@ -1143,11 +1394,19 @@ struct SaveMemReq {
 fn def_uid_str() -> String { "default".into() }
 fn def_fact_cat() -> String { "fact".into() }
 fn def_imp() -> i64 { 4 }
-async fn save_3tier_memory(State(st): State<Arc<AppState>>, Json(req): Json<SaveMemReq>) -> impl IntoResponse {
+async fn save_3tier_memory(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SaveMemReq>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, Some(&req.user_id)) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let mm = MemoryManager::new(st.db.clone());
-    match mm.save_explicit_memory(&req.user_id, &req.fact, &req.category, req.importance, req.is_core, &req.key, req.session_id.as_deref()) {
+    match mm.save_explicit_memory(&uid, &req.fact, &req.category, req.importance, req.is_core, &req.key, req.session_id.as_deref()) {
         Ok(v) => {
-            let cfg = st.settings.read().unwrap().clone();
             crate::memory::hybrid_sync::maybe_push_debounced(st.db.clone(), cfg);
             (StatusCode::CREATED, Json(v)).into_response()
         }
@@ -1164,12 +1423,20 @@ struct ExtractMemReq {
     #[serde(default)]
     assistant_message: String,
 }
-async fn extract_3tier_memory(State(st): State<Arc<AppState>>, Json(req): Json<ExtractMemReq>) -> Json<Value> {
-    let mm = MemoryManager::new(st.db.clone());
-    let out = mm.process_turn(&req.user_id, &req.session_id, &req.user_message, &req.assistant_message, false, false);
+async fn extract_3tier_memory(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ExtractMemReq>,
+) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, Some(&req.user_id)) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let mm = MemoryManager::new(st.db.clone());
+    let out = mm.process_turn(&uid, &req.session_id, &req.user_message, &req.assistant_message, false, false);
     crate::memory::hybrid_sync::maybe_push_debounced(st.db.clone(), cfg);
-    Json(out)
+    (StatusCode::OK, Json(out)).into_response()
 }
 async fn memory_hybrid_status(State(st): State<Arc<AppState>>) -> Json<Value> {
     let cfg = st.settings.read().unwrap().clone();
@@ -1179,23 +1446,45 @@ async fn memory_hybrid_sync(State(st): State<Arc<AppState>>) -> Json<Value> {
     let cfg = st.settings.read().unwrap().clone();
     Json(crate::memory::hybrid_sync::run_full_hybrid_sync(&st.db, &cfg).await)
 }
-async fn delete_3tier_memory(State(st): State<Arc<AppState>>, Path(memory_id): Path<String>, Query(q): Query<CommonQuery>) -> impl IntoResponse {
+async fn delete_3tier_memory(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(memory_id): Path<String>,
+    Query(q): Query<CommonQuery>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let (auth_enforced, resolved) = crate::api::resolve_request_user(&headers, &cfg.api_token, &cfg.user_tokens);
+    let owner_filter: Option<String> = if auth_enforced {
+        match resolved {
+            Some(u) => Some(u),
+            None => return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized: valid API token required.".into()),
+        }
+    } else {
+        q.user_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
     let mm = MemoryManager::new(st.db.clone());
-    let deleted = mm.store.delete_memory_by_id(&memory_id, q.user_id.as_deref());
+    let deleted = mm.store.delete_memory_by_id(&memory_id, owner_filter.as_deref());
     if deleted {
-        let cfg = st.settings.read().unwrap().clone();
         crate::memory::hybrid_sync::maybe_push_debounced(st.db.clone(), cfg);
         (StatusCode::OK, Json(json!({"deleted": true, "id": memory_id}))).into_response()
     } else {
         err_resp(StatusCode::NOT_FOUND, "Memory not found".into())
     }
 }
-async fn clear_3tier_memories(State(st): State<Arc<AppState>>, Query(q): Query<CommonQuery>) -> Json<Value> {
-    let mm = MemoryManager::new(st.db.clone());
-    let out = mm.store.clear_user_memories(q.user_id.as_deref().unwrap_or("default"), q.session_id.as_deref());
+async fn clear_3tier_memories(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CommonQuery>,
+) -> impl IntoResponse {
     let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, q.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let mm = MemoryManager::new(st.db.clone());
+    let out = mm.store.clear_user_memories(&uid, q.session_id.as_deref());
     crate::memory::hybrid_sync::maybe_push_debounced(st.db.clone(), cfg);
-    Json(out)
+    (StatusCode::OK, Json(out)).into_response()
 }
 
 // ── Supabase, Search, Verification, Training, Autofill ───────────────────────

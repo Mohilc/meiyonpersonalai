@@ -42,7 +42,7 @@ async fn root_banner(State(st): State<Arc<AppState>>) -> Json<Value> {
         "rpa_health": "/api/rpa/health",
         "gateway_health": "/health",
         "autonomy_mode": cfg.autonomy_mode,
-        "auth_required": !cfg.api_token.trim().is_empty(),
+        "auth_required": !cfg.api_token.trim().is_empty() || !cfg.user_tokens.is_empty(),
         "telegram_enabled": cfg.telegram_enabled,
     }))
 }
@@ -88,6 +88,59 @@ fn extract_query_token(query: Option<&str>) -> Option<String> {
     None
 }
 
+fn extract_provided_api_token(headers: &axum::http::HeaderMap, path: &str, query: Option<&str>) -> String {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim)
+        .unwrap_or("");
+    let x_api_key = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let q_tok = if path == "/api/rpa/ws" {
+        extract_query_token(query)
+    } else {
+        None
+    };
+    if !bearer.is_empty() {
+        bearer.to_string()
+    } else if !x_api_key.is_empty() {
+        x_api_key.to_string()
+    } else {
+        q_tok.unwrap_or_default()
+    }
+}
+
+/// Returns `(auth_enforced, resolved_user_id)`.
+/// Never trusts client-supplied `user_id` when auth tokens are configured.
+pub fn resolve_request_user(
+    headers: &axum::http::HeaderMap,
+    expected_single_token: &str,
+    user_tokens: &[(String, String)],
+) -> (bool, Option<String>) {
+    let single = expected_single_token.trim();
+    let auth_enforced = !single.is_empty() || !user_tokens.is_empty();
+    if !auth_enforced {
+        return (false, Some("default".to_string()));
+    }
+    let provided = extract_provided_api_token(headers, "", None);
+    if provided.is_empty() {
+        return (true, None);
+    }
+    for (uid, tok) in user_tokens {
+        if constant_time_secret_matches(&provided, tok) {
+            return (true, Some(uid.clone()));
+        }
+    }
+    if !single.is_empty() && constant_time_secret_matches(&provided, single) {
+        return (true, Some("default".to_string()));
+    }
+    (true, None)
+}
+
 async fn api_auth_and_security_headers(
     State(st): State<Arc<AppState>>,
     req: Request<Body>,
@@ -98,34 +151,23 @@ async fn api_auth_and_security_headers(
         && path != "/api/webhooks/telegram";
 
     if is_protected_route && req.method() != Method::OPTIONS {
-        let expected_token = st.settings.read().unwrap().api_token.trim().to_string();
-        if !expected_token.is_empty() {
-            let bearer = req
-                .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-                .map(str::trim)
-                .unwrap_or("");
-            let x_api_key = req
-                .headers()
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .unwrap_or("");
-            let q_tok = if path == "/api/rpa/ws" {
-                extract_query_token(req.uri().query())
-            } else {
-                None
-            };
-            let provided = if !bearer.is_empty() {
-                bearer
-            } else if !x_api_key.is_empty() {
-                x_api_key
-            } else {
-                q_tok.as_deref().unwrap_or("")
-            };
-            if !constant_time_secret_matches(provided, &expected_token) {
+        let (expected_token, user_tokens) = {
+            let cfg = st.settings.read().unwrap();
+            (cfg.api_token.trim().to_string(), cfg.user_tokens.clone())
+        };
+        if !expected_token.is_empty() || !user_tokens.is_empty() {
+            let provided = extract_provided_api_token(req.headers(), &path, req.uri().query());
+            let mut matched = !expected_token.is_empty()
+                && constant_time_secret_matches(&provided, &expected_token);
+            if !matched && !provided.is_empty() {
+                for (_, tok) in &user_tokens {
+                    if constant_time_secret_matches(&provided, tok) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
                 let mut unauth = (
                     StatusCode::UNAUTHORIZED,
                     Json(json!({

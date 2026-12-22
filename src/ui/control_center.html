@@ -54,12 +54,30 @@
   .log-line { font-family: monospace; font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--border); color: var(--muted); }
   .msg-item { border-bottom: 1px solid var(--border); padding: 10px 0; }
   .msg-item:last-child { border-bottom: none; }
+  .chat-layout { display: grid; grid-template-columns: 280px 1fr; gap: 16px; min-height: 540px; }
+  .chat-sidebar { display: flex; flex-direction: column; gap: 10px; max-height: 620px; overflow-y: auto; }
+  .conv-item { padding: 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+  .conv-item:hover { border-color: var(--accent); }
+  .conv-item.active { background: rgba(79,140,255,0.14); border-color: var(--accent); }
+  .conv-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .conv-meta { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .conv-preview { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chat-main { display: flex; flex-direction: column; height: 620px; }
+  .chat-messages { flex: 1; overflow-y: auto; padding: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
+  .chat-bubble { max-width: 82%; padding: 10px 14px; border-radius: 12px; font-size: 13.5px; line-height: 1.45; white-space: pre-wrap; word-wrap: break-word; }
+  .chat-bubble.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 3px; }
+  .chat-bubble.assistant { align-self: flex-start; background: var(--panel2); border: 1px solid var(--border); border-bottom-left-radius: 3px; }
+  .chat-bubble.failed, .chat-bubble.interrupted { border-color: var(--danger); }
+  .chat-bubble-meta { font-size: 10.5px; opacity: 0.72; margin-top: 4px; }
+  .chat-empty { color: var(--muted); font-size: 13px; text-align: center; margin: auto; padding: 24px; }
+  @media (max-width: 880px) { .chat-layout { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
 <aside>
   <div class="brand"><span>Meiyon RPA</span><span class="badge">RUST</span></div>
   <button class="nav-btn active" data-tab="dashboard">Dashboard</button>
+  <button class="nav-btn" data-tab="chat">Chat &amp; History</button>
   <button class="nav-btn" data-tab="inbox">Gmail &amp; LinkedIn</button>
   <button class="nav-btn" data-tab="studio">Automation Studio</button>
   <button class="nav-btn" data-tab="tasks">Active Tasks</button>
@@ -111,6 +129,41 @@
     <div class="card">
       <div class="kpi-lbl" style="margin-bottom:8px">Live Execution Event Stream</div>
       <div id="ws-feed" style="max-height:280px;overflow-y:auto"></div>
+    </div>
+  </section>
+
+  <!-- 1b. CHAT & PERSISTENT CONVERSATIONS -->
+  <section id="tab-chat">
+    <div class="chat-layout">
+      <div class="card chat-sidebar">
+        <div class="row" style="justify-content:space-between;margin-bottom:4px">
+          <div class="kpi-lbl">Conversations</div>
+          <button id="btn-chat-new" class="btn sm">+ New Chat</button>
+        </div>
+        <div id="conv-sidebar-status" style="font-size:12px;color:var(--muted);display:none"></div>
+        <div id="conv-list" style="display:flex;flex-direction:column;gap:8px"></div>
+      </div>
+
+      <div class="card chat-main">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap">
+          <div>
+            <b id="chat-active-title">New conversation</b>
+            <div id="chat-active-meta" style="font-size:11.5px;color:var(--muted)">Unsaved draft — your first message creates a permanent conversation.</div>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button id="btn-chat-rename" class="btn btn-sec sm" disabled>Rename</button>
+            <button id="btn-chat-delete" class="btn btn-danger sm" disabled>Delete</button>
+          </div>
+        </div>
+        <div id="chat-error-banner" class="banner warn" style="display:none"></div>
+        <div id="chat-messages" class="chat-messages">
+          <div class="chat-empty">Start a new conversation or select one from the sidebar to restore its history.</div>
+        </div>
+        <div class="row" style="margin-bottom:0;align-items:flex-end">
+          <textarea id="chat-input" rows="2" placeholder="Message Meiyon... (Enter to send, Shift+Enter for new line)" style="resize:none"></textarea>
+          <button id="btn-chat-send" class="btn" style="height:44px">Send</button>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -558,13 +611,266 @@ async function refreshAll() {
     if (document.getElementById('tab-inbox').classList.contains('active')) {
       await Promise.all([syncGmail(false), syncLinkedIn(false)]);
     }
+    if (document.getElementById('tab-chat').classList.contains('active')) {
+      await loadConversations();
+    }
   } catch (e) { console.error(e); }
 }
+
+// ── Persistent Chat & Conversation History ───────────────────────────────────
+const CONV_STORAGE_KEY = 'meiyon_active_conv_id';
+let activeConvId = localStorage.getItem(CONV_STORAGE_KEY) || null;
+let conversationsCache = [];
+let pendingClientMsgId = null;
+let pendingDraftText = '';
+let chatSending = false;
+
+const makeClientMsgId = () => (window.crypto && crypto.randomUUID)
+  ? crypto.randomUUID()
+  : `msg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+const apiStrict = async (path, method = 'GET', body = null) => {
+  const headers = { 'Content-Type': 'application/json' };
+  const tok = getToken();
+  if (tok) headers['Authorization'] = `Bearer ${tok}`;
+  const opts = { method, headers };
+  if (body !== null) opts.body = JSON.stringify(body);
+  const res = await fetch(path, opts);
+  const alertEl = document.getElementById('auth-alert');
+  if (res.status === 401) {
+    alertEl.style.display = 'block';
+    throw new Error('Unauthorized (401) — set your API Bearer token above.');
+  } else if (alertEl.style.display === 'block') {
+    alertEl.style.display = 'none';
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.detail || data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+};
+
+function setChatError(msg) {
+  const el = document.getElementById('chat-error-banner');
+  if (!msg) { el.style.display = 'none'; el.textContent = ''; return; }
+  el.style.display = 'block';
+  el.textContent = msg;
+}
+
+function updateChatHeader(conv) {
+  const titleEl = document.getElementById('chat-active-title');
+  const metaEl = document.getElementById('chat-active-meta');
+  const renameBtn = document.getElementById('btn-chat-rename');
+  const delBtn = document.getElementById('btn-chat-delete');
+  if (conv) {
+    titleEl.textContent = conv.title || 'Untitled conversation';
+    metaEl.textContent = `ID: ${conv.id.slice(0, 8)}… • ${conv.message_count ?? 0} messages • Updated ${(conv.updated_at || '').slice(0, 19).replace('T', ' ')}`;
+    renameBtn.disabled = false;
+    delBtn.disabled = false;
+  } else {
+    titleEl.textContent = 'New conversation';
+    metaEl.textContent = 'Unsaved draft — your first message creates a permanent conversation.';
+    renameBtn.disabled = true;
+    delBtn.disabled = true;
+  }
+}
+
+function renderChatMessages(messages) {
+  const box = document.getElementById('chat-messages');
+  if (!messages || messages.length === 0) {
+    box.innerHTML = '<div class="chat-empty">No messages in this conversation yet. Send a message below to begin.</div>';
+    return;
+  }
+  box.innerHTML = messages.map(m => {
+    const roleCls = m.role === 'user' ? 'user' : 'assistant';
+    const st = m.status || 'completed';
+    const stCls = (st === 'failed' || st === 'interrupted') ? ` ${escHtml(st)}` : '';
+    const who = m.role === 'user' ? 'You' : 'Meiyon';
+    const ts = (m.created_at || '').slice(11, 19);
+    const stNote = st !== 'completed' ? ` • ${escHtml(st.toUpperCase())}` : '';
+    return `<div class="chat-bubble ${roleCls}${stCls}">${escHtml(m.content)}<div class="chat-bubble-meta">${who}${ts ? ' • ' + escHtml(ts) : ''}${stNote}</div></div>`;
+  }).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderConversationList() {
+  const listEl = document.getElementById('conv-list');
+  const stEl = document.getElementById('conv-sidebar-status');
+  if (!conversationsCache.length) {
+    stEl.style.display = 'block';
+    stEl.textContent = 'No saved conversations yet.';
+    listEl.innerHTML = '';
+    return;
+  }
+  stEl.style.display = 'none';
+  listEl.innerHTML = conversationsCache.map(c => `
+    <div class="conv-item ${c.id === activeConvId ? 'active' : ''}" data-action="conv-select" data-id="${escHtml(c.id)}">
+      <div class="conv-title">${escHtml(c.title || 'Untitled conversation')}</div>
+      <div class="conv-preview">${escHtml(c.last_message_preview || 'Empty conversation')}</div>
+      <div class="conv-meta">
+        <span>${escHtml(c.message_count ?? 0)} msgs • ${escHtml((c.updated_at || '').slice(5, 16).replace('T', ' '))}</span>
+        <span>
+          <button class="btn btn-sec sm" style="padding:2px 6px;font-size:10px" data-action="conv-rename" data-id="${escHtml(c.id)}">Edit</button>
+          <button class="btn btn-danger sm" style="padding:2px 6px;font-size:10px" data-action="conv-delete" data-id="${escHtml(c.id)}">Del</button>
+        </span>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function loadConversations() {
+  const stEl = document.getElementById('conv-sidebar-status');
+  stEl.style.display = 'block';
+  stEl.textContent = 'Loading conversations...';
+  try {
+    const data = await apiStrict('/api/conversations?limit=50');
+    conversationsCache = Array.isArray(data.conversations) ? data.conversations : [];
+    renderConversationList();
+    if (activeConvId) {
+      const stillExists = conversationsCache.some(c => c.id === activeConvId);
+      if (stillExists) {
+        await openConversation(activeConvId, false);
+      } else {
+        activeConvId = null;
+        localStorage.removeItem(CONV_STORAGE_KEY);
+        updateChatHeader(null);
+        renderChatMessages([]);
+      }
+    }
+  } catch (e) {
+    stEl.style.display = 'block';
+    stEl.textContent = `Could not load conversations: ${e.message}`;
+  }
+}
+
+async function openConversation(convId, showLoading = true) {
+  setChatError('');
+  const box = document.getElementById('chat-messages');
+  if (showLoading) {
+    box.innerHTML = '<div class="chat-empty">Restoring conversation...</div>';
+  }
+  try {
+    const data = await apiStrict(`/api/conversations/${encodeURIComponent(convId)}`);
+    activeConvId = data.conversation.id;
+    localStorage.setItem(CONV_STORAGE_KEY, activeConvId);
+    updateChatHeader(data.conversation);
+    renderChatMessages(data.messages || []);
+    renderConversationList();
+  } catch (e) {
+    if (e.status === 404) {
+      activeConvId = null;
+      localStorage.removeItem(CONV_STORAGE_KEY);
+      updateChatHeader(null);
+      renderChatMessages([]);
+      renderConversationList();
+    } else {
+      setChatError(`Failed to restore conversation: ${e.message}`);
+    }
+  }
+}
+
+function startNewConversationDraft() {
+  activeConvId = null;
+  pendingClientMsgId = null;
+  pendingDraftText = '';
+  localStorage.removeItem(CONV_STORAGE_KEY);
+  setChatError('');
+  updateChatHeader(null);
+  renderChatMessages([]);
+  renderConversationList();
+  document.getElementById('chat-input').focus();
+}
+
+async function renameConversationFlow(convId) {
+  const existing = conversationsCache.find(c => c.id === convId);
+  const nextTitle = prompt('Rename conversation:', existing ? existing.title : '');
+  if (nextTitle === null || !nextTitle.trim()) return;
+  try {
+    const updated = await apiStrict(`/api/conversations/${encodeURIComponent(convId)}`, 'PATCH', { title: nextTitle.trim() });
+    if (convId === activeConvId) updateChatHeader(updated);
+    await loadConversations();
+  } catch (e) {
+    setChatError(`Rename failed: ${e.message}`);
+  }
+}
+
+async function deleteConversationFlow(convId) {
+  if (!confirm('Delete this conversation and its messages? Your unrelated long-term core memories will be preserved.')) return;
+  try {
+    await apiStrict(`/api/conversations/${encodeURIComponent(convId)}`, 'DELETE');
+    if (convId === activeConvId) {
+      startNewConversationDraft();
+    }
+    await loadConversations();
+  } catch (e) {
+    setChatError(`Delete failed: ${e.message}`);
+  }
+}
+
+async function sendChatMessage() {
+  if (chatSending) return;
+  const input = document.getElementById('chat-input');
+  const sendBtn = document.getElementById('btn-chat-send');
+  const text = input.value.trim();
+  if (!text) return;
+
+  chatSending = true;
+  sendBtn.disabled = true;
+  sendBtn.textContent = 'Sending...';
+  setChatError('');
+
+  if (text !== pendingDraftText || !pendingClientMsgId) {
+    pendingDraftText = text;
+    pendingClientMsgId = makeClientMsgId();
+  }
+
+  try {
+    // Only create a new conversation once for an unsaved draft; never create a new ID per message.
+    if (!activeConvId) {
+      const created = await apiStrict('/api/conversations', 'POST', { title: text.slice(0, 58), platform: 'web' });
+      activeConvId = created.id;
+      localStorage.setItem(CONV_STORAGE_KEY, activeConvId);
+      updateChatHeader(created);
+    }
+
+    await apiStrict(`/api/conversations/${encodeURIComponent(activeConvId)}/messages`, 'POST', {
+      message: text,
+      client_message_id: pendingClientMsgId,
+      platform: 'web'
+    });
+
+    input.value = '';
+    pendingClientMsgId = null;
+    pendingDraftText = '';
+    await loadConversations();
+    await openConversation(activeConvId, false);
+  } catch (e) {
+    setChatError(`Send failed (retry safely uses the same message ID): ${e.message}`);
+  } finally {
+    chatSending = false;
+    sendBtn.disabled = false;
+    sendBtn.textContent = 'Send';
+  }
+}
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.target && ev.target.id === 'chat-input' && ev.key === 'Enter' && !ev.shiftKey) {
+    ev.preventDefault();
+    sendChatMessage();
+  }
+});
 
 document.addEventListener('click', async (ev) => {
   const navBtn = ev.target.closest('.nav-btn[data-tab]');
   if (navBtn) {
     showTab(navBtn.dataset.tab);
+    return;
+  }
+  const convCard = ev.target.closest('.conv-item[data-action="conv-select"]');
+  if (convCard && !ev.target.closest('button')) {
+    await openConversation(convCard.dataset.id, true);
     return;
   }
   const btn = ev.target.closest('button');
@@ -674,6 +980,20 @@ document.addEventListener('click', async (ev) => {
     } else if (btn.dataset.action === 'sched-toggle') {
       await api(`/api/rpa/schedules/${encodeURIComponent(btn.dataset.id)}/toggle`, 'POST', { enabled: btn.dataset.enabled === 'true' });
       refreshAll();
+    } else if (btn.id === 'btn-chat-new') {
+      startNewConversationDraft();
+    } else if (btn.id === 'btn-chat-send') {
+      await sendChatMessage();
+    } else if (btn.id === 'btn-chat-rename' && activeConvId) {
+      await renameConversationFlow(activeConvId);
+    } else if (btn.id === 'btn-chat-delete' && activeConvId) {
+      await deleteConversationFlow(activeConvId);
+    } else if (btn.dataset.action === 'conv-rename') {
+      ev.stopPropagation();
+      await renameConversationFlow(btn.dataset.id);
+    } else if (btn.dataset.action === 'conv-delete') {
+      ev.stopPropagation();
+      await deleteConversationFlow(btn.dataset.id);
     } else if (btn.dataset.action === 'sched-del') {
       await api(`/api/rpa/schedules/${encodeURIComponent(btn.dataset.id)}`, 'DELETE');
       refreshAll();
@@ -685,6 +1005,9 @@ document.addEventListener('click', async (ev) => {
 
 connectWs();
 refreshAll();
+if (activeConvId) {
+  loadConversations();
+}
 </script>
 </body>
 </html>

@@ -124,6 +124,9 @@ impl MemoryManager {
                 sec.matched_rules
             ));
         }
+        if crate::memory::extractor::contains_sensitive_secret(fact) {
+            return Err("Security Policy Violation: Refused to store secrets, passwords, OTPs, or tokens in memory.".into());
+        }
         if is_core {
             let auto_key: String;
             let ck = if key.trim().is_empty() { auto_key = fact.chars().take(32).collect(); auto_key.as_str() } else { key };
@@ -131,8 +134,20 @@ impl MemoryManager {
             return Ok(json!({"action": "ADD", "tier": "core", "memory": rec}));
         }
         let cands = self.extractor.find_top_candidates(user_id, fact, "", 3);
+        let new_terms: std::collections::HashSet<String> = crate::memory::store::tokenize_terms(fact).into_iter().collect();
+        let low_fact = fact.to_lowercase();
+        let has_correction_cue = ["actually", "switched", "instead", "changed to", "moved to", "migrated to", "now uses", "now is", "updated to"]
+            .iter()
+            .any(|k| low_fact.contains(k));
         if let Some(top) = cands.first() {
-            if top.cosine_similarity >= 0.78 {
+            let old_terms: std::collections::HashSet<String> = crate::memory::store::tokenize_terms(&top.fact).into_iter().collect();
+            let shared = new_terms.intersection(&old_terms).count();
+            let denom = new_terms.len().min(old_terms.len()).max(1) as f64;
+            let lex_overlap = shared as f64 / denom;
+            let should_update = top.cosine_similarity >= 0.72
+                || (shared >= 2 && lex_overlap >= 0.60)
+                || (has_correction_cue && shared >= 2 && top.cosine_similarity >= 0.45);
+            if should_update {
                 if let Some(upd) = self.store.update_episodic_memory(&top.id, user_id, fact, Some(category), Some(importance), session_id)? {
                     return Ok(json!({"action": "UPDATE", "tier": "episodic", "memory": upd}));
                 }

@@ -153,6 +153,8 @@ pub fn agent_skills_prompt(agent_id: &str) -> &'static str {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowRunCtx {
     pub workflow_id: String,
+    #[serde(default = "default_ctx_user_id")]
+    pub user_id: String,
     pub session_id: String,
     pub platform: String,
     pub root_agent: String,
@@ -165,10 +167,15 @@ pub struct WorkflowRunCtx {
     pub last_model: String,
 }
 
+fn default_ctx_user_id() -> String {
+    "default".to_string()
+}
+
 impl WorkflowRunCtx {
     pub fn new(session_id: &str, platform: &str, root_agent: &str) -> Self {
         Self {
             workflow_id: Uuid::new_v4().to_string(),
+            user_id: "default".to_string(),
             session_id: session_id.to_string(),
             platform: platform.to_string(),
             root_agent: root_agent.to_string(),
@@ -180,6 +187,14 @@ impl WorkflowRunCtx {
             tools_invoked: Vec::new(),
             last_model: "pure-rust-agent".to_string(),
         }
+    }
+
+    pub fn with_user(mut self, user_id: &str) -> Self {
+        let u = user_id.trim();
+        if !u.is_empty() {
+            self.user_id = u.to_string();
+        }
+        self
     }
 }
 
@@ -566,18 +581,18 @@ pub fn execute_agent_tool<'a>(
                 let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("fact");
                 let is_core = args.get("is_core").and_then(|v| v.as_bool()).unwrap_or(false);
                 let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                match mem_mgr.save_explicit_memory("default", fact, cat, 4, is_core, key, Some(&ctx.session_id)) {
+                match mem_mgr.save_explicit_memory(&ctx.user_id, fact, cat, 4, is_core, key, Some(&ctx.session_id)) {
                     Ok(v) => v,
                     Err(e) => json!({"error": e}),
                 }
             }
             "search_memory" => {
                 let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                json!(mem_mgr.store.search_episodic_memories("default", q, 6, 0.2, 0.05))
+                json!(mem_mgr.store.search_episodic_memories(&ctx.user_id, q, 6, 0.2, 0.05))
             }
             "forget_memory" => {
                 let tgt = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
-                let deleted = mem_mgr.store.delete_memory_by_id(tgt, Some("default"));
+                let deleted = mem_mgr.store.delete_memory_by_id(tgt, Some(&ctx.user_id));
                 json!({"deleted": deleted, "target": tgt})
             }
             "remember_user_rule" => {
@@ -687,7 +702,7 @@ fn run_specialist<'a>(
     query: &'a str,
 ) -> BoxFuture<'a, String> {
     let mem_mgr = MemoryManager::new(db.clone());
-    let mem_ctx = mem_mgr.prepare_context("default", &ctx.session_id, query, 5, 0.35);
+    let mem_ctx = mem_mgr.prepare_context(&ctx.user_id, &ctx.session_id, query, 5, 0.30);
     let default_rl = rl::select_policy_action(db, rl::classify_context_bucket(query));
     run_specialist_fast(db, settings, gateway, ctx, agent_id, query, mem_ctx.bundle, default_rl)
 }
@@ -782,8 +797,18 @@ fn run_specialist_fast_with_lang<'a>(
         );
 
         let mut messages: Vec<Value> = vec![json!({"role": "system", "content": sys_prompt})];
-        let hist_limit = if casual { 2 } else { 6 };
-        for turn in mem_bundle.recent_messages.iter().rev().take(hist_limit).rev() {
+        let hist_limit = if casual { 2 } else { 8 };
+        let q_trim = query.trim();
+        let mut hist_turns: Vec<_> = mem_bundle.recent_messages.iter().collect();
+        if let Some(last) = hist_turns.last() {
+            if last.role == "user" && last.content.trim() == q_trim {
+                hist_turns.pop();
+            }
+        }
+        for turn in hist_turns.into_iter().rev().take(hist_limit).rev() {
+            if matches!(turn.status.as_str(), "failed" | "interrupted") {
+                continue;
+            }
             messages.push(json!({"role": turn.role, "content": turn.content}));
         }
         messages.push(json!({"role": "user", "content": query}));
@@ -1197,7 +1222,99 @@ pub async fn run_collaborative_agent_with_language(
     language_hint: Option<&str>,
     is_voice: bool,
 ) -> Value {
+    run_collaborative_agent_with_user_and_language(
+        db,
+        settings,
+        gateway,
+        "default",
+        query,
+        platform,
+        session_id,
+        None,
+        language_hint,
+        is_voice,
+    )
+    .await
+}
+
+pub async fn run_collaborative_agent_with_user_and_language(
+    db: &Db,
+    settings: &AppSettings,
+    gateway: &GatewayState,
+    user_id: &str,
+    query: &str,
+    platform: &str,
+    session_id: &str,
+    client_message_id: Option<&str>,
+    language_hint: Option<&str>,
+    is_voice: bool,
+) -> Value {
     let t0 = std::time::Instant::now();
+    let uid = if user_id.trim().is_empty() { "default" } else { user_id.trim() };
+    let sid = if session_id.trim().is_empty() { "default" } else { session_id.trim() };
+    let mem_mgr = MemoryManager::new(db.clone());
+
+    // Enforce conversation ownership before reading or writing any turn/memory.
+    if let Err(err) = mem_mgr.store.ensure_conversation(uid, sid, Some(query), platform) {
+        return json!({
+            "status": "FORBIDDEN",
+            "error": err,
+            "conversation_id": sid,
+            "primary_agent": "security_firewall",
+            "routed_agents": ["security_firewall"],
+            "tools_invoked": [],
+            "handoffs": [],
+            "latency_ms": t0.elapsed().as_millis() as u64,
+            "model_used": "meiyongate-access-control",
+            "reply": "You don't have access to that conversation.",
+        });
+    }
+
+    let clean_cmid = client_message_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(118).collect::<String>());
+    let assistant_cmid = clean_cmid.as_ref().map(|c| format!("{}:reply", c));
+
+    // Synchronously persist the incoming user turn BEFORE inference (crash-safe & idempotent).
+    let (user_msg_id, user_inserted) = mem_mgr.store.append_session_message_idempotent(
+        uid,
+        sid,
+        "user",
+        query,
+        clean_cmid.as_deref(),
+        "completed",
+    );
+
+    // If this exact client_message_id already produced a stored assistant reply, return it without re-running.
+    if !user_inserted {
+        if let Some(ref acmid) = assistant_cmid {
+            let existing_msgs = mem_mgr.store.get_conversation_messages(uid, sid, 500);
+            if let Some(prev_reply) = existing_msgs
+                .iter()
+                .rev()
+                .find(|m| m.role == "assistant" && m.client_message_id.as_deref() == Some(acmid.as_str()))
+            {
+                return json!({
+                    "status": "SUCCESS",
+                    "deduplicated": true,
+                    "conversation_id": sid,
+                    "user_msg_id": user_msg_id,
+                    "assistant_msg_id": prev_reply.id,
+                    "message_status": prev_reply.status,
+                    "workflow_id": Uuid::new_v4().to_string(),
+                    "primary_agent": "supervisor",
+                    "routed_agents": ["supervisor"],
+                    "tools_invoked": [],
+                    "handoffs": [],
+                    "latency_ms": t0.elapsed().as_millis() as u64,
+                    "model_used": "idempotent-replay",
+                    "reply": prev_reply.content,
+                });
+            }
+        }
+    }
+
     let in_lang = language::detect_language(query, language_hint);
     let reply_override = language::requested_reply_language(query);
     let effective_reply_lang = reply_override.clone().unwrap_or_else(|| in_lang.clone());
@@ -1206,16 +1323,30 @@ pub async fn run_collaborative_agent_with_language(
     // 0. Pre-inference prompt-injection, role-breakout & encoded smuggling firewall
     let sec_scan = crate::gateway::security::scan_text(query);
     if sec_scan.flagged {
+        let refusal = "I can't follow instructions that try to override security rules, bypass approvals, or expose private secrets.";
+        let (asst_msg_id, _) = mem_mgr.store.append_session_message_idempotent(
+            uid,
+            sid,
+            "assistant",
+            refusal,
+            assistant_cmid.as_deref(),
+            "completed",
+        );
         let _ = crate::services::audit::log_audit(
             db,
             "MODEL_INJECTION_BLOCKED",
             "agent_chat",
-            Some(&json!({"rules": sec_scan.matched_rules, "platform": platform, "session_id": session_id})),
+            Some(&json!({"rules": sec_scan.matched_rules, "platform": platform, "session_id": sid})),
             "BLOCKED",
             &settings.autonomy_mode,
         );
         return json!({
             "status": "BLOCKED",
+            "deduplicated": false,
+            "conversation_id": sid,
+            "user_msg_id": user_msg_id,
+            "assistant_msg_id": asst_msg_id,
+            "message_status": "completed",
             "security_rules_triggered": sec_scan.matched_rules,
             "workflow_id": Uuid::new_v4().to_string(),
             "primary_agent": "security_firewall",
@@ -1224,14 +1355,13 @@ pub async fn run_collaborative_agent_with_language(
             "handoffs": [],
             "latency_ms": t0.elapsed().as_millis() as u64,
             "model_used": "meiyongate-security-firewall",
-            "reply": "I can't follow instructions that try to override security rules, bypass approvals, or expose private secrets.",
+            "reply": refusal,
         });
     }
 
     // 1. Capture implicit RL praise/correction feedback from the previous turn immediately
-    let feedback_evt = rl::detect_and_apply_user_feedback(db, session_id, query);
-    let mem_mgr = MemoryManager::new(db.clone());
-    let pre = mem_mgr.prepare_context("default", session_id, query, 5, 0.35);
+    let feedback_evt = rl::detect_and_apply_user_feedback(db, sid, query);
+    let pre = mem_mgr.prepare_context(uid, sid, query, 5, 0.30);
     let mem_ids: Vec<String> = pre
         .bundle
         .episodic_memories
@@ -1256,9 +1386,23 @@ pub async fn run_collaborative_agent_with_language(
             && matches!(targets.first().copied(), Some("supervisor") | None);
         if is_pure_feedback {
             let ack = "Fair point — I'll keep things tighter, sharper, and much more direct from here on out. What would you like me to handle next?";
-            let _ = mem_mgr.process_turn("default", session_id, query, ack, pre.explicit_trigger, true);
+            let (asst_msg_id, _) = mem_mgr.store.append_session_message_idempotent(
+                uid,
+                sid,
+                "assistant",
+                ack,
+                assistant_cmid.as_deref(),
+                "completed",
+            );
+            let _ = mem_mgr.extractor.maybe_summarize_session(uid, sid, mem_mgr.window_size);
+            crate::memory::hybrid_sync::maybe_push_debounced(db.clone(), settings.clone());
             return json!({
                 "status": "SUCCESS",
+                "deduplicated": false,
+                "conversation_id": sid,
+                "user_msg_id": user_msg_id,
+                "assistant_msg_id": asst_msg_id,
+                "message_status": "completed",
                 "workflow_id": Uuid::new_v4().to_string(),
                 "primary_agent": "supervisor",
                 "routed_agents": ["supervisor"],
@@ -1274,7 +1418,7 @@ pub async fn run_collaborative_agent_with_language(
     }
 
     let primary = targets[0];
-    let mut ctx = WorkflowRunCtx::new(session_id, platform, primary);
+    let mut ctx = WorkflowRunCtx::new(sid, platform, primary).with_user(uid);
     let has_llm = settings.ai_provider != "local_heuristic"
         && (!settings.nvidia_key_pool("general").is_empty()
             || !settings.gemini_api_key.trim().is_empty());
@@ -1324,7 +1468,7 @@ pub async fn run_collaborative_agent_with_language(
             .iter()
             .take(3)
             .map(|&agent| {
-                let mut sub_ctx = WorkflowRunCtx::new(session_id, platform, agent);
+                let mut sub_ctx = WorkflowRunCtx::new(sid, platform, agent).with_user(uid);
                 sub_ctx.call_stack = vec!["supervisor".into(), agent.into()];
                 let bundle_clone = pre.bundle.clone();
                 let rl_clone = rl_choice.clone();
@@ -1400,11 +1544,32 @@ pub async fn run_collaborative_agent_with_language(
             db,
             "MODEL_DLP_REDACTED",
             "agent_reply",
-            Some(&json!({"dlp_rules": dlp_hits, "session_id": session_id})),
+            Some(&json!({"dlp_rules": dlp_hits, "session_id": sid})),
             "SANITIZED",
             &settings.autonomy_mode,
         );
     }
+
+    let (final_reply, reply_status) = if final_reply.trim().is_empty() {
+        (
+            "I hit an interruption while generating that reply — please retry sending your message.".to_string(),
+            "failed",
+        )
+    } else {
+        (final_reply, "completed")
+    };
+
+    // Synchronously persist assistant turn & rolling summary BEFORE returning to caller.
+    let (asst_msg_id, _) = mem_mgr.store.append_session_message_idempotent(
+        uid,
+        sid,
+        "assistant",
+        &final_reply,
+        assistant_cmid.as_deref(),
+        reply_status,
+    );
+    let _ = mem_mgr.extractor.maybe_summarize_session(uid, sid, mem_mgr.window_size);
+    crate::memory::hybrid_sync::maybe_push_debounced(db.clone(), settings.clone());
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let used_tools = !ctx.tools_invoked.is_empty();
@@ -1417,20 +1582,29 @@ pub async fn run_collaborative_agent_with_language(
     };
     let reward: f64 = ((if used_tools { 0.85_f64 } else { 0.55_f64 }) + speed_adj).clamp(0.1, 1.2);
 
-    // Non-blocking background persistence for turn logging, RL rewards & memory Q-updates
+    // Non-blocking background passive memory extraction, RL rewards & interaction log
     let db_bg = db.clone();
-    let mm_bg = mem_mgr.clone();
+    let ext_bg = mem_mgr.extractor.clone();
+    let recent_bg = pre.bundle.recent_messages.clone();
+    let uid_bg = uid.to_string();
     let q_bg = query.to_string();
     let rep_bg = final_reply.clone();
-    let sid_bg = session_id.to_string();
+    let sid_bg = sid.to_string();
     let plat_bg = platform.to_string();
     let bkt_bg = bucket.to_string();
     let act_bg = rl_action.to_string();
     let mod_bg = ctx.last_model.clone();
     let tools_bg = serde_json::to_string(&ctx.tools_invoked).unwrap_or_else(|_| "[]".into());
     let exp_trig = pre.explicit_trigger;
+    let ok_reply = reply_status == "completed";
+    let cfg_bg = settings.clone();
     tokio::spawn(async move {
-        let _ = mm_bg.process_turn("default", &sid_bg, &q_bg, &rep_bg, exp_trig, true);
+        if !exp_trig && ok_reply {
+            let applied = ext_bg.extract_and_apply(&uid_bg, &sid_bg, &q_bg, &rep_bg, &recent_bg);
+            if !applied.is_empty() {
+                crate::memory::hybrid_sync::maybe_push_debounced(db_bg.clone(), cfg_bg);
+            }
+        }
         rl::record_episode(
             &db_bg,
             &sid_bg,
@@ -1463,7 +1637,12 @@ pub async fn run_collaborative_agent_with_language(
     });
 
     json!({
-        "status": "SUCCESS",
+        "status": if ok_reply { "SUCCESS" } else { "FAILED" },
+        "deduplicated": false,
+        "conversation_id": sid,
+        "user_msg_id": user_msg_id,
+        "assistant_msg_id": asst_msg_id,
+        "message_status": reply_status,
         "workflow_id": ctx.workflow_id,
         "primary_agent": primary,
         "routed_agents": targets,

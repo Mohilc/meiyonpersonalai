@@ -172,13 +172,34 @@ pub struct SessionSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationRecord {
+    pub id: String,
+    pub user_id: String,
+    pub title: String,
+    pub platform: String,
+    pub is_archived: bool,
+    pub message_count: i64,
+    pub last_message_preview: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionTurn {
     pub id: i64,
     pub session_id: String,
     pub user_id: String,
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub client_message_id: Option<String>,
+    #[serde(default = "default_turn_status")]
+    pub status: String,
     pub created_at: String,
+}
+
+fn default_turn_status() -> String {
+    "completed".to_string()
 }
 
 #[derive(Clone)]
@@ -500,22 +521,349 @@ impl MemoryStore {
         scored
     }
 
+    fn derive_title(raw: &str) -> String {
+        let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed = single.trim();
+        if trimmed.is_empty() {
+            return "New conversation".to_string();
+        }
+        let clipped: String = trimmed.chars().take(58).collect();
+        if trimmed.chars().count() > 58 {
+            format!("{}…", clipped.trim_end())
+        } else {
+            clipped
+        }
+    }
+
+    pub fn create_conversation(
+        &self,
+        user_id: &str,
+        title: Option<&str>,
+        platform: &str,
+    ) -> Result<ConversationRecord, String> {
+        let uid = Self::clean_uid(user_id);
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let clean_title = title
+            .map(Self::derive_title)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "New conversation".to_string());
+        let clean_plat = if platform.trim().is_empty() { "web" } else { platform.trim() };
+        let conn = self.db.open().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO conversations (id, user_id, title, platform, is_archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5);",
+            params![id, uid, clean_title, clean_plat, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(ConversationRecord {
+            id,
+            user_id: uid,
+            title: clean_title,
+            platform: clean_plat.to_string(),
+            is_archived: false,
+            message_count: 0,
+            last_message_preview: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn ensure_conversation(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        title_hint: Option<&str>,
+        platform: &str,
+    ) -> Result<ConversationRecord, String> {
+        let uid = Self::clean_uid(user_id);
+        let cid = Self::clean_sid(conv_id);
+        let now = Utc::now().to_rfc3339();
+        let clean_plat = if platform.trim().is_empty() { "api" } else { platform.trim() };
+        let conn = self.db.open().map_err(|e| e.to_string())?;
+
+        // Refuse hijacking an existing conversation ID owned by a different user
+        if let Some(existing_owner) = conn
+            .query_row("SELECT user_id FROM conversations WHERE id = ?1;", params![cid], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            if existing_owner != uid {
+                return Err("Forbidden: conversation belongs to another user.".into());
+            }
+            if let Some(hint) = title_hint {
+                let derived = Self::derive_title(hint);
+                let _ = conn.execute(
+                    "UPDATE conversations SET title = ?1, updated_at = ?2
+                     WHERE id = ?3 AND user_id = ?4 AND title IN ('New conversation', 'Restored conversation');",
+                    params![derived, now, cid, uid],
+                );
+            }
+        } else {
+            let init_title = title_hint
+                .map(Self::derive_title)
+                .unwrap_or_else(|| "New conversation".to_string());
+            conn.execute(
+                "INSERT INTO conversations (id, user_id, title, platform, is_archived, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5);",
+                params![cid, uid, init_title, clean_plat, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.get_conversation(&uid, &cid)?
+            .ok_or_else(|| "Conversation lookup failed.".into())
+    }
+
+    pub fn get_conversation(&self, user_id: &str, conv_id: &str) -> Result<Option<ConversationRecord>, String> {
+        let uid = Self::clean_uid(user_id);
+        let cid = conv_id.trim();
+        let conn = self.db.open().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT c.id, c.user_id, c.title, c.platform, c.is_archived, c.created_at, c.updated_at,
+                    (SELECT COUNT(*) FROM session_turns t WHERE t.user_id = c.user_id AND t.session_id = c.id),
+                    COALESCE((SELECT t.content FROM session_turns t WHERE t.user_id = c.user_id AND t.session_id = c.id ORDER BY t.id DESC LIMIT 1), '')
+             FROM conversations c
+             WHERE c.id = ?1 AND c.user_id = ?2;",
+            params![cid, uid],
+            |r| {
+                let preview_raw: String = r.get(8)?;
+                let preview: String = preview_raw.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+                Ok(ConversationRecord {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    title: r.get(2)?,
+                    platform: r.get(3)?,
+                    is_archived: r.get::<_, i64>(4)? != 0,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    message_count: r.get(7)?,
+                    last_message_preview: preview,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_conversations(&self, user_id: &str, include_archived: bool, limit: usize) -> Vec<ConversationRecord> {
+        let uid = Self::clean_uid(user_id);
+        let lim = limit.clamp(1, 200) as i64;
+        let Ok(conn) = self.db.open() else { return Vec::new(); };
+        let sql = if include_archived {
+            "SELECT c.id, c.user_id, c.title, c.platform, c.is_archived, c.created_at, c.updated_at,
+                    (SELECT COUNT(*) FROM session_turns t WHERE t.user_id = c.user_id AND t.session_id = c.id),
+                    COALESCE((SELECT t.content FROM session_turns t WHERE t.user_id = c.user_id AND t.session_id = c.id ORDER BY t.id DESC LIMIT 1), '')
+             FROM conversations c
+             WHERE c.user_id = ?1
+             ORDER BY c.updated_at DESC
+             LIMIT ?2;"
+        } else {
+            "SELECT c.id, c.user_id, c.title, c.platform, c.is_archived, c.created_at, c.updated_at,
+                    (SELECT COUNT(*) FROM session_turns t WHERE t.user_id = c.user_id AND t.session_id = c.id),
+                    COALESCE((SELECT t.content FROM session_turns t WHERE t.user_id = c.user_id AND t.session_id = c.id ORDER BY t.id DESC LIMIT 1), '')
+             FROM conversations c
+             WHERE c.user_id = ?1 AND c.is_archived = 0
+             ORDER BY c.updated_at DESC
+             LIMIT ?2;"
+        };
+        let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new(); };
+        let Ok(rows) = stmt.query_map(params![uid, lim], |r| {
+            let preview_raw: String = r.get(8)?;
+            let preview: String = preview_raw.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+            Ok(ConversationRecord {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                title: r.get(2)?,
+                platform: r.get(3)?,
+                is_archived: r.get::<_, i64>(4)? != 0,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+                message_count: r.get(7)?,
+                last_message_preview: preview,
+            })
+        }) else { return Vec::new(); };
+        rows.filter_map(|x| x.ok()).collect()
+    }
+
+    pub fn rename_conversation(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        new_title: Option<&str>,
+        is_archived: Option<bool>,
+    ) -> Result<Option<ConversationRecord>, String> {
+        let uid = Self::clean_uid(user_id);
+        let cid = conv_id.trim();
+        let Some(existing) = self.get_conversation(&uid, cid)? else {
+            return Ok(None);
+        };
+        let final_title = new_title
+            .map(Self::derive_title)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(existing.title);
+        let final_arch = is_archived.unwrap_or(existing.is_archived);
+        let now = Utc::now().to_rfc3339();
+        let conn = self.db.open().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE conversations SET title = ?1, is_archived = ?2, updated_at = ?3 WHERE id = ?4 AND user_id = ?5;",
+            params![final_title, if final_arch { 1 } else { 0 }, now, cid, uid],
+        )
+        .map_err(|e| e.to_string())?;
+        self.get_conversation(&uid, cid)
+    }
+
+    /// Deletes a conversation, its turns, and its summary inside a single SQLite transaction.
+    /// Never deletes `core_memories` or unrelated `episodic_memories`.
+    pub fn delete_conversation(&self, user_id: &str, conv_id: &str) -> Result<bool, String> {
+        let uid = Self::clean_uid(user_id);
+        let cid = conv_id.trim();
+        let mut conn = self.db.open().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM conversations WHERE id = ?1 AND user_id = ?2;",
+                params![cid, uid],
+            )
+            .map_err(|e| e.to_string())?;
+        if deleted == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM session_turns WHERE session_id = ?1 AND user_id = ?2;",
+            params![cid, uid],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM session_summaries WHERE session_id = ?1 AND user_id = ?2;",
+            params![cid, uid],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     pub fn append_session_message(&self, user_id: &str, session_id: &str, role: &str, content: &str) -> i64 {
+        self.append_session_message_idempotent(user_id, session_id, role, content, None, "completed").0
+    }
+
+    /// Idempotent message insert returning `(row_id, was_inserted)`.
+    /// Also guarantees the parent `conversations` row exists and bumps `updated_at`.
+    pub fn append_session_message_idempotent(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        client_message_id: Option<&str>,
+        status: &str,
+    ) -> (i64, bool) {
         let uid = Self::clean_uid(user_id);
         let sid = Self::clean_sid(session_id);
         let clean_role = if matches!(role, "user" | "assistant" | "system") { role } else { "user" };
+        let clean_status = if matches!(status, "pending" | "completed" | "failed" | "interrupted") { status } else { "completed" };
         let clean_txt = content.trim();
-        if clean_txt.is_empty() { return 0; }
-        let now = Utc::now().to_rfc3339();
-        let Ok(conn) = self.db.open() else { return 0; };
-        if conn.execute(
-            "INSERT INTO session_turns (session_id, user_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
-            params![sid, uid, clean_role, clean_txt, now],
-        ).is_ok() {
-            conn.last_insert_rowid()
-        } else {
-            0
+        if clean_txt.is_empty() {
+            return (0, false);
         }
+        let cid_opt = client_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(128).collect::<String>());
+        let now = Utc::now().to_rfc3339();
+        let Ok(mut conn) = self.db.open() else { return (0, false); };
+        let Ok(tx) = conn.transaction() else { return (0, false); };
+
+        // Ensure parent conversation exists and belongs to `uid`
+        let existing_owner: Option<String> = tx
+            .query_row("SELECT user_id FROM conversations WHERE id = ?1;", params![sid], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(owner) = existing_owner {
+            if owner != uid {
+                return (0, false);
+            }
+        } else {
+            let init_title = if clean_role == "user" {
+                Self::derive_title(clean_txt)
+            } else {
+                "New conversation".to_string()
+            };
+            let _ = tx.execute(
+                "INSERT INTO conversations (id, user_id, title, platform, is_archived, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'api', 0, ?4, ?4);",
+                params![sid, uid, init_title, now],
+            );
+        }
+
+        if let Some(ref cmid) = cid_opt {
+            if let Ok(Some(existing_id)) = tx
+                .query_row(
+                    "SELECT id FROM session_turns WHERE user_id = ?1 AND session_id = ?2 AND role = ?3 AND client_message_id = ?4;",
+                    params![uid, sid, clean_role, cmid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+            {
+                let _ = tx.commit();
+                return (existing_id, false);
+            }
+        }
+
+        let inserted = tx.execute(
+            "INSERT INTO session_turns (session_id, user_id, role, content, client_message_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            params![sid, uid, clean_role, clean_txt, cid_opt, clean_status, now],
+        );
+        if inserted.is_err() {
+            return (0, false);
+        }
+        let msg_id = tx.last_insert_rowid();
+        if clean_role == "user" {
+            let auto_title = Self::derive_title(clean_txt);
+            let _ = tx.execute(
+                "UPDATE conversations SET title = CASE WHEN title IN ('New conversation', 'Restored conversation') THEN ?1 ELSE title END, updated_at = ?2 WHERE id = ?3 AND user_id = ?4;",
+                params![auto_title, now, sid, uid],
+            );
+        } else {
+            let _ = tx.execute(
+                "UPDATE conversations SET updated_at = ?1 WHERE id = ?2 AND user_id = ?3;",
+                params![now, sid, uid],
+            );
+        }
+        if tx.commit().is_ok() {
+            (msg_id, true)
+        } else {
+            (0, false)
+        }
+    }
+
+    pub fn update_message_status(&self, user_id: &str, msg_id: i64, status: &str) {
+        if msg_id <= 0 || !matches!(status, "pending" | "completed" | "failed" | "interrupted") {
+            return;
+        }
+        let uid = Self::clean_uid(user_id);
+        if let Ok(conn) = self.db.open() {
+            let _ = conn.execute(
+                "UPDATE session_turns SET status = ?1 WHERE id = ?2 AND user_id = ?3;",
+                params![status, msg_id, uid],
+            );
+        }
+    }
+
+    pub fn get_conversation_messages(&self, user_id: &str, conv_id: &str, limit: usize) -> Vec<SessionTurn> {
+        let uid = Self::clean_uid(user_id);
+        let sid = Self::clean_sid(conv_id);
+        let lim = limit.clamp(1, 500) as i64;
+        let Ok(conn) = self.db.open() else { return Vec::new(); };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, session_id, user_id, role, content, client_message_id, status, created_at
+             FROM session_turns WHERE user_id = ?1 AND session_id = ?2 ORDER BY id ASC LIMIT ?3;"
+        ) else { return Vec::new(); };
+        let Ok(rows) = stmt.query_map(params![uid, sid, lim], map_turn_row) else { return Vec::new(); };
+        rows.filter_map(|x| x.ok()).collect()
     }
 
     pub fn get_recent_session_messages(&self, user_id: &str, session_id: &str, limit: usize) -> Vec<SessionTurn> {
@@ -523,22 +871,63 @@ impl MemoryStore {
         let sid = Self::clean_sid(session_id);
         let Ok(conn) = self.db.open() else { return Vec::new(); };
         let Ok(mut stmt) = conn.prepare(
-            "SELECT id, session_id, user_id, role, content, created_at
+            "SELECT id, session_id, user_id, role, content, client_message_id, status, created_at
              FROM session_turns WHERE user_id = ?1 AND session_id = ?2 ORDER BY id DESC LIMIT ?3;"
         ) else { return Vec::new(); };
-        let Ok(rows) = stmt.query_map(params![uid, sid, limit.max(1) as i64], |r| {
-            Ok(SessionTurn {
-                id: r.get(0)?,
-                session_id: r.get(1)?,
-                user_id: r.get(2)?,
-                role: r.get(3)?,
-                content: r.get(4)?,
-                created_at: r.get(5)?,
-            })
-        }) else { return Vec::new(); };
+        let Ok(rows) = stmt.query_map(params![uid, sid, limit.max(1) as i64], map_turn_row) else { return Vec::new(); };
         let mut items: Vec<SessionTurn> = rows.filter_map(|x| x.ok()).collect();
         items.reverse();
         items
+    }
+
+    /// Retrieves relevant summaries from OTHER conversations belonging to the same user.
+    pub fn search_other_session_summaries(
+        &self,
+        user_id: &str,
+        current_session_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Vec<SessionSummary> {
+        let uid = Self::clean_uid(user_id);
+        let cur_sid = Self::clean_sid(current_session_id);
+        let Ok(conn) = self.db.open() else { return Vec::new(); };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT session_id, user_id, summary, last_summarized_msg_id, updated_at
+             FROM session_summaries
+             WHERE user_id = ?1 AND session_id != ?2 AND TRIM(summary) != ''
+             ORDER BY updated_at DESC
+             LIMIT 30;"
+        ) else { return Vec::new(); };
+        let Ok(rows) = stmt.query_map(params![uid, cur_sid], |r| {
+            Ok(SessionSummary {
+                session_id: r.get(0)?,
+                user_id: r.get(1)?,
+                summary: r.get(2)?,
+                last_summarized_msg_id: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        }) else { return Vec::new(); };
+
+        let q_vec = embed_text(query);
+        let q_terms: HashSet<String> = tokenize_terms(query).into_iter().collect();
+        let mut ranked: Vec<(f64, SessionSummary)> = rows
+            .filter_map(|x| x.ok())
+            .filter_map(|s| {
+                let s_vec = embed_text(&s.summary);
+                let cos = cosine_similarity(&q_vec, &s_vec) as f64;
+                let s_terms: HashSet<String> = tokenize_terms(&s.summary).into_iter().collect();
+                let lex = if q_terms.is_empty() {
+                    0.0
+                } else {
+                    q_terms.intersection(&s_terms).count() as f64 / q_terms.len().max(1) as f64
+                };
+                let rec = recency_decay(&s.updated_at, 14.0);
+                let score = 0.55 * cos + 0.25 * lex + 0.20 * rec;
+                (cos >= 0.12 || lex >= 0.25 || score >= 0.25).then_some((score, s))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked.into_iter().take(limit.clamp(1, 5)).map(|(_, s)| s).collect()
     }
 
     pub fn get_session_messages_to_summarize(
@@ -552,19 +941,10 @@ impl MemoryStore {
         let sum_rec = self.get_session_summary(&uid, &sid);
         let Ok(conn) = self.db.open() else { return (sum_rec, Vec::new()); };
         let Ok(mut stmt) = conn.prepare(
-            "SELECT id, session_id, user_id, role, content, created_at
+            "SELECT id, session_id, user_id, role, content, client_message_id, status, created_at
              FROM session_turns WHERE user_id = ?1 AND session_id = ?2 ORDER BY id ASC;"
         ) else { return (sum_rec, Vec::new()); };
-        let Ok(rows) = stmt.query_map(params![uid, sid], |r| {
-            Ok(SessionTurn {
-                id: r.get(0)?,
-                session_id: r.get(1)?,
-                user_id: r.get(2)?,
-                role: r.get(3)?,
-                content: r.get(4)?,
-                created_at: r.get(5)?,
-            })
-        }) else { return (sum_rec, Vec::new()); };
+        let Ok(rows) = stmt.query_map(params![uid, sid], map_turn_row) else { return (sum_rec, Vec::new()); };
         let all_turns: Vec<SessionTurn> = rows.filter_map(|x| x.ok()).collect();
         if all_turns.len() <= window_size {
             return (sum_rec, Vec::new());
@@ -742,6 +1122,19 @@ impl MemoryStore {
         }
         serde_json::json!({"core_merged": core_merged, "episodic_merged": ep_merged, "summaries_merged": sum_merged})
     }
+}
+
+fn map_turn_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionTurn> {
+    Ok(SessionTurn {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        user_id: r.get(2)?,
+        role: r.get(3)?,
+        content: r.get(4)?,
+        client_message_id: r.get(5)?,
+        status: r.get(6)?,
+        created_at: r.get(7)?,
+    })
 }
 
 fn map_episodic_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodicMemory> {

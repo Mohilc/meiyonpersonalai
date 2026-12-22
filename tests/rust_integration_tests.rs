@@ -1647,3 +1647,349 @@ async fn test_hybrid_memory_unicode_and_drive_parser() {
     assert_eq!(root["persona"], "meiyon-ai-v2");
     assert_eq!(root["skills_count"], 18);
 }
+
+#[tokio::test]
+async fn test_permanent_conversations_and_cross_session_memory() {
+    use meiyon::memory::extractor::contains_sensitive_secret;
+    use meiyon::memory::retriever::MemoryRetriever;
+    use meiyon::memory::store::MemoryStore;
+
+    // Spin up a server whose DB lives at a known path so we can simulate a real backend restart.
+    let h = setup_test_server().await;
+    let db_path = h.state.db.path.clone();
+    let cfg_template = h.state.settings.read().unwrap().clone();
+
+    // 1. Create conversation
+    let created: Value = h
+        .client
+        .post(format!("{}/api/conversations", h.base_url))
+        .json(&json!({"title": "Deployment Architecture", "platform": "web"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv_a = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["title"], "Deployment Architecture");
+
+    // 2 & 3. Send message -> saves BOTH user & assistant messages synchronously
+    let turn1: Value = h
+        .client
+        .post(format!("{}/api/conversations/{}/messages", h.base_url, conv_a))
+        .json(&json!({
+            "message": "Remember that my primary deployment target is Render with Rust",
+            "client_message_id": "cmid-001",
+            "platform": "web"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(turn1["status"], "SUCCESS");
+    assert_eq!(turn1["deduplicated"], false);
+    assert_eq!(turn1["conversation_id"], conv_a);
+    assert_eq!(turn1["message_status"], "completed");
+
+    // 12. Duplicate prevention: re-sending the exact same client_message_id deduplicates cleanly
+    let dup_turn: Value = h
+        .client
+        .post(format!("{}/api/conversations/{}/messages", h.base_url, conv_a))
+        .json(&json!({
+            "message": "Remember that my primary deployment target is Render with Rust",
+            "client_message_id": "cmid-001",
+            "platform": "web"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dup_turn["deduplicated"], true);
+    assert_eq!(dup_turn["assistant_msg_id"], turn1["assistant_msg_id"]);
+
+    // 4. Restore old conversation chronologically & confirm zero duplicates
+    let restored: Value = h
+        .client
+        .get(format!("{}/api/conversations/{}", h.base_url, conv_a))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msgs = restored["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2, "expected exactly 1 user + 1 assistant turn after duplicate retry");
+    assert_eq!(msgs[0]["role"], "user");
+    assert_eq!(msgs[1]["role"], "assistant");
+
+    // Rename conversation and verify sidebar listing
+    let renamed: Value = h
+        .client
+        .patch(format!("{}/api/conversations/{}", h.base_url, conv_a))
+        .json(&json!({"title": "Meiyon Render Deploy"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed["title"], "Meiyon Render Deploy");
+
+    // Save a core memory + 12+ turns about Drone Edge Vision so rolling summary persists across chats
+    let mm = MemoryManager::new(h.state.db.clone());
+    mm.save_explicit_memory("default", "User prefers concise Rust answers", "rule", 5, true, "reply_style", Some(&conv_a))
+        .unwrap();
+    for i in 0..10 {
+        let _ = mm.store.append_session_message(
+            "default",
+            &conv_a,
+            "user",
+            &format!("Working on Autonomous Drone Edge YOLO TensorRT milestone {}", i),
+        );
+        let _ = mm.store.append_session_message(
+            "default",
+            &conv_a,
+            "assistant",
+            &format!("Logged Drone Edge YOLO TensorRT telemetry progress {}", i),
+        );
+    }
+    assert!(mm.extractor.maybe_summarize_session("default", &conv_a, 8).is_some());
+
+    // 11. Interrupted/failed response handling
+    let (failed_id, inserted_ok) = mm.store.append_session_message_idempotent(
+        "default",
+        &conv_a,
+        "assistant",
+        "Partial output interrupted by upstream timeout",
+        Some("cmid-fail-1"),
+        "interrupted",
+    );
+    assert!(inserted_ok && failed_id > 0);
+    mm.store.update_message_status("default", failed_id, "failed");
+    let after_fail = mm.store.get_conversation_messages("default", &conv_a, 200);
+    assert_eq!(after_fail.last().unwrap().status, "failed");
+
+    // 5. Simulate a full backend restart: open a brand-new Db handle & Axum server on the same SQLite path
+    let restarted_db = Db::new(db_path.clone());
+    restarted_db.init(&cfg_template.autonomy_mode).unwrap();
+    let restarted_store = MemoryStore::new(restarted_db.clone());
+    let conv_after_restart = restarted_store.get_conversation("default", &conv_a).unwrap().unwrap();
+    assert_eq!(conv_after_restart.title, "Meiyon Render Deploy");
+    let msgs_after_restart = restarted_store.get_conversation_messages("default", &conv_a, 200);
+    assert_eq!(msgs_after_restart.len(), after_fail.len());
+
+    // 6 & 7. Cross-conversation memory & previous project summary retrieval in a BRAND-NEW conversation
+    let conv_b = restarted_store.create_conversation("default", Some("Followup"), "web").unwrap().id;
+    let retriever = MemoryRetriever::new(restarted_store.clone());
+    let cross_bundle = retriever.retrieve_bundle(
+        "default",
+        &conv_b,
+        "What is my primary deployment target and drone YOLO project?",
+        5,
+        0.25,
+        8,
+    );
+    assert!(
+        cross_bundle.memory_xml.contains("Render") || cross_bundle.episodic_memories.iter().any(|m| m.fact.contains("Render")),
+        "expected Render fact across conversations, got xml: {}",
+        cross_bundle.memory_xml
+    );
+    assert!(
+        !cross_bundle.previous_conversation_summaries.is_empty()
+            && cross_bundle.memory_xml.contains("<previous_conversation_context>"),
+        "expected summary from conv_a inside conv_b context"
+    );
+
+    // 8. Updating existing memory supersedes the old fact instead of duplicating
+    let restarted_mm = MemoryManager::new(restarted_db.clone());
+    let before_count = restarted_store.list_episodic_memories("default", None, 100).len();
+    let upd_res = restarted_mm
+        .save_explicit_memory(
+            "default",
+            "Actually my primary deployment target is Fly.io with Rust",
+            "fact",
+            4,
+            false,
+            "",
+            Some(&conv_b),
+        )
+        .unwrap();
+    assert_eq!(upd_res["action"], "UPDATE");
+    let after_list = restarted_store.list_episodic_memories("default", None, 100);
+    assert_eq!(after_list.len(), before_count, "update must replace rather than duplicate");
+    assert!(after_list.iter().any(|m| m.fact.contains("Fly.io")));
+
+    // Secret filter rejects sensitive tokens/passwords in both explicit save and detector
+    assert!(contains_sensitive_secret("my password is supersecret123"));
+    assert!(contains_sensitive_secret("OPENAI_API_KEY=sk-proj1234567890abcdefghij"));
+    assert!(restarted_mm
+        .save_explicit_memory("default", "My password is supersecret123", "fact", 5, false, "", None)
+        .is_err());
+
+    // 10. Deleting a conversation deletes its turns & summary WITHOUT deleting unrelated core/episodic memories
+    let core_before = restarted_store.get_core_memories("default").len();
+    let epi_before = restarted_store.list_episodic_memories("default", None, 100).len();
+    assert!(core_before >= 1 && epi_before >= 1);
+    assert!(restarted_store.delete_conversation("default", &conv_a).unwrap());
+    assert!(restarted_store.get_conversation("default", &conv_a).unwrap().is_none());
+    assert!(restarted_store.get_conversation_messages("default", &conv_a, 50).is_empty());
+    assert!(restarted_store.get_session_summary("default", &conv_a).summary.is_empty());
+    assert_eq!(restarted_store.get_core_memories("default").len(), core_before);
+    assert_eq!(restarted_store.list_episodic_memories("default", None, 100).len(), epi_before);
+}
+
+#[tokio::test]
+async fn test_cross_user_auth_isolation_and_legacy_db_migration() {
+    use meiyon::memory::store::MemoryStore;
+
+    // 9. Multi-user HTTP isolation using server-verified tokens (NEVER trusting client-supplied user_id)
+    let h = setup_test_server().await;
+    {
+        let mut cfg = h.state.settings.write().unwrap();
+        cfg.user_tokens = vec![
+            ("alice".into(), "tok_alice_secret".into()),
+            ("bob".into(), "tok_bob_secret".into()),
+        ];
+    }
+
+    // Unauthenticated call rejected with 401
+    let unauth_res = h
+        .client
+        .get(format!("{}/api/conversations", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_res.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Alice creates a conversation and saves a private core memory (spoofing bob in body should be ignored!)
+    let alice_conv: Value = h
+        .client
+        .post(format!("{}/api/conversations", h.base_url))
+        .bearer_auth("tok_alice_secret")
+        .json(&json!({"title": "Alice Private", "user_id": "bob"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_conv["user_id"], "alice");
+    let alice_cid = alice_conv["id"].as_str().unwrap();
+
+    let alice_mem: Value = h
+        .client
+        .post(format!("{}/api/memory", h.base_url))
+        .bearer_auth("tok_alice_secret")
+        .json(&json!({"fact": "Alice builds Rust gateways", "is_core": true, "key": "stack", "user_id": "bob"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_mid = alice_mem["memory"]["id"].as_str().unwrap();
+
+    // Bob tries every spoofing attack targeting Alice's user_id, conversation_id & memory_id
+    let bob_list: Value = h
+        .client
+        .get(format!("{}/api/conversations?user_id=alice", h.base_url))
+        .bearer_auth("tok_bob_secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_list["user_id"], "bob");
+    assert!(bob_list["conversations"].as_array().unwrap().is_empty());
+
+    let bob_read_conv = h
+        .client
+        .get(format!("{}/api/conversations/{}?user_id=alice", h.base_url, alice_cid))
+        .bearer_auth("tok_bob_secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_read_conv.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let bob_hijack_msg = h
+        .client
+        .post(format!("{}/api/conversations/{}/messages", h.base_url, alice_cid))
+        .bearer_auth("tok_bob_secret")
+        .json(&json!({"message": "Steal Alice chat", "user_id": "alice"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_hijack_msg.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let bob_del_conv = h
+        .client
+        .delete(format!("{}/api/conversations/{}?user_id=alice", h.base_url, alice_cid))
+        .bearer_auth("tok_bob_secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_del_conv.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let bob_mem_list: Value = h
+        .client
+        .get(format!("{}/api/memory?user_id=alice", h.base_url))
+        .bearer_auth("tok_bob_secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_mem_list["user_id"], "bob");
+    assert!(bob_mem_list["core_memories"].as_array().unwrap().is_empty());
+
+    let bob_del_mem = h
+        .client
+        .delete(format!("{}/api/memory/{}?user_id=alice", h.base_url, alice_mid))
+        .bearer_auth("tok_bob_secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_del_mem.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Alice's conversation & memory remain intact
+    let store = MemoryStore::new(h.state.db.clone());
+    assert!(store.get_conversation("alice", alice_cid).unwrap().is_some());
+    assert_eq!(store.get_core_memories("alice").len(), 1);
+
+    // Legacy DB schema migration: old DB without `conversations` table or `client_message_id`/`status`
+    let mig_dir = std::env::temp_dir().join(format!("meiyon_mig_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&mig_dir).unwrap();
+    let mig_path = mig_dir.join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&mig_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO session_turns (session_id, user_id, role, content, created_at)
+            VALUES ('old-chat-1', 'mohil', 'user', 'Hello from legacy schema', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+    let mig_db = Db::new(mig_path);
+    mig_db.init("ASSISTED").unwrap();
+    let mig_store = MemoryStore::new(mig_db);
+    let backfilled = mig_store.get_conversation("mohil", "old-chat-1").unwrap();
+    assert!(backfilled.is_some(), "legacy session_turns should backfill into conversations");
+    let mig_msgs = mig_store.get_conversation_messages("mohil", "old-chat-1", 10);
+    assert_eq!(mig_msgs.len(), 1);
+    assert_eq!(mig_msgs[0].status, "completed");
+    assert!(mig_msgs[0].client_message_id.is_none());
+    let _ = std::fs::remove_dir_all(&mig_dir);
+}

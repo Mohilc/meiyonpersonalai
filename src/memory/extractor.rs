@@ -192,15 +192,35 @@ fn resolve_correction_fact(new_clause: &str, target_fact: &str) -> String {
     distill_atomic_fact(if clean_new.is_empty() { new_clause } else { &clean_new })
 }
 
+fn secret_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\b(?:password|passwd|pwd|otp|cvv|pin\s+code|api[_\s-]*key|secret[_\s-]*key|access[_\s-]*token|auth[_\s-]*token|li_at|bearer)\s*(?:is|=|:)\s*\S+|\b(?:sk-[A-Za-z0-9]{16,}|nvapi-[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{20,}|ghp_[A-Za-z0-9]{20,}))").unwrap()
+    })
+}
+
+pub fn contains_sensitive_secret(text: &str) -> bool {
+    if secret_re().is_match(text) {
+        return true;
+    }
+    let (_, hits) = crate::gateway::security::redact_secrets_from_output(text);
+    !hits.is_empty()
+}
+
 fn is_meaningful_passive(text: &str) -> bool {
     let clean = text.trim();
     if clean.len() < 12 || chatter_re().is_match(clean) || clean.ends_with('?') {
         return false;
     }
     let low = clean.to_lowercase();
-    ["i am ", "i'm ", "my ", "i work ", "i use ", "i prefer ", "i live ", "i study ", "we use ", "our stack ", "i switched ", "budget is", "deadline is", "project is", "must not ", "never ", "always ", "constraint:"]
-        .iter()
-        .any(|a| low.contains(a))
+    [
+        "i am ", "i'm ", "my ", "i work ", "i use ", "i prefer ", "i live ", "i study ",
+        "we use ", "our stack ", "i switched ", "budget is", "deadline is", "project is",
+        "working on ", "building ", "my goal ", "goal is ", "decided to ", "we decided ",
+        "must not ", "never ", "always ", "constraint:",
+    ]
+    .iter()
+    .any(|a| low.contains(a))
 }
 
 #[derive(Clone)]
@@ -315,6 +335,10 @@ impl MemoryExtractor {
             results.push(json!({"action": "BLOCKED", "reason": "Memory poisoning attempt blocked by security scanner"}));
             return results;
         }
+        if contains_sensitive_secret(clean_user) || contains_sensitive_secret(&raw_fact) {
+            results.push(json!({"action": "SKIPPED_SECRET", "reason": "Refused to store password, token, OTP, or API key in memory"}));
+            return results;
+        }
 
         let (cat, imp, is_core, core_key) = infer_category_and_importance(&raw_fact, &intent_info.intent);
         if is_core && !core_key.is_empty() {
@@ -347,8 +371,8 @@ impl MemoryExtractor {
             let union = new_t.union(&old_t).count().max(1) as f64;
             let inter = new_t.intersection(&old_t).count() as f64;
             let overlap = inter / union;
-            if overlap >= 0.85 {
-                return results; // NOOP duplicate
+            if overlap >= 0.72 || top.cosine_similarity >= 0.88 {
+                return results; // NOOP duplicate or near-identical paraphrase
             }
             if overlap >= 0.55 && top.cosine_similarity >= 0.65 {
                 if let Ok(Some(upd)) = self.store.update_episodic_memory(
@@ -403,7 +427,7 @@ impl MemoryExtractor {
         let salient = ["constraint", "must", "budget", "always", "never", "prefer", "stack", "deadline", "remember", "rule", "project", "goal", "requirement", "use "];
         for m in overflow {
             let text = ws.replace_all(m.content.trim(), " ").to_string();
-            if text.is_empty() || chatter_re().is_match(&text) {
+            if text.is_empty() || chatter_re().is_match(&text) || contains_sensitive_secret(&text) {
                 continue;
             }
             let low = text.to_lowercase();

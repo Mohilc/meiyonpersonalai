@@ -146,7 +146,8 @@ Every specialized domain runs as an isolated agent with a **strict per-agent too
 | :--- | :--- |
 | **Gateway (OpenAI-Compat)** | `POST /v1/chat/completions`, `GET /v1/models`, `POST /v1/embeddings`, `POST /v1/security/scan`, `GET /health`, `GET /metrics`, `GET /v1/admin/usage` |
 | **Multi-Agent, Voice & Bots** | `GET /api/communication/agents`, `POST /api/communication/agent/chat`, `POST /api/communication/agent/chat/multimodal`, `POST /api/communication/agent/workflow`, `POST /api/communication/voice/recognize`, `POST /api/communication/voice/chat`, `POST /api/communication/language/detect`, `POST /api/communication/vision/recognize`, `POST /api/webhooks/telegram` |
-| **3-Tier Memory, OKF & RL** | `GET/POST/DELETE /api/memory`, `POST /api/memory/extract`, `GET /api/memory/hybrid/status`, `POST /api/memory/hybrid/sync`, `DELETE /api/memory/{id}`, `GET /api/verification/okf`, `POST /api/verification/rag-jev`, `GET /api/learning/rl/status`, `GET /api/learning/rl/episodes` |
+| **Conversations & Persistent Memory** | `GET/POST /api/conversations`, `GET/PATCH/DELETE /api/conversations/{id}`, `GET/POST /api/conversations/{id}/messages`, `GET/POST/DELETE /api/memory`, `POST /api/memory/extract`, `GET /api/memory/hybrid/status`, `POST /api/memory/hybrid/sync`, `DELETE /api/memory/{id}` |
+| **OKF, Verification & RL** | `GET /api/verification/okf`, `POST /api/verification/rag-jev`, `GET /api/learning/rl/status`, `GET /api/learning/rl/episodes` |
 | **Training & Datasets** | `GET /api/training/awesome-datasets`, `POST /api/training/ingest-awesome`, `POST /api/training/export`, `GET /api/training/dataset`, `POST /api/training/export-rl`, `GET /api/training/status` |
 | **RPA Engine & Approvals** | `GET /api/rpa/health`, `GET/POST /api/rpa/tasks`, `POST /api/rpa/tasks/{id}/execute\|pause\|resume\|cancel\|retry`, `GET /api/rpa/approvals`, `POST /api/rpa/approvals/{id}/approve\|reject`, `GET/POST /api/rpa/workflows`, `GET/POST /api/rpa/schedules`, `POST /api/rpa/browser/*`, `POST /api/rpa/desktop/*`, `GET /api/rpa/ws` |
 | **Career, Gmail, Academic** | `GET/POST /api/communication/emails`, `POST /api/communication/mcp/sync-emails\|sync-linkedin`, `POST /api/career/jobs/discover`, `POST /api/autofill/fill`, `GET /api/academic/attendance/summary`, `GET /api/academic/report/pdf` |
@@ -190,7 +191,7 @@ Multi-stage compilation builds the stripped `/app/bin/meiyon` binary from `rust:
 
 ## Verification & Automated Tests
 
-Run the full Rust test suite (`11` library unit tests + `14` end-to-end HTTP integration tests = **`25` total tests**):
+Run the full Rust test suite (`11` library unit tests + `16` end-to-end HTTP integration tests = **`27` total tests**):
 
 ```bash
 cargo test --all-targets

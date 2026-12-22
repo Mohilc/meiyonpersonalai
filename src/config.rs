@@ -116,6 +116,8 @@ pub struct AppSettings {
     // RPA & Vault Security
     pub rpa_vault_key: String,
     pub api_token: String,
+    #[serde(default)]
+    pub user_tokens: Vec<(String, String)>,
     pub allowed_origins: Vec<String>,
     pub desktop_allowed_apps: Vec<String>,
     pub rpa_workspace_dir: PathBuf,
@@ -324,6 +326,15 @@ impl AppSettings {
 
             rpa_vault_key,
             api_token: env_str("MEIYON_API_TOKEN", ""),
+            user_tokens: env_str("MEIYON_USER_TOKENS", "")
+                .split(',')
+                .filter_map(|pair| {
+                    let (u, t) = pair.trim().split_once(':')?;
+                    let user = u.trim().to_string();
+                    let tok = t.trim().to_string();
+                    (!user.is_empty() && !tok.is_empty()).then_some((user, tok))
+                })
+                .collect(),
             allowed_origins,
             desktop_allowed_apps,
             rpa_workspace_dir,
