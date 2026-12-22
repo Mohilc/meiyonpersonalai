@@ -417,11 +417,29 @@ CREATE TABLE IF NOT EXISTS episodic_memories (
     importance INTEGER NOT NULL DEFAULT 3 CHECK (importance BETWEEN 1 AND 5),
     embedding TEXT NOT NULL,
     source_session_id TEXT,
+    access_count INTEGER NOT NULL DEFAULT 0,
+    last_accessed_at TEXT,
+    tags TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_episodic_user_updated ON episodic_memories (user_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_episodic_user_category ON episodic_memories (user_id, category);
+CREATE INDEX IF NOT EXISTS idx_episodic_importance ON episodic_memories (user_id, importance DESC, access_count DESC);
+
+CREATE TABLE IF NOT EXISTS memory_relations (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    relation_type TEXT NOT NULL CHECK (relation_type IN ('parent', 'cousin', 'supersedes', 'depends_on')),
+    detail TEXT NOT NULL DEFAULT '',
+    weight REAL NOT NULL DEFAULT 0.5,
+    created_at TEXT NOT NULL,
+    UNIQUE (user_id, source_id, target_id, relation_type)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_rel_source ON memory_relations (user_id, source_id);
+CREATE INDEX IF NOT EXISTS idx_mem_rel_target ON memory_relations (user_id, target_id);
 
 CREATE TABLE IF NOT EXISTS session_summaries (
     session_id TEXT NOT NULL,
@@ -611,12 +629,36 @@ fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    if !column_exists(conn, "episodic_memories", "access_count") {
+        conn.execute(
+            "ALTER TABLE episodic_memories ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0;",
+            [],
+        )?;
+    }
+    if !column_exists(conn, "episodic_memories", "last_accessed_at") {
+        conn.execute(
+            "ALTER TABLE episodic_memories ADD COLUMN last_accessed_at TEXT;",
+            [],
+        )?;
+    }
+    if !column_exists(conn, "episodic_memories", "tags") {
+        conn.execute(
+            "ALTER TABLE episodic_memories ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';",
+            [],
+        )?;
+    }
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_session_turns_dedup
             ON session_turns (user_id, session_id, role, client_message_id)
             WHERE client_message_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_session_turns_asc
             ON session_turns (user_id, session_id, id ASC);
+         CREATE INDEX IF NOT EXISTS idx_episodic_importance
+            ON episodic_memories (user_id, importance DESC, access_count DESC);
+         CREATE INDEX IF NOT EXISTS idx_mem_rel_source
+            ON memory_relations (user_id, source_id);
+         CREATE INDEX IF NOT EXISTS idx_mem_rel_target
+            ON memory_relations (user_id, target_id);
          INSERT OR IGNORE INTO conversations (id, user_id, title, platform, is_archived, created_at, updated_at)
             SELECT session_id, user_id, 'Restored conversation', 'restored', 0, MIN(created_at), MAX(created_at)
             FROM session_turns

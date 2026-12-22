@@ -8,7 +8,7 @@
 
 use crate::config::AppSettings;
 use crate::db::Db;
-use crate::memory::store::{CoreMemory, EpisodicMemory, MemoryStore, SessionSummary};
+use crate::memory::store::{CoreMemory, EpisodicMemory, MemoryRelation, MemoryStore, SessionSummary};
 use crate::security::{decrypt_secret, encrypt_secret, isolate_untrusted_content};
 use crate::services::{supabase, verification_rag};
 use chrono::Utc;
@@ -73,6 +73,8 @@ pub struct MemorySnapshot {
     pub exported_at: String,
     pub core_memories: Vec<CoreMemory>,
     pub episodic_memories: Vec<EpisodicMemory>,
+    #[serde(default)]
+    pub memory_relations: Vec<MemoryRelation>,
     pub session_summaries: Vec<SessionSummary>,
 }
 

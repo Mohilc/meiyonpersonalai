@@ -2224,3 +2224,99 @@ async fn test_ordered_execution_contract_phases_and_guardrails() {
     assert_eq!(read_res["execution_contract"]["retrieval_status"], "RETRIEVED");
     assert_eq!(read_res["execution_contract"]["blockers"], "None");
 }
+
+#[tokio::test]
+async fn test_memory_graph_multiclause_recall_and_llm_parser() {
+    use meiyon::memory::extractor::{parse_llm_memory_actions, split_compound_clauses};
+    use meiyon::memory::retriever::MemoryRetriever;
+    use meiyon::memory::store::MemoryStore;
+
+    // 1. Compound clause splitter preserves Fly.io / 3.11 while splitting multiple facts
+    let clauses = split_compound_clauses(
+        "My stack uses Python 3.11 and Rust; my host is Fly.io, and I prefer concise replies",
+        5,
+    );
+    assert!(clauses.len() >= 3, "expected >=3 clauses, got {:?}", clauses);
+    assert!(clauses.iter().any(|c| c.contains("3.11")));
+    assert!(clauses.iter().any(|c| c.contains("Fly.io")));
+
+    // 2. LLM JSON extraction parser strips markdown fences cleanly
+    let parsed = parse_llm_memory_actions(
+        "```json\n[{\"action\":\"ADD\",\"fact\":\"User studies stabilizer codes on EC Zoo\",\"category\":\"fact\",\"importance\":4,\"is_core\":false,\"key\":\"\",\"target_id\":null}]\n```",
+    );
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].action, "ADD");
+    assert!(parsed[0].fact.contains("EC Zoo"));
+
+    // 3. Multi-fact turn extraction + auto-linking + 1-hop graph retrieval + recall tracking
+    let h = setup_test_server().await;
+    let mm = MemoryManager::new(h.state.db.clone());
+    let turn_out = mm.process_turn(
+        "default",
+        "graph_s1",
+        "Remember that I build backend APIs in Rust; I store state in SQLite WAL; I deploy containers on Render",
+        "Got it, saved all three.",
+        false,
+        false,
+    );
+    let extracted = turn_out["extracted"].as_array().unwrap();
+    assert!(
+        extracted.len() >= 3,
+        "compound save should yield >= 3 atomic facts, got {:?}",
+        extracted
+    );
+
+    let store = MemoryStore::new(h.state.db.clone());
+    let rels = store.list_memory_relations("default", 50);
+    assert!(!rels.is_empty(), "auto-linked / co-mentioned graph relations should exist");
+
+    // Explicit graph link to an orthogonal fact (zero lexical/vector overlap) -> 1-hop graph traversal pulls it in
+    let m_qec = store
+        .add_episodic_memory("default", "User studies CSS quantum codes in Error Correction Zoo", "fact", 4, Some("graph_s1"))
+        .unwrap();
+    let m_venue = store
+        .add_episodic_memory("default", "Tuesday afternoon reading group meets inside seminar hall", "fact", 4, Some("graph_s1"))
+        .unwrap();
+    store
+        .add_memory_relation("default", &m_qec.id, &m_venue.id, "cousin", "study venue", 0.92)
+        .unwrap();
+
+    let ret = MemoryRetriever::new(store.clone());
+    let bundle = ret.retrieve_bundle("default", "graph_s2", "Error Correction Zoo CSS quantum codes", 2, 0.25, 8);
+    assert!(bundle.memory_xml.contains("<graph_related_memories>"));
+    assert!(
+        bundle
+            .graph_related_memories
+            .iter()
+            .any(|g| g.memory.id == m_venue.id),
+        "1-hop graph traversal should retrieve orthogonal linked venue fact"
+    );
+
+    // Recall access_count incremented on retrieved memories
+    let all_ep = store.list_episodic_memories("default", None, 50);
+    let qec_row = all_ep.iter().find(|m| m.id == m_qec.id).unwrap();
+    assert!(qec_row.access_count >= 1);
+
+    // 4. Hybrid snapshot v2 exports & restores memory_relations cleanly, and API returns them
+    let snap = store.export_snapshot();
+    assert_eq!(snap.version, 2);
+    assert!(!snap.memory_relations.is_empty());
+
+    let api_mem: Value = h
+        .client
+        .get(format!("{}/api/memory", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!api_mem["memory_relations"].as_array().unwrap().is_empty());
+
+    // 5. Deleting an episodic memory removes its graph edges without leaving dangling links
+    assert!(store.delete_episodic_memory(&m_qec.id, Some("default")));
+    let rels_after = store.list_memory_relations("default", 100);
+    assert!(!rels_after
+        .iter()
+        .any(|r| r.source_id == m_qec.id || r.target_id == m_qec.id));
+}

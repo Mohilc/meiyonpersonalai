@@ -34,6 +34,9 @@ const CONCEPT_CLUSTERS: &[(&str, &[&str])] = &[
     ("_c_identity_family", &["name", "call", "birthday", "born", "family", "father", "dad", "mother", "mom", "brother", "sister", "friend"]),
     ("_c_contact", &["email", "gmail", "phone", "number", "contact", "linkedin", "github", "telegram"]),
     ("_c_ui_theme", &["dark", "light", "theme", "mode", "format", "short", "concise", "brief", "bullet", "language"]),
+    ("_c_deploy_cloud", &["render", "docker", "fly", "flyio", "huggingface", "cloud", "deploy", "deployment", "container", "hosting"]),
+    ("_c_memory_rag", &["memory", "remember", "recall", "rag", "jev", "okf", "graph", "embedding", "vector", "knowledge", "relation"]),
+    ("_c_qec_zoo", &["eczoo", "quantum", "qubit", "qubits", "stabilizer", "css", "lattice", "decoder", "error", "correction", "topological", "codetree"]),
 ];
 
 /// Unicode-aware tokenizer supporting English + all 35+ world scripts (Hindi, Malayalam, Tamil, Arabic, CJK, Cyrillic, etc.).
@@ -142,6 +145,12 @@ pub struct EpisodicMemory {
     pub category: String,
     pub importance: i64,
     pub source_session_id: Option<String>,
+    #[serde(default)]
+    pub access_count: i64,
+    #[serde(default)]
+    pub last_accessed_at: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -154,12 +163,64 @@ pub struct ScoredEpisodicMemory {
     pub category: String,
     pub importance: i64,
     pub source_session_id: Option<String>,
+    #[serde(default)]
+    pub access_count: i64,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
     pub cosine_similarity: f64,
     pub recency_decay: f64,
     pub normalized_importance: f64,
     pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryRelation {
+    pub id: String,
+    pub user_id: String,
+    pub source_id: String,
+    pub target_id: String,
+    pub relation_type: String,
+    pub detail: String,
+    pub weight: f64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedMemoryHit {
+    pub memory: EpisodicMemory,
+    pub relation_type: String,
+    pub detail: String,
+    pub weight: f64,
+    pub via_fact_id: String,
+}
+
+pub fn derive_fact_tags(fact: &str, category: &str) -> Vec<String> {
+    let terms = tokenize_terms(fact);
+    let term_set: HashSet<&str> = terms.iter().map(|s| s.as_str()).collect();
+    let mut tags: Vec<String> = Vec::new();
+    let cat = category.trim().to_lowercase();
+    if !cat.is_empty() {
+        tags.push(cat);
+    }
+    for (cluster, kws) in CONCEPT_CLUSTERS {
+        if kws.iter().any(|k| term_set.contains(k)) {
+            let clean = cluster.trim_start_matches("_c_").to_string();
+            if !tags.contains(&clean) {
+                tags.push(clean);
+            }
+        }
+    }
+    for t in terms {
+        if t.chars().count() >= 3 && !tags.contains(&t) {
+            tags.push(t);
+        }
+        if tags.len() >= 8 {
+            break;
+        }
+    }
+    tags
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,16 +380,20 @@ impl MemoryStore {
         };
         let clean_imp = importance.clamp(1, 5);
         let emb_json = serde_json::to_string(&embed_text(&clean_fact)).unwrap_or_else(|_| "[]".into());
+        let tags_vec = derive_fact_tags(&clean_fact, &clean_cat);
+        let tags_json = serde_json::to_string(&tags_vec).unwrap_or_else(|_| "[]".into());
         let now = Utc::now().to_rfc3339();
         let mem_id = Uuid::new_v4().to_string();
 
         let conn = self.db.open().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO episodic_memories (id, user_id, fact, category, importance, embedding, source_session_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
-            params![mem_id, uid, clean_fact, clean_cat, clean_imp, emb_json, source_session_id, now, now],
+            "INSERT INTO episodic_memories (id, user_id, fact, category, importance, embedding, source_session_id, access_count, last_accessed_at, tags, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8, ?9, ?10);",
+            params![mem_id, uid, clean_fact, clean_cat, clean_imp, emb_json, source_session_id, tags_json, now, now],
         )
         .map_err(|e| e.to_string())?;
+
+        self.auto_link_related_memories(&uid, &mem_id, &clean_fact, &clean_cat);
 
         Ok(EpisodicMemory {
             id: mem_id,
@@ -337,6 +402,9 @@ impl MemoryStore {
             category: clean_cat,
             importance: clean_imp,
             source_session_id: source_session_id.map(str::to_string),
+            access_count: 0,
+            last_accessed_at: None,
+            tags: tags_vec,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -357,16 +425,17 @@ impl MemoryStore {
             return Err("Updated fact cannot be empty.".into());
         }
         let conn = self.db.open().map_err(|e| e.to_string())?;
-        let existing: Option<(String, i64, Option<String>, String)> = conn
+        let existing: Option<(String, i64, Option<String>, i64, Option<String>, String)> = conn
             .query_row(
-                "SELECT category, importance, source_session_id, created_at FROM episodic_memories WHERE id = ?1 AND user_id = ?2;",
+                "SELECT category, importance, source_session_id, COALESCE(access_count, 0), last_accessed_at, created_at
+                 FROM episodic_memories WHERE id = ?1 AND user_id = ?2;",
                 params![memory_id, uid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
 
-        let Some((old_cat, old_imp, old_src, created_at)) = existing else {
+        let Some((old_cat, old_imp, old_src, acc_cnt, last_acc, created_at)) = existing else {
             return Ok(None);
         };
         let final_cat = category
@@ -376,14 +445,19 @@ impl MemoryStore {
         let final_imp = importance.unwrap_or(old_imp).clamp(1, 5);
         let final_src = source_session_id.map(str::to_string).or(old_src);
         let emb_json = serde_json::to_string(&embed_text(&clean_fact)).unwrap_or_else(|_| "[]".into());
+        let tags_vec = derive_fact_tags(&clean_fact, &final_cat);
+        let tags_json = serde_json::to_string(&tags_vec).unwrap_or_else(|_| "[]".into());
         let now = Utc::now().to_rfc3339();
 
         conn.execute(
-            "UPDATE episodic_memories SET fact = ?1, category = ?2, importance = ?3, embedding = ?4, source_session_id = ?5, updated_at = ?6
-             WHERE id = ?7 AND user_id = ?8;",
-            params![clean_fact, final_cat, final_imp, emb_json, final_src, now, memory_id, uid],
+            "UPDATE episodic_memories
+             SET fact = ?1, category = ?2, importance = ?3, embedding = ?4, source_session_id = ?5, tags = ?6, updated_at = ?7
+             WHERE id = ?8 AND user_id = ?9;",
+            params![clean_fact, final_cat, final_imp, emb_json, final_src, tags_json, now, memory_id, uid],
         )
         .map_err(|e| e.to_string())?;
+
+        self.auto_link_related_memories(&uid, memory_id, &clean_fact, &final_cat);
 
         Ok(Some(EpisodicMemory {
             id: memory_id.to_string(),
@@ -392,6 +466,9 @@ impl MemoryStore {
             category: final_cat,
             importance: final_imp,
             source_session_id: final_src,
+            access_count: acc_cnt,
+            last_accessed_at: last_acc,
+            tags: tags_vec,
             created_at,
             updated_at: now,
         }))
@@ -402,22 +479,228 @@ impl MemoryStore {
         if target.is_empty() { return false; }
         let Ok(conn) = self.db.open() else { return false; };
         let prefix = format!("{}%", target);
-        let res = if let Some(uid) = user_id {
+        if let Some(uid) = user_id {
+            let _ = conn.execute(
+                "DELETE FROM memory_relations WHERE user_id = ?1 AND (source_id = ?2 OR target_id = ?2 OR source_id LIKE ?3 OR target_id LIKE ?3);",
+                params![uid, target, prefix],
+            );
             conn.execute(
                 "DELETE FROM episodic_memories WHERE user_id = ?1 AND (id = ?2 OR id LIKE ?3);",
                 params![uid, target, prefix],
             )
+            .map(|n| n > 0)
+            .unwrap_or(false)
         } else {
+            let _ = conn.execute(
+                "DELETE FROM memory_relations WHERE source_id = ?1 OR target_id = ?1 OR source_id LIKE ?2 OR target_id LIKE ?2;",
+                params![target, prefix],
+            );
             conn.execute(
                 "DELETE FROM episodic_memories WHERE id = ?1 OR id LIKE ?2;",
                 params![target, prefix],
             )
-        };
-        res.map(|n| n > 0).unwrap_or(false)
+            .map(|n| n > 0)
+            .unwrap_or(false)
+        }
     }
 
     pub fn delete_memory_by_id(&self, id_or_key: &str, user_id: Option<&str>) -> bool {
         self.delete_episodic_memory(id_or_key, user_id) || self.delete_core_memory(id_or_key, user_id)
+    }
+
+    pub fn add_memory_relation(
+        &self,
+        user_id: &str,
+        source_id: &str,
+        target_id: &str,
+        relation_type: &str,
+        detail: &str,
+        weight: f64,
+    ) -> Result<MemoryRelation, String> {
+        let uid = Self::clean_uid(user_id);
+        let src = source_id.trim().to_string();
+        let tgt = target_id.trim().to_string();
+        if src.is_empty() || tgt.is_empty() || src == tgt {
+            return Err("Invalid source/target memory relation IDs.".into());
+        }
+        let rtype = if matches!(relation_type, "parent" | "cousin" | "supersedes" | "depends_on") {
+            relation_type.to_string()
+        } else {
+            "cousin".to_string()
+        };
+        let w = weight.clamp(0.1, 1.0);
+        let now = Utc::now().to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+        let clean_detail: String = detail.trim().chars().take(180).collect();
+        let conn = self.db.open().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO memory_relations (id, user_id, source_id, target_id, relation_type, detail, weight, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(user_id, source_id, target_id, relation_type) DO UPDATE SET
+               detail = excluded.detail,
+               weight = MAX(memory_relations.weight, excluded.weight);",
+            params![id, uid, src, tgt, rtype, clean_detail, w, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(MemoryRelation {
+            id,
+            user_id: uid,
+            source_id: src,
+            target_id: tgt,
+            relation_type: rtype,
+            detail: clean_detail,
+            weight: w,
+            created_at: now,
+        })
+    }
+
+    pub fn auto_link_related_memories(&self, user_id: &str, mem_id: &str, fact: &str, category: &str) {
+        let uid = Self::clean_uid(user_id);
+        let Ok(conn) = self.db.open() else { return; };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, fact, category, embedding FROM episodic_memories
+             WHERE user_id = ?1 AND id != ?2 ORDER BY updated_at DESC LIMIT 200;"
+        ) else { return; };
+        let Ok(rows) = stmt.query_map(params![uid, mem_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) else { return; };
+
+        let q_vec = embed_text(fact);
+        let q_terms: HashSet<String> = tokenize_terms(fact).into_iter().collect();
+        let mut links: Vec<(f64, String, String, &'static str)> = Vec::new();
+        for (oid, ofact, ocat, oemb) in rows.filter_map(|x| x.ok()) {
+            let ovec: Vec<f32> = serde_json::from_str(&oemb).unwrap_or_else(|_| embed_text(&ofact));
+            let cos = cosine_similarity(&q_vec, &ovec) as f64;
+            let oterms: HashSet<String> = tokenize_terms(&ofact).into_iter().collect();
+            let shared: Vec<String> = q_terms.intersection(&oterms).cloned().collect();
+            if cos >= 0.34 || shared.len() >= 2 {
+                let weight = cos.max((shared.len() as f64 * 0.22).min(0.9)).clamp(0.3, 1.0);
+                let rtype = if category == "rule" || ocat == "rule" { "parent" } else { "cousin" };
+                let detail = if shared.is_empty() {
+                    "semantic cluster".to_string()
+                } else {
+                    format!("shared: {}", shared.into_iter().take(4).collect::<Vec<_>>().join(", "))
+                };
+                links.push((weight, oid, detail, rtype));
+            }
+        }
+        links.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (w, tgt, detail, rtype) in links.into_iter().take(3) {
+            let _ = self.add_memory_relation(&uid, mem_id, &tgt, rtype, &detail, w);
+        }
+    }
+
+    pub fn get_related_memories(
+        &self,
+        user_id: &str,
+        seed_ids: &[String],
+        limit: usize,
+    ) -> Vec<RelatedMemoryHit> {
+        let uid = Self::clean_uid(user_id);
+        if seed_ids.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let Ok(conn) = self.db.open() else { return Vec::new(); };
+        let seed_set: HashSet<String> = seed_ids.iter().cloned().collect();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT r.source_id, r.target_id, r.relation_type, r.detail, r.weight
+             FROM memory_relations r
+             WHERE r.user_id = ?1
+             ORDER BY r.weight DESC
+             LIMIT 400;"
+        ) else { return Vec::new(); };
+        let Ok(edges) = stmt.query_map(params![uid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, f64>(4)?,
+            ))
+        }) else { return Vec::new(); };
+
+        let mut candidate_neighbors: Vec<(f64, String, String, String, String)> = Vec::new();
+        for (src, tgt, rtype, detail, weight) in edges.filter_map(|x| x.ok()) {
+            if seed_set.contains(&src) && !seed_set.contains(&tgt) {
+                candidate_neighbors.push((weight, tgt, rtype, detail, src));
+            } else if seed_set.contains(&tgt) && !seed_set.contains(&src) {
+                candidate_neighbors.push((weight, src, rtype, detail, tgt));
+            }
+        }
+        candidate_neighbors.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        let mut seen_mem = HashSet::new();
+        let mut out = Vec::new();
+        for (weight, nid, rtype, detail, via) in candidate_neighbors {
+            if !seen_mem.insert(nid.clone()) {
+                continue;
+            }
+            if let Ok(Some(mem)) = conn
+                .query_row(
+                    "SELECT id, user_id, fact, category, importance, source_session_id, COALESCE(access_count, 0), last_accessed_at, COALESCE(tags, '[]'), created_at, updated_at
+                     FROM episodic_memories WHERE id = ?1 AND user_id = ?2;",
+                    params![nid, uid],
+                    map_episodic_row,
+                )
+                .optional()
+            {
+                out.push(RelatedMemoryHit {
+                    memory: mem,
+                    relation_type: rtype,
+                    detail,
+                    weight: (weight * 1000.0).round() / 1000.0,
+                    via_fact_id: via,
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn record_memory_recall(&self, user_id: &str, memory_ids: &[String]) {
+        if memory_ids.is_empty() {
+            return;
+        }
+        let uid = Self::clean_uid(user_id);
+        let now = Utc::now().to_rfc3339();
+        let Ok(conn) = self.db.open() else { return; };
+        for mid in memory_ids.iter().take(12) {
+            let _ = conn.execute(
+                "UPDATE episodic_memories
+                 SET access_count = COALESCE(access_count, 0) + 1, last_accessed_at = ?1
+                 WHERE id = ?2 AND user_id = ?3;",
+                params![now, mid, uid],
+            );
+        }
+    }
+
+    pub fn list_memory_relations(&self, user_id: &str, limit: usize) -> Vec<MemoryRelation> {
+        let uid = Self::clean_uid(user_id);
+        let Ok(conn) = self.db.open() else { return Vec::new(); };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, user_id, source_id, target_id, relation_type, detail, weight, created_at
+             FROM memory_relations WHERE user_id = ?1 ORDER BY weight DESC, created_at DESC LIMIT ?2;"
+        ) else { return Vec::new(); };
+        let Ok(rows) = stmt.query_map(params![uid, limit.clamp(1, 300) as i64], |r| {
+            Ok(MemoryRelation {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                source_id: r.get(2)?,
+                target_id: r.get(3)?,
+                relation_type: r.get(4)?,
+                detail: r.get(5)?,
+                weight: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        }) else { return Vec::new(); };
+        rows.filter_map(|x| x.ok()).collect()
     }
 
     pub fn list_episodic_memories(&self, user_id: &str, category: Option<&str>, limit: i64) -> Vec<EpisodicMemory> {
@@ -426,14 +709,14 @@ impl MemoryStore {
         let Ok(conn) = self.db.open() else { return Vec::new(); };
         if let Some(cat) = category.filter(|c| VALID_CATEGORIES.contains(&c.to_lowercase().as_str())) {
             let Ok(mut stmt) = conn.prepare(
-                "SELECT id, user_id, fact, category, importance, source_session_id, created_at, updated_at
+                "SELECT id, user_id, fact, category, importance, source_session_id, COALESCE(access_count, 0), last_accessed_at, COALESCE(tags, '[]'), created_at, updated_at
                  FROM episodic_memories WHERE user_id = ?1 AND category = ?2 ORDER BY updated_at DESC LIMIT ?3;"
             ) else { return Vec::new(); };
             let Ok(rows) = stmt.query_map(params![uid, cat.to_lowercase(), lim], map_episodic_row) else { return Vec::new(); };
             return rows.filter_map(|x| x.ok()).collect();
         }
         let Ok(mut stmt) = conn.prepare(
-            "SELECT id, user_id, fact, category, importance, source_session_id, created_at, updated_at
+            "SELECT id, user_id, fact, category, importance, source_session_id, COALESCE(access_count, 0), last_accessed_at, COALESCE(tags, '[]'), created_at, updated_at
              FROM episodic_memories WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT ?2;"
         ) else { return Vec::new(); };
         let Ok(rows) = stmt.query_map(params![uid, lim], map_episodic_row) else { return Vec::new(); };
@@ -456,7 +739,7 @@ impl MemoryStore {
         let q_terms: HashSet<String> = tokenize_terms(clean_q).into_iter().collect();
         let Ok(conn) = self.db.open() else { return Vec::new(); };
         let Ok(mut stmt) = conn.prepare(
-            "SELECT e.id, e.user_id, e.fact, e.category, e.importance, e.embedding, e.source_session_id, e.created_at, e.updated_at, COALESCE(r.q_score, 0.5)
+            "SELECT e.id, e.user_id, e.fact, e.category, e.importance, e.embedding, e.source_session_id, COALESCE(e.access_count, 0), COALESCE(e.tags, '[]'), e.created_at, e.updated_at, COALESCE(r.q_score, 0.5)
              FROM episodic_memories e
              LEFT JOIN rl_memory_scores r ON r.memory_id = e.id
              WHERE e.user_id = ?1 ORDER BY e.updated_at DESC LIMIT 500;"
@@ -471,15 +754,18 @@ impl MemoryStore {
                 r.get::<_, i64>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, Option<String>>(6)?,
-                r.get::<_, String>(7)?,
+                r.get::<_, i64>(7)?,
                 r.get::<_, String>(8)?,
-                r.get::<_, f64>(9)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, f64>(11)?,
             ))
         }) else { return Vec::new(); };
 
         let mut scored = Vec::new();
         for row in rows.filter_map(|r| r.ok()) {
-            let (id, row_uid, fact, category, importance, emb_str, src_sid, created_at, updated_at, rl_q) = row;
+            let (id, row_uid, fact, category, importance, emb_str, src_sid, access_count, tags_str, created_at, updated_at, rl_q) = row;
+            let tags_vec: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
             let mem_vec: Vec<f32> = serde_json::from_str(&emb_str).unwrap_or_else(|_| embed_text(&fact));
             let cos = cosine_similarity(&q_vec, &mem_vec) as f64;
             let cos_eff = if !q_terms.is_empty() {
@@ -492,10 +778,13 @@ impl MemoryStore {
                 cos
             };
 
+            let tag_hit = tags_vec.iter().any(|t| q_terms.contains(t));
+            let tag_bonus = if tag_hit { 0.04 } else { 0.0 };
+            let recall_bonus = ((1.0 + (access_count.max(0) as f64)).ln().min(2.5)) * 0.02;
             let recency = recency_decay(&updated_at, 30.0);
             let norm_imp = (importance as f64 / 5.0).clamp(0.0, 1.0);
             let rl_bonus = (rl_q - 0.5) * 0.08;
-            let raw_score = (0.65 * cos_eff + 0.20 * recency + 0.15 * norm_imp + rl_bonus).clamp(0.0, 1.0);
+            let raw_score = (0.65 * cos_eff + 0.20 * recency + 0.15 * norm_imp + rl_bonus + recall_bonus + tag_bonus).clamp(0.0, 1.0);
             let score = (raw_score * 10_000.0).round() / 10_000.0;
 
             if score >= similarity_threshold && cos_eff >= min_cosine {
@@ -506,6 +795,8 @@ impl MemoryStore {
                     category,
                     importance,
                     source_session_id: src_sid,
+                    access_count,
+                    tags: tags_vec,
                     created_at,
                     updated_at,
                     cosine_similarity: (cos_eff * 10_000.0).round() / 10_000.0,
@@ -1026,6 +1317,7 @@ impl MemoryStore {
         }
         let c_del = conn.execute("DELETE FROM core_memories WHERE user_id = ?1;", params![uid]).unwrap_or(0);
         let e_del = conn.execute("DELETE FROM episodic_memories WHERE user_id = ?1;", params![uid]).unwrap_or(0);
+        let _ = conn.execute("DELETE FROM memory_relations WHERE user_id = ?1;", params![uid]);
         let t_del = conn.execute("DELETE FROM session_turns WHERE user_id = ?1;", params![uid]).unwrap_or(0);
         let s_del = conn.execute("DELETE FROM session_summaries WHERE user_id = ?1;", params![uid]).unwrap_or(0);
         serde_json::json!({
@@ -1038,18 +1330,20 @@ impl MemoryStore {
 
     pub fn count_memories(&self) -> serde_json::Value {
         let Ok(conn) = self.db.open() else {
-            return serde_json::json!({"core": 0, "episodic": 0, "summaries": 0, "turns": 0});
+            return serde_json::json!({"core": 0, "episodic": 0, "relations": 0, "summaries": 0, "turns": 0});
         };
         let core: i64 = conn.query_row("SELECT COUNT(*) FROM core_memories;", [], |r| r.get(0)).unwrap_or(0);
         let episodic: i64 = conn.query_row("SELECT COUNT(*) FROM episodic_memories;", [], |r| r.get(0)).unwrap_or(0);
+        let relations: i64 = conn.query_row("SELECT COUNT(*) FROM memory_relations;", [], |r| r.get(0)).unwrap_or(0);
         let summaries: i64 = conn.query_row("SELECT COUNT(*) FROM session_summaries;", [], |r| r.get(0)).unwrap_or(0);
         let turns: i64 = conn.query_row("SELECT COUNT(*) FROM session_turns;", [], |r| r.get(0)).unwrap_or(0);
-        serde_json::json!({"core": core, "episodic": episodic, "summaries": summaries, "turns": turns})
+        serde_json::json!({"core": core, "episodic": episodic, "relations": relations, "summaries": summaries, "turns": turns})
     }
 
     pub fn export_snapshot(&self) -> crate::memory::hybrid_sync::MemorySnapshot {
         let mut core_memories = Vec::new();
         let mut episodic_memories = Vec::new();
+        let mut memory_relations = Vec::new();
         let mut session_summaries = Vec::new();
         if let Ok(conn) = self.db.open() {
             if let Ok(mut stmt) = conn.prepare("SELECT id, user_id, key, value, updated_at FROM core_memories ORDER BY updated_at ASC;") {
@@ -1059,9 +1353,16 @@ impl MemoryStore {
                     core_memories = rows.filter_map(|x| x.ok()).collect();
                 }
             }
-            if let Ok(mut stmt) = conn.prepare("SELECT id, user_id, fact, category, importance, source_session_id, created_at, updated_at FROM episodic_memories ORDER BY updated_at DESC LIMIT 1000;") {
+            if let Ok(mut stmt) = conn.prepare("SELECT id, user_id, fact, category, importance, source_session_id, COALESCE(access_count, 0), last_accessed_at, COALESCE(tags, '[]'), created_at, updated_at FROM episodic_memories ORDER BY updated_at DESC LIMIT 1000;") {
                 if let Ok(rows) = stmt.query_map([], map_episodic_row) {
                     episodic_memories = rows.filter_map(|x| x.ok()).collect();
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare("SELECT id, user_id, source_id, target_id, relation_type, detail, weight, created_at FROM memory_relations ORDER BY created_at DESC LIMIT 1500;") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok(MemoryRelation { id: r.get(0)?, user_id: r.get(1)?, source_id: r.get(2)?, target_id: r.get(3)?, relation_type: r.get(4)?, detail: r.get(5)?, weight: r.get(6)?, created_at: r.get(7)? })
+                }) {
+                    memory_relations = rows.filter_map(|x| x.ok()).collect();
                 }
             }
             if let Ok(mut stmt) = conn.prepare("SELECT session_id, user_id, summary, last_summarized_msg_id, updated_at FROM session_summaries ORDER BY updated_at DESC LIMIT 200;") {
@@ -1073,10 +1374,11 @@ impl MemoryStore {
             }
         }
         crate::memory::hybrid_sync::MemorySnapshot {
-            version: 1,
+            version: 2,
             exported_at: Utc::now().to_rfc3339(),
             core_memories,
             episodic_memories,
+            memory_relations,
             session_summaries,
         }
     }
@@ -1084,6 +1386,7 @@ impl MemoryStore {
     pub fn merge_snapshot(&self, snap: &crate::memory::hybrid_sync::MemorySnapshot) -> serde_json::Value {
         let mut core_merged = 0usize;
         let mut ep_merged = 0usize;
+        let mut rel_merged = 0usize;
         let mut sum_merged = 0usize;
         if let Ok(conn) = self.db.open() {
             for c in &snap.core_memories {
@@ -1098,14 +1401,24 @@ impl MemoryStore {
             }
             for e in &snap.episodic_memories {
                 let emb_json = serde_json::to_string(&embed_text(&e.fact)).unwrap_or_else(|_| "[]".into());
+                let tags_json = serde_json::to_string(&e.tags).unwrap_or_else(|_| "[]".into());
                 if conn.execute(
-                    "INSERT INTO episodic_memories (id, user_id, fact, category, importance, embedding, source_session_id, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT(id) DO UPDATE SET fact = excluded.fact, category = excluded.category, importance = excluded.importance, embedding = excluded.embedding, updated_at = excluded.updated_at
+                    "INSERT INTO episodic_memories (id, user_id, fact, category, importance, embedding, source_session_id, access_count, last_accessed_at, tags, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     ON CONFLICT(id) DO UPDATE SET fact = excluded.fact, category = excluded.category, importance = excluded.importance, embedding = excluded.embedding, tags = excluded.tags, access_count = MAX(episodic_memories.access_count, excluded.access_count), updated_at = excluded.updated_at
                      WHERE excluded.updated_at > episodic_memories.updated_at;",
-                    params![e.id, e.user_id, e.fact, e.category, e.importance, emb_json, e.source_session_id, e.created_at, e.updated_at],
+                    params![e.id, e.user_id, e.fact, e.category, e.importance, emb_json, e.source_session_id, e.access_count, e.last_accessed_at, tags_json, e.created_at, e.updated_at],
                 ).map(|n| n > 0).unwrap_or(false) {
                     ep_merged += 1;
+                }
+            }
+            for rel in &snap.memory_relations {
+                if conn.execute(
+                    "INSERT OR IGNORE INTO memory_relations (id, user_id, source_id, target_id, relation_type, detail, weight, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+                    params![rel.id, rel.user_id, rel.source_id, rel.target_id, rel.relation_type, rel.detail, rel.weight, rel.created_at],
+                ).map(|n| n > 0).unwrap_or(false) {
+                    rel_merged += 1;
                 }
             }
             for s in &snap.session_summaries {
@@ -1120,7 +1433,7 @@ impl MemoryStore {
                 }
             }
         }
-        serde_json::json!({"core_merged": core_merged, "episodic_merged": ep_merged, "summaries_merged": sum_merged})
+        serde_json::json!({"core_merged": core_merged, "episodic_merged": ep_merged, "relations_merged": rel_merged, "summaries_merged": sum_merged})
     }
 }
 
@@ -1138,6 +1451,8 @@ fn map_turn_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionTurn> {
 }
 
 fn map_episodic_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodicMemory> {
+    let tags_raw: String = r.get(8)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
     Ok(EpisodicMemory {
         id: r.get(0)?,
         user_id: r.get(1)?,
@@ -1145,7 +1460,10 @@ fn map_episodic_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodicMemory> {
         category: r.get(3)?,
         importance: r.get(4)?,
         source_session_id: r.get(5)?,
-        created_at: r.get(6)?,
-        updated_at: r.get(7)?,
+        access_count: r.get(6)?,
+        last_accessed_at: r.get(7)?,
+        tags,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
     })
 }

@@ -1762,9 +1762,12 @@ pub async fn run_collaborative_agent_with_user_and_language(
     let exp_trig = pre.explicit_trigger;
     let ok_reply = reply_status == "completed";
     let cfg_bg = settings.clone();
+    let gw_bg = gateway.clone();
     tokio::spawn(async move {
         if !exp_trig && ok_reply {
-            let applied = ext_bg.extract_and_apply(&uid_bg, &sid_bg, &q_bg, &rep_bg, &recent_bg);
+            let applied = ext_bg
+                .extract_and_apply_with_llm(Some(&gw_bg), Some(&cfg_bg), &uid_bg, &sid_bg, &q_bg, &rep_bg, &recent_bg)
+                .await;
             if !applied.is_empty() {
                 crate::memory::hybrid_sync::maybe_push_debounced(db_bg.clone(), cfg_bg);
             }

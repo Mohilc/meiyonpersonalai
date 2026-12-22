@@ -1365,6 +1365,7 @@ async fn list_3tier_memories(
     let mm = MemoryManager::new(st.db.clone());
     let core = mm.store.get_core_memories(&uid);
     let episodic = mm.store.list_episodic_memories(&uid, q.category.as_deref(), q.limit.unwrap_or(100) as i64);
+    let relations = mm.store.list_memory_relations(&uid, 100);
     let summary = mm.store.get_session_summary(&uid, sid);
     let recent = mm.store.get_recent_session_messages(&uid, sid, 8);
     (StatusCode::OK, Json(json!({
@@ -1372,6 +1373,7 @@ async fn list_3tier_memories(
         "session_id": sid,
         "core_memories": core,
         "episodic_memories": episodic,
+        "memory_relations": relations,
         "session_summary": summary,
         "recent_messages": recent,
     }))).into_response()

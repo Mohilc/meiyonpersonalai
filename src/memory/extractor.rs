@@ -1,5 +1,7 @@
 //! Atomic Write-Path, Conflict Resolution (ADD/UPDATE/DELETE/NOOP) & Rolling Summarizer.
 
+use crate::config::AppSettings;
+use crate::gateway::GatewayState;
 use crate::memory::store::{tokenize_terms, MemoryStore, ScoredEpisodicMemory, SessionTurn};
 use crate::security::isolate_untrusted_content;
 use regex::Regex;
@@ -7,6 +9,78 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmMemoryAction {
+    pub action: String,
+    #[serde(default)]
+    pub fact: String,
+    #[serde(default = "def_llm_cat")]
+    pub category: String,
+    #[serde(default = "def_llm_imp")]
+    pub importance: i64,
+    #[serde(default)]
+    pub is_core: bool,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub target_id: Option<String>,
+}
+
+fn def_llm_cat() -> String { "fact".into() }
+fn def_llm_imp() -> i64 { 4 }
+
+/// Splits multi-fact compound utterances into independent clauses while preserving URLs and versions like `3.11` / `Fly.io`.
+pub fn split_compound_clauses(raw: &str, max_clauses: usize) -> Vec<String> {
+    static SUBJECT_AND_RE: OnceLock<Regex> = OnceLock::new();
+    static SEP_RE: OnceLock<Regex> = OnceLock::new();
+    let subj_and = SUBJECT_AND_RE.get_or_init(|| {
+        Regex::new(r"(?i),?\s+and\s+(?:also\s+)?(i\b|my\b|we\b|our\b|user\b)").unwrap()
+    });
+    let sep = SEP_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:;\s*|\.\s+|\n+|,\s+and\s+(?:also\s+)?)").unwrap()
+    });
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let normalized = subj_and.replace_all(clean, "; $1");
+    let parts: Vec<String> = sep
+        .split(&normalized)
+        .map(|s| s.trim().trim_matches(|c: char| matches!(c, ',' | ';' | '.')).trim().to_string())
+        .filter(|s| s.chars().count() >= 6)
+        .take(max_clauses.max(1))
+        .collect();
+    if parts.is_empty() {
+        vec![clean.to_string()]
+    } else {
+        parts
+    }
+}
+
+pub fn parse_llm_memory_actions(raw_llm: &str) -> Vec<LlmMemoryAction> {
+    let stripped = crate::gateway::clean_model_reply_text(raw_llm);
+    let trimmed = stripped.trim();
+    let no_fence = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|s| s.trim())
+        .and_then(|s| s.strip_suffix("```").or(Some(s)))
+        .unwrap_or(trimmed)
+        .trim();
+
+    if let Ok(arr) = serde_json::from_str::<Vec<LlmMemoryAction>>(no_fence) {
+        return arr;
+    }
+    if let (Some(start), Some(end)) = (no_fence.find('['), no_fence.rfind(']')) {
+        if end > start {
+            if let Ok(arr) = serde_json::from_str::<Vec<LlmMemoryAction>>(&no_fence[start..=end]) {
+                return arr;
+            }
+        }
+    }
+    Vec::new()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryIntentInfo {
@@ -286,22 +360,22 @@ impl MemoryExtractor {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let candidates = self.find_top_candidates(
-            user_id,
-            if intent_info.payload.is_empty() { clean_user } else { &intent_info.payload },
-            &recent_ctx,
-            3,
-        );
+        let base_payload = if intent_info.payload.is_empty() {
+            clean_user
+        } else {
+            &intent_info.payload
+        };
 
         let mut results = Vec::new();
 
         if intent_info.intent == "FORGET" {
+            let candidates = self.find_top_candidates(user_id, base_payload, &recent_ctx, 3);
             if let Some(top) = candidates.first() {
                 if self.store.delete_episodic_memory(&top.id, Some(user_id)) {
                     results.push(json!({"action": "DELETE", "deleted_id": top.id, "fact": top.fact}));
                 }
             } else {
-                let hits = self.store.search_episodic_memories(user_id, &intent_info.payload, 1, 0.25, 0.05);
+                let hits = self.store.search_episodic_memories(user_id, base_payload, 1, 0.25, 0.05);
                 if let Some(h) = hits.first() {
                     if self.store.delete_episodic_memory(&h.id, Some(user_id)) {
                         results.push(json!({"action": "DELETE", "deleted_id": h.id, "fact": h.fact}));
@@ -325,74 +399,223 @@ impl MemoryExtractor {
             return results;
         }
 
-        let raw_fact = distill_atomic_fact(if intent_info.payload.is_empty() { clean_user } else { &intent_info.payload });
-        if raw_fact.is_empty() {
-            return results;
-        }
-        if crate::gateway::security::scan_text(&raw_fact).flagged
-            || crate::gateway::security::scan_text(clean_user).flagged
-        {
+        if crate::gateway::security::scan_text(clean_user).flagged {
             results.push(json!({"action": "BLOCKED", "reason": "Memory poisoning attempt blocked by security scanner"}));
             return results;
         }
-        if contains_sensitive_secret(clean_user) || contains_sensitive_secret(&raw_fact) {
+        if contains_sensitive_secret(clean_user) {
             results.push(json!({"action": "SKIPPED_SECRET", "reason": "Refused to store password, token, OTP, or API key in memory"}));
             return results;
         }
 
-        let (cat, imp, is_core, core_key) = infer_category_and_importance(&raw_fact, &intent_info.intent);
-        if is_core && !core_key.is_empty() {
-            if let Ok(core) = self.store.upsert_core_memory(user_id, &core_key, &raw_fact) {
-                results.push(json!({"action": "ADD", "tier": "core", "memory": core}));
-            }
-            return results;
-        }
+        let clauses = if intent_info.intent == "CORRECTION" {
+            vec![base_payload.to_string()]
+        } else {
+            split_compound_clauses(base_payload, 5)
+        };
 
-        if let Some(top) = candidates.first() {
-            let is_corr = intent_info.intent == "CORRECTION"
-                || Regex::new(r"(?i)\b(?:switched|moved|migrated|changed|instead|actually|now use)\b").unwrap().is_match(clean_user);
-            if is_corr {
-                let updated_fact = resolve_correction_fact(&intent_info.payload, &top.fact);
-                if let Ok(Some(upd)) = self.store.update_episodic_memory(
-                    &top.id,
-                    user_id,
-                    &updated_fact,
-                    Some(cat),
-                    Some(imp.max(top.importance)),
-                    Some(session_id),
-                ) {
-                    results.push(json!({"action": "UPDATE", "tier": "episodic", "memory": upd}));
-                    return results;
+        let mut created_ids: Vec<String> = Vec::new();
+        for clause in clauses {
+            if intent_info.intent == "PASSIVE" && !is_meaningful_passive(&clause) {
+                continue;
+            }
+            let raw_fact = distill_atomic_fact(&clause);
+            if raw_fact.is_empty() || crate::gateway::security::scan_text(&raw_fact).flagged {
+                continue;
+            }
+            if contains_sensitive_secret(&raw_fact) {
+                results.push(json!({"action": "SKIPPED_SECRET", "reason": "Refused to store sensitive secret"}));
+                continue;
+            }
+
+            let candidates = self.find_top_candidates(user_id, &clause, &recent_ctx, 3);
+            let (cat, imp, is_core, core_key) = infer_category_and_importance(&raw_fact, &intent_info.intent);
+            if is_core && !core_key.is_empty() {
+                if let Ok(core) = self.store.upsert_core_memory(user_id, &core_key, &raw_fact) {
+                    results.push(json!({"action": "ADD", "tier": "core", "memory": core}));
+                }
+                continue;
+            }
+
+            if let Some(top) = candidates.first() {
+                let is_corr = intent_info.intent == "CORRECTION"
+                    || Regex::new(r"(?i)\b(?:switched|moved|migrated|changed|instead|actually|now use)\b").unwrap().is_match(clean_user);
+                if is_corr {
+                    let updated_fact = resolve_correction_fact(&clause, &top.fact);
+                    if let Ok(Some(upd)) = self.store.update_episodic_memory(
+                        &top.id,
+                        user_id,
+                        &updated_fact,
+                        Some(cat),
+                        Some(imp.max(top.importance)),
+                        Some(session_id),
+                    ) {
+                        created_ids.push(upd.id.clone());
+                        results.push(json!({"action": "UPDATE", "tier": "episodic", "memory": upd}));
+                        continue;
+                    }
+                }
+
+                let new_t: HashSet<String> = tokenize_terms(&raw_fact).into_iter().collect();
+                let old_t: HashSet<String> = tokenize_terms(&top.fact).into_iter().collect();
+                let union = new_t.union(&old_t).count().max(1) as f64;
+                let inter = new_t.intersection(&old_t).count() as f64;
+                let overlap = inter / union;
+                if overlap >= 0.72 || top.cosine_similarity >= 0.88 {
+                    continue; // NOOP duplicate or near-identical paraphrase
+                }
+                if overlap >= 0.55 && top.cosine_similarity >= 0.65 {
+                    if let Ok(Some(upd)) = self.store.update_episodic_memory(
+                        &top.id,
+                        user_id,
+                        &raw_fact,
+                        Some(cat),
+                        Some(imp.max(top.importance)),
+                        Some(session_id),
+                    ) {
+                        created_ids.push(upd.id.clone());
+                        results.push(json!({"action": "UPDATE", "tier": "episodic", "memory": upd}));
+                        continue;
+                    }
                 }
             }
 
-            let new_t: HashSet<String> = tokenize_terms(&raw_fact).into_iter().collect();
-            let old_t: HashSet<String> = tokenize_terms(&top.fact).into_iter().collect();
-            let union = new_t.union(&old_t).count().max(1) as f64;
-            let inter = new_t.intersection(&old_t).count() as f64;
-            let overlap = inter / union;
-            if overlap >= 0.72 || top.cosine_similarity >= 0.88 {
-                return results; // NOOP duplicate or near-identical paraphrase
-            }
-            if overlap >= 0.55 && top.cosine_similarity >= 0.65 {
-                if let Ok(Some(upd)) = self.store.update_episodic_memory(
-                    &top.id,
-                    user_id,
-                    &raw_fact,
-                    Some(cat),
-                    Some(imp.max(top.importance)),
-                    Some(session_id),
-                ) {
-                    results.push(json!({"action": "UPDATE", "tier": "episodic", "memory": upd}));
-                    return results;
-                }
+            if let Ok(added) = self.store.add_episodic_memory(user_id, &raw_fact, cat, imp, Some(session_id)) {
+                created_ids.push(added.id.clone());
+                results.push(json!({"action": "ADD", "tier": "episodic", "memory": added}));
             }
         }
 
-        if let Ok(added) = self.store.add_episodic_memory(user_id, &raw_fact, cat, imp, Some(session_id)) {
-            results.push(json!({"action": "ADD", "tier": "episodic", "memory": added}));
+        // Explicitly link co-extracted facts from the same turn into the knowledge graph
+        if created_ids.len() >= 2 {
+            let anchor = &created_ids[0];
+            for peer in &created_ids[1..] {
+                let _ = self.store.add_memory_relation(user_id, anchor, peer, "cousin", "co-mentioned in turn", 0.75);
+            }
         }
         results
+    }
+
+    /// LLM-assisted atomic extraction & conflict resolution with safe fallback to multi-clause heuristics.
+    pub async fn extract_and_apply_with_llm(
+        &self,
+        gateway: Option<&GatewayState>,
+        settings: Option<&AppSettings>,
+        user_id: &str,
+        session_id: &str,
+        user_message: &str,
+        assistant_message: &str,
+        recent_turns: &[SessionTurn],
+    ) -> Vec<Value> {
+        let (Some(gw), Some(cfg)) = (gateway, settings) else {
+            return self.extract_and_apply(user_id, session_id, user_message, assistant_message, recent_turns);
+        };
+        let has_llm = cfg.ai_provider != "local_heuristic"
+            && (!cfg.nvidia_key_pool("general").is_empty() || !cfg.gemini_api_key.trim().is_empty());
+        let iso = isolate_untrusted_content(user_message);
+        if !has_llm || iso.flagged || contains_sensitive_secret(user_message) || chatter_re().is_match(user_message.trim()) {
+            return self.extract_and_apply(user_id, session_id, user_message, assistant_message, recent_turns);
+        }
+
+        let existing = self.find_top_candidates(user_id, user_message, "", 3);
+        let cand_list: String = if existing.is_empty() {
+            "None".to_string()
+        } else {
+            existing
+                .iter()
+                .map(|m| format!("- id={} | {}", m.id, m.fact))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let prompt = format!(
+            "Extract up to 3 durable, standalone 3rd-person atomic facts/rules/preferences from this turn (NO chatter, NO secrets/passwords/tokens).\n\
+            Existing similar memories:\n{}\n\nUser said: \"{}\"\n\
+            Return ONLY a JSON array: [{{\"action\":\"ADD\"|\"UPDATE\"|\"DELETE\"|\"NOOP\",\"fact\":\"...\",\"category\":\"preference\"|\"fact\"|\"rule\"|\"task_outcome\",\"importance\":1-5,\"is_core\":false,\"key\":\"\",\"target_id\":null}}]",
+            cand_list,
+            iso.safe_text.chars().take(500).collect::<String>()
+        );
+        let Some(raw) = crate::services::llm::generate_completion(
+            gw,
+            cfg,
+            &prompt,
+            Some("You are a strict JSON memory extractor. Never output secrets or filler."),
+            &[],
+            "fast",
+            320,
+            0.15,
+        )
+        .await else {
+            return self.extract_and_apply(user_id, session_id, user_message, assistant_message, recent_turns);
+        };
+
+        let actions = parse_llm_memory_actions(&raw);
+        if actions.is_empty() {
+            return self.extract_and_apply(user_id, session_id, user_message, assistant_message, recent_turns);
+        }
+
+        let mut results = Vec::new();
+        let mut created_ids = Vec::new();
+        for item in actions.into_iter().take(4) {
+            let act = item.action.trim().to_uppercase();
+            if act == "NOOP" {
+                continue;
+            }
+            if crate::gateway::security::scan_text(&item.fact).flagged || contains_sensitive_secret(&item.fact) {
+                continue;
+            }
+            match act.as_str() {
+                "DELETE" => {
+                    if let Some(tid) = item.target_id.as_deref() {
+                        if self.store.delete_episodic_memory(tid, Some(user_id)) {
+                            results.push(json!({"action": "DELETE", "deleted_id": tid}));
+                        }
+                    }
+                }
+                "UPDATE" if !item.fact.trim().is_empty() => {
+                    if let Some(tid) = item.target_id.as_deref() {
+                        if let Ok(Some(upd)) = self.store.update_episodic_memory(
+                            tid,
+                            user_id,
+                            &item.fact,
+                            Some(&item.category),
+                            Some(item.importance),
+                            Some(session_id),
+                        ) {
+                            created_ids.push(upd.id.clone());
+                            results.push(json!({"action": "UPDATE", "tier": "episodic", "memory": upd, "extractor": "llm"}));
+                            continue;
+                        }
+                    }
+                    if let Ok(added) = self.store.add_episodic_memory(user_id, &item.fact, &item.category, item.importance, Some(session_id)) {
+                        created_ids.push(added.id.clone());
+                        results.push(json!({"action": "ADD", "tier": "episodic", "memory": added, "extractor": "llm"}));
+                    }
+                }
+                "ADD" if !item.fact.trim().is_empty() => {
+                    if item.is_core && !item.key.trim().is_empty() {
+                        if let Ok(core) = self.store.upsert_core_memory(user_id, &item.key, &item.fact) {
+                            results.push(json!({"action": "ADD", "tier": "core", "memory": core, "extractor": "llm"}));
+                        }
+                    } else if let Ok(added) = self.store.add_episodic_memory(user_id, &item.fact, &item.category, item.importance, Some(session_id)) {
+                        created_ids.push(added.id.clone());
+                        results.push(json!({"action": "ADD", "tier": "episodic", "memory": added, "extractor": "llm"}));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if created_ids.len() >= 2 {
+            let anchor = &created_ids[0];
+            for peer in &created_ids[1..] {
+                let _ = self.store.add_memory_relation(user_id, anchor, peer, "cousin", "co-extracted by LLM", 0.8);
+            }
+        }
+        if results.is_empty() {
+            self.extract_and_apply(user_id, session_id, user_message, assistant_message, recent_turns)
+        } else {
+            results
+        }
     }
 
     pub fn maybe_summarize_session(&self, user_id: &str, session_id: &str, window_size: usize) -> Option<String> {
