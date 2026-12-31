@@ -25,11 +25,24 @@ pub struct MemoryManager {
 }
 
 impl MemoryManager {
+    pub fn default_window_size() -> usize {
+        std::env::var("MEIYON_MEMORY_WINDOW")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(8, 50))
+            .unwrap_or(20)
+    }
+
     pub fn new(db: Db) -> Self {
         let store = MemoryStore::new(db);
         let extractor = MemoryExtractor::new(store.clone());
         let retriever = MemoryRetriever::new(store.clone());
-        Self { store, extractor, retriever, window_size: 8 }
+        Self {
+            store,
+            extractor,
+            retriever,
+            window_size: Self::default_window_size(),
+        }
     }
 
     pub fn prepare_context(

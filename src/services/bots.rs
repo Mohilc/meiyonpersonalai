@@ -53,9 +53,10 @@ fn is_authorized_telegram(settings: &AppSettings, sender_id: &str) -> bool {
     }
     let sid = sender_id.trim();
     !sid.is_empty()
-        && allowed
-            .split(',')
-            .any(|entry| !entry.trim().is_empty() && entry.trim() == sid)
+        && allowed.split(',').any(|entry| {
+            let clean = entry.trim().trim_matches('"').trim_matches('\'');
+            !clean.is_empty() && clean == sid
+        })
 }
 
 pub fn is_authorized_sender(settings: &AppSettings, sender_id: &str, platform: &str) -> bool {
@@ -83,8 +84,33 @@ fn is_paired_in_db(db: &Db, sender_id: &str, platform: &str) -> bool {
         .optional()
         .unwrap_or(None);
     stored
-        .map(|val| val.split(',').any(|x| !x.trim().is_empty() && x.trim() == sid))
+        .map(|val| {
+            val.split(',').any(|x| {
+                let clean = x.trim().trim_matches('"').trim_matches('\'');
+                !clean.is_empty() && clean == sid
+            })
+        })
         .unwrap_or(false)
+}
+
+fn log_unauthorized_telegram(settings: &AppSettings, sender_id: &str) {
+    let allowed_configured = !settings.telegram_allowed_chat_id.trim().is_empty();
+    let mode = if allowed_configured {
+        "allowlist_mismatch"
+    } else {
+        "no_owner_configured"
+    };
+    let hint = if allowed_configured {
+        "Verify TELEGRAM_ALLOWED_CHAT_ID matches this chat_id (comma-separated for multiple IDs)"
+    } else {
+        "Set TELEGRAM_ALLOWED_CHAT_ID=<chat_id> or send /pair <code> from the startup log"
+    };
+    tracing::warn!(
+        "Telegram owner guard blocked chat_id={} (reason={}). {}.",
+        sender_id.trim(),
+        mode,
+        hint
+    );
 }
 
 fn active_conv_setting_key(platform: &str, sender_id: &str) -> String {
@@ -199,13 +225,19 @@ pub async fn handle_incoming_text_with_full_context(
                         params![sender_id.trim()],
                     );
                 }
+                tracing::info!("Telegram owner paired cleanly via /pair for chat_id={}", sender_id.trim());
+                crate::memory::hybrid_sync::maybe_push_debounced(db.clone(), settings.clone());
                 return "Paired and ready! What can I help you with?".into();
             }
+            tracing::warn!("Telegram /pair attempt failed for chat_id={}", sender_id.trim());
             return "That pairing code didn't match.".into();
         }
     }
 
     if !is_authorized_sender(settings, sender_id, platform) && !is_paired_in_db(db, sender_id, platform) {
+        if platform == "telegram" {
+            log_unauthorized_telegram(settings, sender_id);
+        }
         return "Hi — this assistant is private and currently locked to its owner.".into();
     }
     if clean.is_empty() {
@@ -242,6 +274,7 @@ pub async fn handle_incoming_text_with_full_context(
         return match mm.store.create_conversation("default", title_hint, platform) {
             Ok(c) => {
                 set_active_conversation_id(db, platform, sender_id, &c.id);
+                crate::memory::hybrid_sync::maybe_push_debounced(db.clone(), settings.clone());
                 let short_id: String = c.id.chars().take(8).collect();
                 format!(
                     "Started a fresh conversation: *{}* (`{}`).\nYour long-term core & episodic memories across past chats remain active — just send your next message.",
@@ -299,6 +332,7 @@ pub async fn handle_incoming_text_with_full_context(
         return match resolved {
             Some(c) => {
                 set_active_conversation_id(db, platform, sender_id, &c.id);
+                crate::memory::hybrid_sync::maybe_push_debounced(db.clone(), settings.clone());
                 let msgs = mm.store.get_conversation_messages("default", &c.id, 200);
                 let tail: Vec<String> = msgs
                     .iter()
@@ -774,6 +808,7 @@ pub async fn handle_telegram_message_payload(
         && !is_authorized_sender(settings, &chat_id, "telegram")
         && !is_paired_in_db(db, &chat_id, "telegram")
     {
+        log_unauthorized_telegram(settings, &chat_id);
         let reply = "Hi — this assistant is private and currently locked to its owner.".to_string();
         send_telegram_message(client, settings, &chat_id, &reply).await;
         return Some(reply);

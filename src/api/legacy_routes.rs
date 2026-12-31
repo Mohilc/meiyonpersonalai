@@ -37,6 +37,7 @@ struct CommonQuery {
     status: Option<String>,
     category: Option<String>,
     limit: Option<usize>,
+    before_id: Option<i64>,
     q: Option<String>,
     query: Option<String>,
     user_id: Option<String>,
@@ -1247,8 +1248,19 @@ async fn get_conversation(
     let mm = MemoryManager::new(st.db.clone());
     match mm.store.get_conversation(&uid, &conversation_id) {
         Ok(Some(conv)) => {
-            let messages = mm.store.get_conversation_messages(&uid, &conversation_id, q.limit.unwrap_or(200));
-            (StatusCode::OK, Json(json!({"conversation": conv, "messages": messages}))).into_response()
+            let lim = q.limit.unwrap_or(200).clamp(1, 500);
+            let mut messages = mm.store.get_conversation_messages_before(&uid, &conversation_id, q.before_id, lim + 1);
+            let has_more = messages.len() > lim;
+            if has_more {
+                messages.remove(0);
+            }
+            let next_before_id = has_more.then(|| messages.first().map(|m| m.id)).flatten();
+            (StatusCode::OK, Json(json!({
+                "conversation": conv,
+                "messages": messages,
+                "has_more": has_more,
+                "next_before_id": next_before_id,
+            }))).into_response()
         }
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "Conversation not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1307,8 +1319,19 @@ async fn list_conversation_messages(
     let mm = MemoryManager::new(st.db.clone());
     match mm.store.get_conversation(&uid, &conversation_id) {
         Ok(Some(_)) => {
-            let messages = mm.store.get_conversation_messages(&uid, &conversation_id, q.limit.unwrap_or(200));
-            (StatusCode::OK, Json(json!({"conversation_id": conversation_id, "messages": messages}))).into_response()
+            let lim = q.limit.unwrap_or(200).clamp(1, 500);
+            let mut messages = mm.store.get_conversation_messages_before(&uid, &conversation_id, q.before_id, lim + 1);
+            let has_more = messages.len() > lim;
+            if has_more {
+                messages.remove(0);
+            }
+            let next_before_id = has_more.then(|| messages.first().map(|m| m.id)).flatten();
+            (StatusCode::OK, Json(json!({
+                "conversation_id": conversation_id,
+                "messages": messages,
+                "has_more": has_more,
+                "next_before_id": next_before_id,
+            }))).into_response()
         }
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "Conversation not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1367,7 +1390,7 @@ async fn list_3tier_memories(
     let episodic = mm.store.list_episodic_memories(&uid, q.category.as_deref(), q.limit.unwrap_or(100) as i64);
     let relations = mm.store.list_memory_relations(&uid, 100);
     let summary = mm.store.get_session_summary(&uid, sid);
-    let recent = mm.store.get_recent_session_messages(&uid, sid, 8);
+    let recent = mm.store.get_recent_session_messages(&uid, sid, mm.window_size);
     (StatusCode::OK, Json(json!({
         "user_id": uid,
         "session_id": sid,

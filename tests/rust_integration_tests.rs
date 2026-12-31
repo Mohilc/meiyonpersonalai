@@ -2297,9 +2297,9 @@ async fn test_memory_graph_multiclause_recall_and_llm_parser() {
     let qec_row = all_ep.iter().find(|m| m.id == m_qec.id).unwrap();
     assert!(qec_row.access_count >= 1);
 
-    // 4. Hybrid snapshot v2 exports & restores memory_relations cleanly, and API returns them
+    // 4. Hybrid snapshot v3 exports & restores memory_relations cleanly, and API returns them
     let snap = store.export_snapshot();
-    assert_eq!(snap.version, 2);
+    assert_eq!(snap.version, 3);
     assert!(!snap.memory_relations.is_empty());
 
     let api_mem: Value = h
@@ -2319,4 +2319,223 @@ async fn test_memory_graph_multiclause_recall_and_llm_parser() {
     assert!(!rels_after
         .iter()
         .any(|r| r.source_id == m_qec.id || r.target_id == m_qec.id));
+}
+
+#[tokio::test]
+async fn test_source_review_six_fixes_end_to_end() {
+    use meiyon::memory::extractor::MemoryExtractor;
+    use meiyon::memory::store::{MemoryStore, SessionTurn};
+    use meiyon::security::{decrypt_secret, encrypt_secret};
+    use meiyon::services::agents::build_llm_history_values;
+    use meiyon::services::bots::is_authorized_sender;
+    use meiyon::services::llm::{generate_contextual_fallback_with_context, has_usable_llm};
+
+    let h = setup_test_server().await;
+
+    // 1. Telegram owner guard stays strictly fail-closed & accepts quoted/whitespace allowlist entries
+    let mut tg_cfg = h.state.settings.read().unwrap().clone();
+    tg_cfg.telegram_allow_open_dm = false;
+    tg_cfg.telegram_allowed_chat_id = " \"7735841586\" , '123456' ".into();
+    assert!(is_authorized_sender(&tg_cfg, "7735841586", "telegram"));
+    assert!(is_authorized_sender(&tg_cfg, "123456", "telegram"));
+    assert!(!is_authorized_sender(&tg_cfg, "999999", "telegram"));
+    tg_cfg.telegram_allowed_chat_id = String::new();
+    assert!(!is_authorized_sender(&tg_cfg, "7735841586", "telegram"));
+
+    // 2. Non-NVIDIA LLM routes are allowed while local_heuristic remains disabled
+    let mut llm_cfg = h.state.settings.read().unwrap().clone();
+    llm_cfg.nvidia_general_key.clear();
+    llm_cfg.nvidia_reasoning_key.clear();
+    llm_cfg.nvidia_muse_key.clear();
+    llm_cfg.nvidia_mistral_key.clear();
+    llm_cfg.ai_api_key.clear();
+    llm_cfg.fine_tuned_model_enabled = false;
+    llm_cfg.gemini_api_key = "test-gemini-key".into();
+    llm_cfg.ai_provider = "gemini".into();
+    assert!(has_usable_llm(&llm_cfg, "fast"));
+    llm_cfg.gemini_api_key.clear();
+    llm_cfg.fine_tuned_model_enabled = true;
+    llm_cfg.ai_provider = "ollama_local".into();
+    assert!(has_usable_llm(&llm_cfg, "general"));
+    llm_cfg.fine_tuned_model_enabled = false;
+    llm_cfg.ai_api_key = "sk-custom-test".into();
+    llm_cfg.ai_provider = "custom".into();
+    assert!(has_usable_llm(&llm_cfg, "general"));
+    llm_cfg.ai_provider = "local_heuristic".into();
+    assert!(!has_usable_llm(&llm_cfg, "fast"));
+
+    // 3. Contextual fallback answers from memory/recent turns without generic greetings or feature ads
+    let sample_turns = vec![
+        SessionTurn {
+            id: 1,
+            session_id: "s1".into(),
+            user_id: "default".into(),
+            role: "user".into(),
+            content: "My capstone uses Rust Axum and SQLite WAL for low-latency memory.".into(),
+            client_message_id: None,
+            status: "completed".into(),
+            created_at: "2026-12-31T00:00:00Z".into(),
+        },
+        SessionTurn {
+            id: 2,
+            session_id: "s1".into(),
+            user_id: "default".into(),
+            role: "assistant".into(),
+            content: "Interrupted partial reply".into(),
+            client_message_id: None,
+            status: "failed".into(),
+            created_at: "2026-12-31T00:00:01Z".into(),
+        },
+    ];
+    let fb_mem = generate_contextual_fallback_with_context(
+        &h.state.db,
+        "What is my primary stack?",
+        &sample_turns,
+        "<user_memory>\n- User primary stack is Rust Axum with SQLite WAL\n</user_memory>",
+    );
+    assert!(fb_mem.contains("Rust Axum"), "expected memory-grounded reply, got: {}", fb_mem);
+    assert!(!fb_mem.starts_with("Good morning") && !fb_mem.starts_with("Good afternoon") && !fb_mem.starts_with("Good evening"));
+
+    let fb_prev = generate_contextual_fallback_with_context(
+        &h.state.db,
+        "What did I say earlier about that?",
+        &sample_turns,
+        "",
+    );
+    assert!(fb_prev.contains("capstone uses Rust Axum"), "expected prior-turn recall, got: {}", fb_prev);
+
+    let fb_unknown = generate_contextual_fallback_with_context(&h.state.db, "Explain stabilizer decoding", &[], "");
+    assert!(!fb_unknown.contains("flag suspicious placement emails"), "must not advertise unrelated features: {}", fb_unknown);
+
+    // 4. Expanded 20-message window + history helper skips failed turns & trailing duplicate user message
+    let mm = MemoryManager::new(h.state.db.clone());
+    assert!(mm.window_size >= 20, "expected expanded window_size >= 20, got {}", mm.window_size);
+    let mut dup_turns = sample_turns.clone();
+    dup_turns.push(SessionTurn {
+        id: 3,
+        session_id: "s1".into(),
+        user_id: "default".into(),
+        role: "user".into(),
+        content: "follow up question".into(),
+        client_message_id: None,
+        status: "completed".into(),
+        created_at: "2026-12-31T00:00:02Z".into(),
+    });
+    let hist = build_llm_history_values(&dup_turns, "follow up question", mm.window_size);
+    assert_eq!(hist.len(), 1, "failed turn and trailing duplicate user message must be excluded: {:?}", hist);
+    assert_eq!(hist[0]["role"], "user");
+
+    // 5. Latest-first pagination with backward cursor (before_id) over >205 messages
+    let store = MemoryStore::new(h.state.db.clone());
+    let long_conv = store.create_conversation("default", Some("Long Thread"), "web").unwrap().id;
+    for i in 1..=205 {
+        let _ = store.append_session_message_idempotent(
+            "default",
+            &long_conv,
+            if i % 2 == 1 { "user" } else { "assistant" },
+            &format!("msg-seq-{:03}", i),
+            Some(&format!("seq-{}", i)),
+            "completed",
+        );
+    }
+    let newest_page = store.get_conversation_messages("default", &long_conv, 200);
+    assert_eq!(newest_page.len(), 200);
+    assert_eq!(newest_page.first().unwrap().content, "msg-seq-006");
+    assert_eq!(newest_page.last().unwrap().content, "msg-seq-205");
+
+    let api_p1: Value = h
+        .client
+        .get(format!("{}/api/conversations/{}/messages?limit=50", h.base_url, long_conv))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(api_p1["has_more"], true);
+    let p1_msgs = api_p1["messages"].as_array().unwrap();
+    assert_eq!(p1_msgs.len(), 50);
+    assert_eq!(p1_msgs[0]["content"], "msg-seq-156");
+    assert_eq!(p1_msgs[49]["content"], "msg-seq-205");
+    let before_id = api_p1["next_before_id"].as_i64().unwrap();
+    let api_p2: Value = h
+        .client
+        .get(format!("{}/api/conversations/{}/messages?limit=50&before_id={}", h.base_url, long_conv, before_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let p2_msgs = api_p2["messages"].as_array().unwrap();
+    assert_eq!(p2_msgs.len(), 50);
+    assert_eq!(p2_msgs[49]["content"], "msg-seq-155");
+
+    // 6. Salience-preserving summarizer retains critical middle facts past 1400 chars
+    let mut overflow = Vec::new();
+    for i in 1..=35 {
+        let body = if i == 18 {
+            "CRITICAL CONSTRAINT: always deploy backend database migrations in Rust with zero downtime budget 0".to_string()
+        } else {
+            format!("Discussed ordinary progress note number {} during our weekly sync checklist review {}", i, "detail ".repeat(16))
+        };
+        overflow.push(SessionTurn {
+            id: i,
+            session_id: "sum_s".into(),
+            user_id: "default".into(),
+            role: "user".into(),
+            content: body,
+            client_message_id: None,
+            status: "completed".into(),
+            created_at: "2026-12-31T00:00:00Z".into(),
+        });
+    }
+    let merged_sum = MemoryExtractor::extractive_merge_summary("", &overflow);
+    assert!(merged_sum.len() > 1400 && merged_sum.len() <= 4050, "summary len={}", merged_sum.len());
+    assert!(merged_sum.contains("CRITICAL CONSTRAINT"), "middle salient constraint must survive compaction");
+
+    // 7. Encrypted MemorySnapshot v3 round-trips conversations, turns (idempotent!) & non-secret telegram_state
+    {
+        let conn = h.state.db.open().unwrap();
+        conn.execute(
+            "INSERT INTO system_settings (key, value) VALUES ('paired_telegram_chat_id', '7735841586')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO system_settings (key, value) VALUES ('active_conv_telegram_7735841586', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            rusqlite::params![long_conv],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO system_settings (key, value) VALUES ('internal_secret_token', 'NEVER_EXPORT_ME')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            [],
+        ).unwrap();
+    }
+    let snap = store.export_snapshot();
+    assert_eq!(snap.version, 3);
+    assert!(snap.conversations.iter().any(|c| c.id == long_conv));
+    assert_eq!(snap.session_turns.len(), 205);
+    assert_eq!(snap.telegram_state.get("paired_telegram_chat_id").map(String::as_str), Some("7735841586"));
+    assert!(!snap.telegram_state.contains_key("internal_secret_token"));
+
+    let enc = encrypt_secret(&serde_json::to_string(&snap).unwrap(), "vault-test-v3").unwrap();
+    let dec: meiyon::memory::hybrid_sync::MemorySnapshot =
+        serde_json::from_str(&decrypt_secret(&enc, "vault-test-v3").unwrap()).unwrap();
+
+    // Restore into a fresh SQLite DB twice and confirm zero duplicate turns
+    let tmp2 = std::env::temp_dir().join(format!("meiyon_restore_v3_{}.db", uuid::Uuid::new_v4()));
+    let db2 = meiyon::db::Db::new(tmp2.clone());
+    db2.init("CO_PILOT").unwrap();
+    let store2 = MemoryStore::new(db2.clone());
+    let m1 = store2.merge_snapshot(&dec);
+    assert_eq!(m1["conversations_merged"], 1);
+    assert_eq!(m1["turns_merged"], 205);
+    assert_eq!(m1["telegram_state_merged"], 2);
+    let m2 = store2.merge_snapshot(&dec);
+    assert_eq!(m2["turns_merged"], 0, "double snapshot merge must produce zero duplicate turns");
+    let restored_latest = store2.get_conversation_messages("default", &long_conv, 200);
+    assert_eq!(restored_latest.last().unwrap().content, "msg-seq-205");
+    let _ = std::fs::remove_file(&tmp2);
 }

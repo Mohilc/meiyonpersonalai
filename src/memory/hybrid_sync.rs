@@ -8,13 +8,17 @@
 
 use crate::config::AppSettings;
 use crate::db::Db;
-use crate::memory::store::{CoreMemory, EpisodicMemory, MemoryRelation, MemoryStore, SessionSummary};
+use crate::memory::store::{
+    ConversationRecord, CoreMemory, EpisodicMemory, MemoryRelation, MemoryStore, SessionSummary,
+    SessionTurn,
+};
 use crate::security::{decrypt_secret, encrypt_secret, isolate_untrusted_content};
 use crate::services::{supabase, verification_rag};
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
@@ -48,8 +52,8 @@ fn drive_http_client() -> &'static reqwest::Client {
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(12))
             .build()
             .unwrap_or_default()
     })
@@ -76,6 +80,12 @@ pub struct MemorySnapshot {
     #[serde(default)]
     pub memory_relations: Vec<MemoryRelation>,
     pub session_summaries: Vec<SessionSummary>,
+    #[serde(default)]
+    pub conversations: Vec<ConversationRecord>,
+    #[serde(default)]
+    pub session_turns: Vec<SessionTurn>,
+    #[serde(default)]
+    pub telegram_state: HashMap<String, String>,
 }
 
 /// Parses `(file_id, file_name)` entries from Google Drive's `embeddedfolderview` HTML.
@@ -195,7 +205,7 @@ pub async fn sync_drive_knowledge(db: &Db, settings: &AppSettings) -> Value {
                                 if let Ok(bytes) = fr.bytes().await {
                                     if !bytes.is_empty() && bytes.len() <= MAX_DRIVE_DOC_BYTES {
                                         let txt = String::from_utf8_lossy(&bytes);
-                                        if txt.trim_start().starts_with("<!DOCTYPE html") {
+                                        if txt.trim_start().to_lowercase().starts_with("<!doctype html") {
                                             continue;
                                         }
                                         let iso = isolate_untrusted_content(&txt);
@@ -220,7 +230,7 @@ pub async fn sync_drive_knowledge(db: &Db, settings: &AppSettings) -> Value {
                 }
             }
             Ok(resp) => errors.push(format!("Drive folder HTTP {}", resp.status().as_u16())),
-            Err(e) => errors.push(format!("Drive connect error: {}", e)),
+            Err(e) => errors.push(format!("Drive connect error: {}", e.without_url())),
         }
     }
 
@@ -261,7 +271,11 @@ pub async fn push_encrypted_snapshot(db: &Db, settings: &AppSettings) -> Value {
     let counts = json!({
         "core": snap.core_memories.len(),
         "episodic": snap.episodic_memories.len(),
+        "relations": snap.memory_relations.len(),
         "summaries": snap.session_summaries.len(),
+        "conversations": snap.conversations.len(),
+        "turns": snap.session_turns.len(),
+        "telegram_state": snap.telegram_state.len(),
     });
     let Ok(plain) = serde_json::to_string(&snap) else {
         return json!({"status": "ERROR", "error": "Snapshot serialization failed"});
@@ -344,17 +358,35 @@ pub async fn hydrate_from_supabase(db: &Db, settings: &AppSettings) -> Value {
     })
 }
 
-/// Non-blocking startup hydration for ephemeral containers (Render/Docker).
+/// Bounded synchronous Supabase restore run BEFORE serving HTTP or polling Telegram,
+/// so fresh/ephemeral containers recover conversations, turns, memories & owner pairing immediately.
+/// Google Drive knowledge doc sync remains non-blocking in the background.
+pub async fn hydrate_on_startup_sync(db: &Db, settings: &AppSettings) {
+    if settings.supabase_auto_sync && supabase::is_configured(settings) {
+        match tokio::time::timeout(Duration::from_secs(10), hydrate_from_supabase(db, settings)).await {
+            Ok(res) => tracing::info!("Hybrid memory startup hydrate (sync): {}", res),
+            Err(_) => {
+                tracing::warn!("Hybrid memory startup hydrate timed out after 10s; continuing startup.");
+                if let Ok(mut st) = status_lock().write() {
+                    st.last_error = Some("Startup Supabase hydrate timed out after 10s".into());
+                }
+            }
+        }
+    }
+    if !settings.google_drive_folder_id.trim().is_empty() {
+        let db_bg = db.clone();
+        let cfg_bg = settings.clone();
+        tokio::spawn(async move {
+            let res = sync_drive_knowledge(&db_bg, &cfg_bg).await;
+            tracing::info!("Google Drive hybrid knowledge sync: {}", res);
+        });
+    }
+}
+
+/// Non-blocking startup hydration wrapper retained for callers that don't await startup restore.
 pub fn hydrate_on_startup(db: Db, settings: AppSettings) {
     tokio::spawn(async move {
-        if settings.supabase_auto_sync && supabase::is_configured(&settings) {
-            let res = hydrate_from_supabase(&db, &settings).await;
-            tracing::info!("Hybrid memory startup hydrate: {}", res);
-        }
-        if !settings.google_drive_folder_id.trim().is_empty() {
-            let res = sync_drive_knowledge(&db, &settings).await;
-            tracing::info!("Google Drive hybrid knowledge sync: {}", res);
-        }
+        hydrate_on_startup_sync(&db, &settings).await;
     });
 }
 

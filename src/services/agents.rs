@@ -809,11 +809,19 @@ fn run_specialist_fast_with_lang<'a>(
             .and_then(|v| v.as_str())
             .unwrap_or("warm_concise");
 
-        let has_llm = settings.ai_provider != "local_heuristic"
-            && (!settings.nvidia_key_pool("general").is_empty()
-                || !settings.gemini_api_key.trim().is_empty());
+        let has_llm = crate::services::llm::has_usable_llm(settings, "general");
         if !has_llm {
-            return deterministic_agent_response(db, settings, gateway, ctx, spec.id, query).await;
+            return deterministic_agent_response_with_context(
+                db,
+                settings,
+                gateway,
+                ctx,
+                spec.id,
+                query,
+                &mem_bundle.recent_messages,
+                &mem_bundle.memory_xml,
+            )
+            .await;
         }
 
         let include_personal_mem = !mem_bundle.memory_xml.trim().is_empty()
@@ -863,20 +871,8 @@ fn run_specialist_fast_with_lang<'a>(
         );
 
         let mut messages: Vec<Value> = vec![json!({"role": "system", "content": sys_prompt})];
-        let hist_limit = if casual { 2 } else { 8 };
-        let q_trim = query.trim();
-        let mut hist_turns: Vec<_> = mem_bundle.recent_messages.iter().collect();
-        if let Some(last) = hist_turns.last() {
-            if last.role == "user" && last.content.trim() == q_trim {
-                hist_turns.pop();
-            }
-        }
-        for turn in hist_turns.into_iter().rev().take(hist_limit).rev() {
-            if matches!(turn.status.as_str(), "failed" | "interrupted") {
-                continue;
-            }
-            messages.push(json!({"role": turn.role, "content": turn.content}));
-        }
+        let hist_limit = if casual { 8 } else { 20 };
+        messages.extend(build_llm_history_values(&mem_bundle.recent_messages, query, hist_limit));
         messages.push(json!({"role": "user", "content": query}));
 
         let tool_defs = if casual { Vec::new() } else { openai_tool_schemas(spec.tools) };
@@ -960,7 +956,17 @@ fn run_specialist_fast_with_lang<'a>(
             }
         }
 
-        deterministic_agent_response(db, settings, gateway, ctx, spec.id, query).await
+        deterministic_agent_response_with_context(
+            db,
+            settings,
+            gateway,
+            ctx,
+            spec.id,
+            query,
+            &mem_bundle.recent_messages,
+            &mem_bundle.memory_xml,
+        )
+        .await
     })
 }
 
@@ -1032,6 +1038,53 @@ pub fn sanitize_human_reply(raw: &str) -> String {
         }
     }
     s.trim().to_string()
+}
+
+/// Converts recent persisted turns into OpenAI-style `{role, content}` messages for LLM calls,
+/// dropping failed/interrupted turns and the trailing duplicate of `current_query`.
+pub fn build_llm_history_values(
+    recent_messages: &[crate::memory::store::SessionTurn],
+    current_query: &str,
+    max_turns: usize,
+) -> Vec<Value> {
+    let q_trim = current_query.trim();
+    let mut turns: Vec<_> = recent_messages.iter().collect();
+    if let Some(last) = turns.last() {
+        if last.role == "user" && last.content.trim() == q_trim {
+            turns.pop();
+        }
+    }
+    turns
+        .into_iter()
+        .filter(|t| !matches!(t.status.as_str(), "failed" | "interrupted") && !t.content.trim().is_empty())
+        .rev()
+        .take(max_turns.max(1))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|t| json!({"role": t.role, "content": t.content}))
+        .collect()
+}
+
+async fn deterministic_agent_response_with_context(
+    db: &Db,
+    settings: &AppSettings,
+    gateway: &GatewayState,
+    ctx: &mut WorkflowRunCtx,
+    agent_id: &str,
+    query: &str,
+    recent_messages: &[crate::memory::store::SessionTurn],
+    memory_xml: &str,
+) -> String {
+    if !matches!(agent_id, "comms" | "academic" | "planner" | "security_rag" | "research") {
+        return crate::services::llm::generate_contextual_fallback_with_context(
+            db,
+            query,
+            recent_messages,
+            memory_xml,
+        );
+    }
+    deterministic_agent_response(db, settings, gateway, ctx, agent_id, query).await
 }
 
 async fn deterministic_agent_response(
@@ -1550,17 +1603,31 @@ pub async fn run_collaborative_agent_with_user_and_language(
 
     let primary = targets[0];
     let mut ctx = WorkflowRunCtx::new(sid, platform, primary).with_user(uid);
-    let has_llm = settings.ai_provider != "local_heuristic"
-        && (!settings.nvidia_key_pool("general").is_empty()
-            || !settings.gemini_api_key.trim().is_empty());
+    let has_llm = crate::services::llm::has_usable_llm(settings, "fast");
     let prof_name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
+    let shared_history = build_llm_history_values(&pre.bundle.recent_messages, query, mem_mgr.window_size);
+    let sys_with_memory = if pre.bundle.memory_xml.trim().is_empty() {
+        format!("{}\n{}", MEIYON_CORE_IDENTITY, lang_directive)
+    } else {
+        format!("{}\n{}\n\n{}", MEIYON_CORE_IDENTITY, lang_directive, pre.bundle.memory_xml)
+    };
 
     let final_reply = if targets.len() == 1 && can_fast_fact_gather(primary, query) {
-        // Ultra-fast single-pass: fetch cache-first real facts (<5ms DB), then reply warmly on meiyon-fast
-        let fact = deterministic_agent_response(db, settings, gateway, &mut ctx, primary, query).await;
+        // Ultra-fast single-pass: fetch cache-first real facts (<5ms DB), then reply warmly on meiyon-fast with full history & memory
+        let fact = deterministic_agent_response_with_context(
+            db,
+            settings,
+            gateway,
+            &mut ctx,
+            primary,
+            query,
+            &pre.bundle.recent_messages,
+            &pre.bundle.memory_xml,
+        )
+        .await;
         if has_llm {
             let polish_prompt = format!(
-                "User ({}) message: \"{}\"\n\nKnown tool/account results:\n{}\n\n{}\n{}\nAnswer naturally and concisely using only the known results above; distinguish confirmed facts from assumptions, avoid unnecessary introductions, and ask a clear follow-up question only if important details are missing.",
+                "User ({}) message: \"{}\"\n\nKnown tool/account results:\n{}\n\n{}\n{}\nAnswer naturally and concisely using only the known results above and relevant prior context; distinguish confirmed facts from assumptions, avoid unnecessary introductions, and ask a clear follow-up question only if important details are missing.",
                 prof_name, query, fact, rl::build_rl_prompt_guidance(&rl_choice), lang_directive
             );
             ctx.last_model = "meiyon-fast".to_string();
@@ -1568,8 +1635,8 @@ pub async fn run_collaborative_agent_with_user_and_language(
                 gateway,
                 settings,
                 &polish_prompt,
-                Some(&format!("{}\n{}", MEIYON_CORE_IDENTITY, lang_directive)),
-                &[],
+                Some(&sys_with_memory),
+                &shared_history,
                 "fast",
                 280,
                 0.72,
@@ -1605,7 +1672,17 @@ pub async fn run_collaborative_agent_with_user_and_language(
                 let rl_clone = rl_choice.clone();
                 async move {
                     let ans = if can_fast_fact_gather(agent, query) {
-                        deterministic_agent_response(db, settings, gateway, &mut sub_ctx, agent, query).await
+                        deterministic_agent_response_with_context(
+                            db,
+                            settings,
+                            gateway,
+                            &mut sub_ctx,
+                            agent,
+                            query,
+                            &bundle_clone.recent_messages,
+                            &bundle_clone.memory_xml,
+                        )
+                        .await
                     } else {
                         run_specialist_fast_with_lang(
                             db,
@@ -1621,17 +1698,24 @@ pub async fn run_collaborative_agent_with_user_and_language(
                         )
                         .await
                     };
-                    (agent, ans, sub_ctx.tools_invoked, sub_ctx.last_model)
+                    (
+                        agent,
+                        ans,
+                        sub_ctx.tools_invoked,
+                        sub_ctx.tool_verifications,
+                        sub_ctx.blockers,
+                        sub_ctx.last_model,
+                    )
                 }
             })
             .collect();
 
         let results = join_all(futures).await;
         let mut domain_notes = Vec::new();
-        for (agent, part, tools, model) in results {
-            for t in tools {
-                ctx.tools_invoked.push(t);
-            }
+        for (agent, part, tools, verifs, blockers, model) in results {
+            ctx.tools_invoked.extend(tools);
+            ctx.tool_verifications.extend(verifs);
+            ctx.blockers.extend(blockers);
             if model != "pure-rust-agent" {
                 ctx.last_model = model;
             }
@@ -1643,7 +1727,7 @@ pub async fn run_collaborative_agent_with_user_and_language(
         let combined = domain_notes.join("\n\n");
         if has_llm && domain_notes.len() > 1 {
             let synth_prompt = format!(
-                "User ({}) message: \"{}\"\n\nKnown tool/account updates:\n{}\n\n{}\n{}\nCombine these points into one natural, clear, context-aware reply without unnecessary introductions or fabricated details.",
+                "User ({}) message: \"{}\"\n\nKnown tool/account updates:\n{}\n\n{}\n{}\nCombine these points into one natural, clear, context-aware reply using relevant prior context without unnecessary introductions or fabricated details.",
                 prof_name,
                 query,
                 combined,
@@ -1655,8 +1739,8 @@ pub async fn run_collaborative_agent_with_user_and_language(
                 gateway,
                 settings,
                 &synth_prompt,
-                Some(&format!("{}\n{}", MEIYON_CORE_IDENTITY, lang_directive)),
-                &[],
+                Some(&sys_with_memory),
+                &shared_history,
                 "fast",
                 380,
                 0.72,

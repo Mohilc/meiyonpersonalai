@@ -1031,6 +1031,10 @@ impl MemoryStore {
             params![cid, uid],
         )
         .map_err(|e| e.to_string())?;
+        let _ = tx.execute(
+            "DELETE FROM system_settings WHERE key LIKE 'active_conv_%' AND value = ?1;",
+            params![cid],
+        );
         tx.commit().map_err(|e| e.to_string())?;
         Ok(true)
     }
@@ -1144,17 +1148,45 @@ impl MemoryStore {
         }
     }
 
+    /// Returns the newest `limit` messages for a conversation in chronological (`ASC`) order.
     pub fn get_conversation_messages(&self, user_id: &str, conv_id: &str, limit: usize) -> Vec<SessionTurn> {
+        self.get_conversation_messages_before(user_id, conv_id, None, limit)
+    }
+
+    /// Cursor-based backward pagination returning up to `limit` messages older than `before_id`
+    /// (or the newest `limit` messages when `before_id` is `None`), ordered chronologically (`ASC`).
+    pub fn get_conversation_messages_before(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Vec<SessionTurn> {
         let uid = Self::clean_uid(user_id);
         let sid = Self::clean_sid(conv_id);
-        let lim = limit.clamp(1, 500) as i64;
+        let lim = limit.clamp(1, 501) as i64;
         let Ok(conn) = self.db.open() else { return Vec::new(); };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT id, session_id, user_id, role, content, client_message_id, status, created_at
-             FROM session_turns WHERE user_id = ?1 AND session_id = ?2 ORDER BY id ASC LIMIT ?3;"
-        ) else { return Vec::new(); };
-        let Ok(rows) = stmt.query_map(params![uid, sid, lim], map_turn_row) else { return Vec::new(); };
-        rows.filter_map(|x| x.ok()).collect()
+        let mut items: Vec<SessionTurn> = if let Some(bid) = before_id.filter(|&id| id > 0) {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, session_id, user_id, role, content, client_message_id, status, created_at
+                 FROM session_turns
+                 WHERE user_id = ?1 AND session_id = ?2 AND id < ?3
+                 ORDER BY id DESC LIMIT ?4;"
+            ) else { return Vec::new(); };
+            let Ok(rows) = stmt.query_map(params![uid, sid, bid, lim], map_turn_row) else { return Vec::new(); };
+            rows.filter_map(|x| x.ok()).collect()
+        } else {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, session_id, user_id, role, content, client_message_id, status, created_at
+                 FROM session_turns
+                 WHERE user_id = ?1 AND session_id = ?2
+                 ORDER BY id DESC LIMIT ?3;"
+            ) else { return Vec::new(); };
+            let Ok(rows) = stmt.query_map(params![uid, sid, lim], map_turn_row) else { return Vec::new(); };
+            rows.filter_map(|x| x.ok()).collect()
+        };
+        items.reverse();
+        items
     }
 
     pub fn get_recent_session_messages(&self, user_id: &str, session_id: &str, limit: usize) -> Vec<SessionTurn> {
@@ -1330,14 +1362,15 @@ impl MemoryStore {
 
     pub fn count_memories(&self) -> serde_json::Value {
         let Ok(conn) = self.db.open() else {
-            return serde_json::json!({"core": 0, "episodic": 0, "relations": 0, "summaries": 0, "turns": 0});
+            return serde_json::json!({"core": 0, "episodic": 0, "relations": 0, "summaries": 0, "conversations": 0, "turns": 0});
         };
         let core: i64 = conn.query_row("SELECT COUNT(*) FROM core_memories;", [], |r| r.get(0)).unwrap_or(0);
         let episodic: i64 = conn.query_row("SELECT COUNT(*) FROM episodic_memories;", [], |r| r.get(0)).unwrap_or(0);
         let relations: i64 = conn.query_row("SELECT COUNT(*) FROM memory_relations;", [], |r| r.get(0)).unwrap_or(0);
         let summaries: i64 = conn.query_row("SELECT COUNT(*) FROM session_summaries;", [], |r| r.get(0)).unwrap_or(0);
+        let conversations: i64 = conn.query_row("SELECT COUNT(*) FROM conversations;", [], |r| r.get(0)).unwrap_or(0);
         let turns: i64 = conn.query_row("SELECT COUNT(*) FROM session_turns;", [], |r| r.get(0)).unwrap_or(0);
-        serde_json::json!({"core": core, "episodic": episodic, "relations": relations, "summaries": summaries, "turns": turns})
+        serde_json::json!({"core": core, "episodic": episodic, "relations": relations, "summaries": summaries, "conversations": conversations, "turns": turns})
     }
 
     pub fn export_snapshot(&self) -> crate::memory::hybrid_sync::MemorySnapshot {
@@ -1345,6 +1378,9 @@ impl MemoryStore {
         let mut episodic_memories = Vec::new();
         let mut memory_relations = Vec::new();
         let mut session_summaries = Vec::new();
+        let mut conversations = Vec::new();
+        let mut session_turns = Vec::new();
+        let mut telegram_state = std::collections::HashMap::new();
         if let Ok(conn) = self.db.open() {
             if let Ok(mut stmt) = conn.prepare("SELECT id, user_id, key, value, updated_at FROM core_memories ORDER BY updated_at ASC;") {
                 if let Ok(rows) = stmt.query_map([], |r| {
@@ -1372,14 +1408,59 @@ impl MemoryStore {
                     session_summaries = rows.filter_map(|x| x.ok()).collect();
                 }
             }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, user_id, title, platform, is_archived, created_at, updated_at
+                 FROM conversations ORDER BY updated_at DESC LIMIT 500;"
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok(ConversationRecord {
+                        id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        title: r.get(2)?,
+                        platform: r.get(3)?,
+                        is_archived: r.get::<_, i64>(4)? != 0,
+                        message_count: 0,
+                        last_message_preview: String::new(),
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                }) {
+                    conversations = rows.filter_map(|x| x.ok()).collect();
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, session_id, user_id, role, content, client_message_id, status, created_at
+                 FROM session_turns ORDER BY id DESC LIMIT 2000;"
+            ) {
+                if let Ok(rows) = stmt.query_map([], map_turn_row) {
+                    session_turns = rows.filter_map(|x| x.ok()).collect();
+                    session_turns.reverse();
+                }
+            }
+            // Export ONLY non-secret Telegram pairing & active-conversation pointers (never tokens or API keys).
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT key, value FROM system_settings
+                 WHERE key = 'paired_telegram_chat_id' OR key LIKE 'active_conv_%';"
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    for (k, v) in rows.filter_map(|x| x.ok()) {
+                        if !v.trim().is_empty() {
+                            telegram_state.insert(k, v);
+                        }
+                    }
+                }
+            }
         }
         crate::memory::hybrid_sync::MemorySnapshot {
-            version: 2,
+            version: 3,
             exported_at: Utc::now().to_rfc3339(),
             core_memories,
             episodic_memories,
             memory_relations,
             session_summaries,
+            conversations,
+            session_turns,
+            telegram_state,
         }
     }
 
@@ -1388,6 +1469,9 @@ impl MemoryStore {
         let mut ep_merged = 0usize;
         let mut rel_merged = 0usize;
         let mut sum_merged = 0usize;
+        let mut conv_merged = 0usize;
+        let mut turns_merged = 0usize;
+        let mut tg_state_merged = 0usize;
         if let Ok(conn) = self.db.open() {
             for c in &snap.core_memories {
                 if conn.execute(
@@ -1421,6 +1505,80 @@ impl MemoryStore {
                     rel_merged += 1;
                 }
             }
+            for cv in &snap.conversations {
+                if conn.execute(
+                    "INSERT INTO conversations (id, user_id, title, platform, is_archived, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET
+                       title = excluded.title,
+                       platform = excluded.platform,
+                       is_archived = excluded.is_archived,
+                       updated_at = excluded.updated_at
+                     WHERE excluded.updated_at > conversations.updated_at
+                       AND conversations.user_id = excluded.user_id;",
+                    params![cv.id, cv.user_id, cv.title, cv.platform, if cv.is_archived { 1 } else { 0 }, cv.created_at, cv.updated_at],
+                ).map(|n| n > 0).unwrap_or(false) {
+                    conv_merged += 1;
+                }
+            }
+            for t in &snap.session_turns {
+                let uid = Self::clean_uid(&t.user_id);
+                let sid = Self::clean_sid(&t.session_id);
+                // Ensure parent conversation exists and matches user before restoring turns
+                let owner: Option<String> = conn
+                    .query_row("SELECT user_id FROM conversations WHERE id = ?1;", params![sid], |r| r.get(0))
+                    .optional()
+                    .ok()
+                    .flatten();
+                if let Some(existing_owner) = owner {
+                    if existing_owner != uid {
+                        continue;
+                    }
+                } else {
+                    let _ = conn.execute(
+                        "INSERT INTO conversations (id, user_id, title, platform, is_archived, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 'restored', 0, ?4, ?4);",
+                        params![sid, uid, Self::derive_title(&t.content), t.created_at],
+                    );
+                }
+                let cmid = t.client_message_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let exists = if let Some(cid) = cmid {
+                    conn.query_row(
+                        "SELECT 1 FROM session_turns WHERE user_id = ?1 AND session_id = ?2 AND role = ?3 AND client_message_id = ?4 LIMIT 1;",
+                        params![uid, sid, t.role, cid],
+                        |_| Ok(true),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false)
+                } else {
+                    conn.query_row(
+                        "SELECT 1 FROM session_turns WHERE user_id = ?1 AND session_id = ?2 AND role = ?3 AND content = ?4 AND created_at = ?5 LIMIT 1;",
+                        params![uid, sid, t.role, t.content, t.created_at],
+                        |_| Ok(true),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false)
+                };
+                if exists {
+                    continue;
+                }
+                let clean_status = if matches!(t.status.as_str(), "pending" | "completed" | "failed" | "interrupted") {
+                    t.status.as_str()
+                } else {
+                    "completed"
+                };
+                if conn.execute(
+                    "INSERT INTO session_turns (session_id, user_id, role, content, client_message_id, status, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+                    params![sid, uid, t.role, t.content, cmid, clean_status, t.created_at],
+                ).map(|n| n > 0).unwrap_or(false) {
+                    turns_merged += 1;
+                }
+            }
             for s in &snap.session_summaries {
                 if conn.execute(
                     "INSERT INTO session_summaries (session_id, user_id, summary, last_summarized_msg_id, updated_at)
@@ -1432,8 +1590,28 @@ impl MemoryStore {
                     sum_merged += 1;
                 }
             }
+            for (k, v) in &snap.telegram_state {
+                let allowed_key = k == "paired_telegram_chat_id" || k.starts_with("active_conv_");
+                if !allowed_key || v.trim().is_empty() {
+                    continue;
+                }
+                if conn.execute(
+                    "INSERT OR IGNORE INTO system_settings (key, value) VALUES (?1, ?2);",
+                    params![k, v.trim()],
+                ).map(|n| n > 0).unwrap_or(false) {
+                    tg_state_merged += 1;
+                }
+            }
         }
-        serde_json::json!({"core_merged": core_merged, "episodic_merged": ep_merged, "relations_merged": rel_merged, "summaries_merged": sum_merged})
+        serde_json::json!({
+            "core_merged": core_merged,
+            "episodic_merged": ep_merged,
+            "relations_merged": rel_merged,
+            "summaries_merged": sum_merged,
+            "conversations_merged": conv_merged,
+            "turns_merged": turns_merged,
+            "telegram_state_merged": tg_state_merged,
+        })
     }
 }
 

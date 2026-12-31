@@ -3,8 +3,21 @@
 use crate::config::AppSettings;
 use crate::db::Db;
 use crate::gateway::GatewayState;
-use crate::services::{academic, language, profile};
+use crate::memory::store::SessionTurn;
+use crate::services::{academic, communication, language, profile, tasks};
 use serde_json::{json, Value};
+
+/// Returns true when any configured gateway provider (NVIDIA NIM, Gemini, fine-tuned/Ollama, or custom key)
+/// can serve completions, while preserving `ai_provider = "local_heuristic"` for offline/test mode.
+pub fn has_usable_llm(settings: &AppSettings, task_type: &str) -> bool {
+    if settings.ai_provider.trim().eq_ignore_ascii_case("local_heuristic") {
+        return false;
+    }
+    !settings.nvidia_key_pool(task_type).is_empty()
+        || !settings.gemini_api_key.trim().is_empty()
+        || settings.fine_tuned_model_enabled
+        || !settings.ai_api_key.trim().is_empty()
+}
 
 pub async fn generate_completion(
     gateway: &GatewayState,
@@ -16,7 +29,7 @@ pub async fn generate_completion(
     max_tokens: u64,
     temperature: f64,
 ) -> Option<String> {
-    if settings.ai_provider != "nvidia_nim" || settings.nvidia_key_pool(task_type).is_empty() {
+    if !has_usable_llm(settings, task_type) {
         return None;
     }
 
@@ -24,7 +37,7 @@ pub async fn generate_completion(
     if let Some(sys) = system_prompt.filter(|s| !s.trim().is_empty()) {
         messages.push(json!({"role": "system", "content": sys}));
     }
-    let start_idx = history.len().saturating_sub(8);
+    let start_idx = history.len().saturating_sub(20);
     for turn in &history[start_idx..] {
         if let (Some(r), Some(c)) = (
             turn.get("role").and_then(|v| v.as_str()),
@@ -61,11 +74,23 @@ pub async fn generate_completion(
 }
 
 pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
+    generate_contextual_fallback_with_context(db, prompt, &[], "")
+}
+
+/// Context-aware offline fallback that answers directly from recent turns, `<user_memory>`,
+/// or live SQLite domain records instead of defaulting to generic greetings or feature ads.
+pub fn generate_contextual_fallback_with_context(
+    db: &Db,
+    prompt: &str,
+    recent_messages: &[SessionTurn],
+    memory_xml: &str,
+) -> String {
     use chrono::Timelike;
     let name = profile::get_profile(db)
         .map(|p| p.full_name)
         .unwrap_or_else(|_| "Mohil".into());
-    let low = prompt.trim().to_lowercase();
+    let clean = prompt.trim();
+    let low = clean.to_lowercase();
     let hour = (chrono::Utc::now() + chrono::Duration::minutes(330)).hour();
     let day_greeting = if hour < 12 {
         "Good morning"
@@ -75,54 +100,52 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
         "Good evening"
     };
 
-    let detected = language::detect_language(prompt, None);
+    let detected = language::detect_language(clean, None);
     if !detected.is_english {
         return language::localize_offline_greeting(
             &detected,
             &name,
             &format!(
-                "Got it, {}. Tell me what you'd like handled — Gmail, LinkedIn, tasks, reminders, or job search — and I'll jump right on it.",
+                "I couldn't reach the live model right now, {} — ask again in a moment or use a direct command like `/emails`, `/tasks`, or `/attendance`.",
                 name
             ),
         );
     }
 
-    if [
-        "thank", "thanks", "ty", "awesome", "perfect", "great job", "nice", "cool",
-    ]
-    .iter()
-    .any(|w| low == *w || low.contains(w))
+    let words: Vec<&str> = low.split_whitespace().collect();
+    if words.len() <= 6
+        && [
+            "thank", "thanks", "ty", "awesome", "perfect", "great job", "nice", "cool",
+        ]
+        .iter()
+        .any(|w| low == *w || low.starts_with(&format!("{} ", w)) || low.contains(w))
     {
-        return format!(
-            "Anytime, {}! Let me know whenever you want me to check your inbox, line up tasks, or take care of something else.",
-            name
-        );
+        return format!("Anytime, {}! Let me know what you need next.", name);
     }
 
     if [
-        "who are you", "what can you do", "help me", "introduce yourself",
+        "who are you", "what can you do", "introduce yourself",
     ]
     .iter()
     .any(|w| low.contains(w))
     {
         return format!(
-            "Hey {}, I'm Meiyon — your personal assistant. I keep an eye on your Gmail and LinkedIn, flag suspicious placement emails, track your college attendance and deadlines, help find and apply to AI/ML roles, and handle reminders or browser tasks whenever you give the go-ahead. Just message me naturally like you're texting a teammate!",
+            "I'm Meiyon, {} — your personal AI assistant for Gmail, LinkedIn, attendance, reminders, job tracking, and multi-step workflows.",
             name
         );
     }
 
-    if [
-        "hi", "hello", "hey", "good morning", "good afternoon", "good evening", "how are you", "what's up", "whats up", "yo",
-    ]
-    .iter()
-    .any(|w| low == *w || low.starts_with(&format!("{} ", w)) || low.contains("how are you"))
-    {
-        return format!(
-            "{}, {}! Hope your day is going well. Want me to pull up your unread emails, check attendance, give you today's rundown, or dig into AI/ML openings?",
-            day_greeting, name
-        );
+    let is_greeting = words.len() <= 5
+        && [
+            "hi", "hello", "hey", "good morning", "good afternoon", "good evening", "how are you", "what's up", "whats up", "yo",
+        ]
+        .iter()
+        .any(|w| low == *w || low.starts_with(&format!("{} ", w)) || low.contains("how are you"));
+    if is_greeting {
+        return format!("{}, {}! What would you like to work on?", day_greeting, name);
     }
 
+    // 1. Answer from live attendance data
     if ["attendance", "absent", "present", "subject"]
         .iter()
         .any(|w| low.contains(w))
@@ -130,27 +153,123 @@ pub fn generate_contextual_fallback(db: &Db, prompt: &str) -> String {
         let sum = academic::get_attendance_summary(db);
         if sum.is_safe {
             return format!(
-                "You're looking good on attendance — currently at {:.1}% overall ({} out of {} classes attended). Plenty of breathing room above the 75% mark.",
+                "You're at {:.1}% overall attendance ({}/{} classes attended), safely above 75%.",
                 sum.overall_percentage, sum.total_attended, sum.total_classes
             );
         }
         return format!(
-            "Heads up, {}: your attendance is at {:.1}% ({}/{} classes), which puts you under 75%. Let's prioritize your upcoming lectures so it bounces back quickly.",
+            "Heads up, {}: your attendance is {:.1}% ({}/{} classes), below the 75% mark.",
             name, sum.overall_percentage, sum.total_attended, sum.total_classes
         );
     }
 
-    if ["internship", "job", "career", "resume", "placement", "ai/ml"]
+    // 2. Answer from live tasks & reminders
+    if ["task", "todo", "to-do", "deadline", "pending"]
         .iter()
         .any(|w| low.contains(w))
     {
+        let open = tasks::list_tasks(db, Some("todo"), 5);
+        if open.is_empty() {
+            return "You don't have any open tasks saved right now.".into();
+        }
+        let items: Vec<String> = open.iter().take(3).map(|t| t.title.clone()).collect();
         return format!(
-            "Sure thing, {}. I can scan recent AI/ML openings alongside your placement emails, match them with your background, and put together draft replies or tailored resumes for you to look over before anything goes out.",
-            name
+            "You have {} open task(s) — starting with: {}.",
+            open.len(),
+            items.join("; ")
         );
     }
+
+    // 3. Answer from cached Gmail records when asked directly
+    if ["email", "mail", "inbox", "gmail", "interview"]
+        .iter()
+        .any(|w| low.contains(w))
+    {
+        let cached = communication::list_email_messages(db, 3, "");
+        if cached.is_empty() {
+            return "No emails are cached yet. Say `/emails` or ask to sync Gmail to pull fresh messages.".into();
+        }
+        let lines: Vec<String> = cached
+            .iter()
+            .take(3)
+            .map(|e| format!("{} ({})", e.subject, e.sender))
+            .collect();
+        return format!(
+            "Latest cached email(s): {}. Say `/emails` for a fresh inbox sync.",
+            lines.join(" | ")
+        );
+    }
+
+    // 4. Answer directly from matching `<user_memory>` lines if the user asks about saved facts
+    let q_terms: Vec<String> = crate::memory::store::tokenize_terms(clean);
+    if !memory_xml.trim().is_empty() && !q_terms.is_empty() {
+        let mut best_line: Option<(usize, String)> = None;
+        for raw_line in memory_xml.lines() {
+            let line = raw_line.trim();
+            if line.is_empty()
+                || line.starts_with('<')
+                || line.starts_with("IMPORTANT:")
+                || line.starts_with("Use this strictly")
+            {
+                continue;
+            }
+            let l_low = line.to_lowercase();
+            let hits = q_terms.iter().filter(|t| l_low.contains(t.as_str())).count();
+            if hits > 0 && best_line.as_ref().map(|(h, _)| hits > *h).unwrap_or(true) {
+                let cleaned = line.trim_start_matches('-').trim().to_string();
+                best_line = Some((hits, cleaned));
+            }
+        }
+        if let Some((_, fact)) = best_line {
+            let asks_memory = ["remember", "know about", "my ", "what is my", "which ", "where ", "stack", "project", "prefer", "use "]
+                .iter()
+                .any(|k| low.contains(k));
+            if asks_memory {
+                return format!("From what I have saved in memory: {}", fact);
+            }
+        }
+    }
+
+    // 5. Answer directly from matching recent conversation context
+    let prior_turns: Vec<&SessionTurn> = recent_messages
+        .iter()
+        .filter(|m| {
+            !matches!(m.status.as_str(), "failed" | "interrupted")
+                && !(m.role == "user" && m.content.trim() == clean)
+        })
+        .collect();
+    if !prior_turns.is_empty() {
+        let asks_earlier = [
+            "earlier", "before", "previous", "last message", "what did i", "continue", "repeat", "again",
+        ]
+        .iter()
+        .any(|k| low.contains(k));
+        if asks_earlier {
+            if let Some(prev_user) = prior_turns.iter().rev().find(|m| m.role == "user") {
+                let clip: String = prev_user.content.trim().chars().take(240).collect();
+                return format!("Earlier in this chat, you wrote: \"{}\"", clip);
+            }
+        }
+        if !q_terms.is_empty() {
+            let mut best_turn: Option<(usize, &SessionTurn)> = None;
+            for t in &prior_turns {
+                let tl = t.content.to_lowercase();
+                let hits = q_terms.iter().filter(|qt| tl.contains(qt.as_str())).count();
+                if hits >= 2 && best_turn.as_ref().map(|(h, _)| hits > *h).unwrap_or(true) {
+                    best_turn = Some((hits, *t));
+                }
+            }
+            if let Some((_, t)) = best_turn {
+                let who = if t.role == "user" { "you noted" } else { "I replied" };
+                let clip: String = t.content.trim().chars().take(260).collect();
+                return format!("Picking up from earlier where {}: \"{}\"", who, clip);
+            }
+        }
+    }
+
+    let topic: String = clean.chars().take(120).collect();
     format!(
-        "Got it, {}. Tell me what you'd like handled — whether that's reading Gmail, checking LinkedIn, setting a reminder, or researching a role — and I'll jump right on it.",
-        name
+        "I couldn't reach the live AI model to answer \"{}\" right now. Please retry in a moment, or tell me the specific action you want (like checking emails, tasks, attendance, or saved memory).",
+        topic
     )
 }

@@ -629,47 +629,143 @@ impl MemoryExtractor {
         Some(saved.summary)
     }
 
-    fn extractive_merge_summary(prior: &str, overflow: &[SessionTurn]) -> String {
-        let mut kept = Vec::new();
+    pub fn extractive_merge_summary(prior: &str, overflow: &[SessionTurn]) -> String {
+        const MAX_SUMMARY_CHARS: usize = 4000;
+        const USER_LINE_CAP: usize = 280;
+        const ASST_LINE_CAP: usize = 220;
+
+        let mut kept: Vec<(String, usize, bool)> = Vec::new();
         let mut seen = HashSet::new();
         let ws = Regex::new(r"\s+").unwrap();
 
-        let mut push_line = |raw: &str| {
+        let salient = [
+            "constraint", "must", "budget", "always", "never", "prefer", "stack",
+            "deadline", "remember", "rule", "project", "goal", "requirement", "use ",
+            "decided", "decision", "switched", "migrated", "instead", "actually",
+            "error", "bug", "fix", "fixed", "deploy", "render", "fly.io", "rust",
+            "github", "telegram", "gmail", "linkedin", "interview", "offer", "salary",
+            "exam", "attendance", "api", "database", "sqlite", "supabase",
+        ];
+        let critical_cues = ["constraint", "must", "always", "never", "rule", "remember", "deadline", "decided", "switched", "migrated", "budget"];
+
+        let score_line = |line: &str, is_prior: bool| -> (usize, bool) {
+            let low = line.to_lowercase();
+            let hits = salient.iter().filter(|k| low.contains(*k)).count();
+            let has_digit = line.chars().any(|c| c.is_ascii_digit());
+            let is_critical = critical_cues.iter().any(|k| low.contains(k));
+            let score = hits * 3
+                + if is_critical { 4 } else { 0 }
+                + if has_digit { 2 } else { 0 }
+                + if is_prior { 1 } else { 0 }
+                + if line.starts_with("- User noted:") { 2 } else { 0 };
+            (score, is_critical)
+        };
+
+        let mut push_line = |raw: &str, is_prior: bool| {
             let norm = ws.replace_all(raw.trim(), " ").to_string();
-            if norm.is_empty() { return; }
+            if norm.is_empty() || norm.starts_with("- [...") {
+                return;
+            }
             let low = norm.to_lowercase();
             if seen.insert(low) {
-                kept.push(norm);
+                let (sc, crit) = score_line(&norm, is_prior);
+                kept.push((norm, sc, crit));
             }
         };
 
         for line in prior.lines() {
-            push_line(line);
+            push_line(line, true);
         }
 
-        let salient = ["constraint", "must", "budget", "always", "never", "prefer", "stack", "deadline", "remember", "rule", "project", "goal", "requirement", "use "];
         for m in overflow {
             let text = ws.replace_all(m.content.trim(), " ").to_string();
             if text.is_empty() || chatter_re().is_match(&text) || contains_sensitive_secret(&text) {
                 continue;
             }
             let low = text.to_lowercase();
-            if m.role.eq_ignore_ascii_case("user") && (salient.iter().any(|k| low.contains(k)) || text.split_whitespace().count() >= 4) {
-                push_line(&format!("- User noted: {}", text.chars().take(160).collect::<String>()));
-            } else if m.role.eq_ignore_ascii_case("assistant") && ["saved", "confirmed", "scheduled", "constraint", "updated"].iter().any(|k| low.contains(k)) {
-                push_line(&format!("- Assistant: {}", text.chars().take(130).collect::<String>()));
+            if m.role.eq_ignore_ascii_case("user")
+                && (salient.iter().any(|k| low.contains(k)) || text.split_whitespace().count() >= 4)
+            {
+                let clip: String = text.chars().take(USER_LINE_CAP).collect();
+                push_line(&format!("- User noted: {}", clip), false);
+            } else if m.role.eq_ignore_ascii_case("assistant")
+                && [
+                    "saved", "confirmed", "scheduled", "constraint", "updated", "decided",
+                    "fixed", "deployed", "blocked", "verified", "failed", "reminder",
+                ]
+                .iter()
+                .any(|k| low.contains(k))
+            {
+                let clip: String = text.chars().take(ASST_LINE_CAP).collect();
+                push_line(&format!("- Assistant: {}", clip), false);
             }
         }
 
         if kept.is_empty() {
             return format!("- Discussed {} earlier turns.", overflow.len());
         }
-        let joined = kept.join("\n");
-        if joined.len() > 1400 && kept.len() > 12 {
-            let mut trimmed = kept[..6].to_vec();
-            trimmed.extend_from_slice(&kept[kept.len() - 6..]);
-            return trimmed.join("\n").chars().take(1400).collect();
+
+        let total_chars: usize = kept.iter().map(|(s, _, _)| s.chars().count() + 1).sum();
+        if total_chars <= MAX_SUMMARY_CHARS {
+            return kept
+                .into_iter()
+                .map(|(s, _, _)| s)
+                .collect::<Vec<_>>()
+                .join("\n");
         }
-        joined
+
+        // Salience-preserving compaction: keep earliest critical rules, highest-salience middle facts,
+        // and newest turns within MAX_SUMMARY_CHARS — then restore original chronological order.
+        let n = kept.len();
+        let mut selected = vec![false; n];
+        let mut used_chars = 0usize;
+        let marker_reserve = 52usize;
+
+        let try_pick = |idx: usize, selected: &mut Vec<bool>, used: &mut usize| {
+            if selected[idx] {
+                return;
+            }
+            let need = kept[idx].0.chars().count() + 1;
+            if *used + need + marker_reserve <= MAX_SUMMARY_CHARS {
+                selected[idx] = true;
+                *used += need;
+            }
+        };
+
+        // 1. Pin first 2 lines if critical rules/constraints
+        for i in 0..n.min(2) {
+            if kept[i].2 {
+                try_pick(i, &mut selected, &mut used_chars);
+            }
+        }
+        // 2. Pin most recent 3 lines for active continuity
+        for i in n.saturating_sub(3)..n {
+            try_pick(i, &mut selected, &mut used_chars);
+        }
+        // 3. Fill remaining budget by highest salience score (tie-break toward newer lines)
+        let mut ranked: Vec<usize> = (0..n).collect();
+        ranked.sort_by(|&a, &b| kept[b].1.cmp(&kept[a].1).then_with(|| b.cmp(&a)));
+        for idx in ranked {
+            try_pick(idx, &mut selected, &mut used_chars);
+        }
+
+        let mut out = Vec::new();
+        let mut omitted = 0usize;
+        let mut inserted_marker = false;
+        for (i, (line, _, _)) in kept.into_iter().enumerate() {
+            if selected[i] {
+                if omitted > 0 && !inserted_marker {
+                    out.push(format!("- [... {} lower-priority lines omitted]", omitted));
+                    inserted_marker = true;
+                }
+                out.push(line);
+            } else {
+                omitted += 1;
+            }
+        }
+        if omitted > 0 && !inserted_marker {
+            out.push(format!("- [... {} lower-priority lines omitted]", omitted));
+        }
+        out.join("\n")
     }
 }
