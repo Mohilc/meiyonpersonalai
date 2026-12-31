@@ -130,17 +130,24 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/learning/reflect", post(run_reflection))
         .route("/api/learning/rl/status", get(rl_status))
         .route("/api/learning/rl/reward", post(rl_reward))
+        .route("/api/learning/rl/turn-feedback", post(rl_turn_feedback))
         .route("/api/learning/rl/episodes", get(rl_episodes))
-        // Persistent Conversations (CRUD, Restore & Idempotent Messaging)
+        .route("/api/system/skills", get(system_skills_catalog))
+        .route("/api/system/capabilities", get(system_capabilities))
+        // Persistent Conversations (CRUD, FTS5 Search, Restore, Idempotent & SSE Streaming Messaging)
         .route("/api/conversations", get(list_conversations).post(create_conversation))
+        .route("/api/conversations/search", get(search_conversations_fts))
         .route("/api/conversations/{conversation_id}", get(get_conversation).patch(update_conversation).delete(delete_conversation))
         .route("/api/conversations/{conversation_id}/messages", get(list_conversation_messages).post(send_conversation_message))
-        // 3-Tier Hybrid Memory (SQLite WAL + Encrypted Supabase + Google Drive)
+        .route("/api/conversations/{conversation_id}/messages/stream", post(stream_conversation_message))
+        // 3-Tier Hybrid Memory (SQLite WAL + FTS5 + Encrypted Supabase + Google Drive)
         .route("/api/memory", get(list_3tier_memories).post(save_3tier_memory).delete(clear_3tier_memories))
         .route("/api/memory/extract", post(extract_3tier_memory))
+        .route("/api/memory/export", get(export_3tier_memories))
+        .route("/api/memory/jobs", get(list_3tier_memory_jobs))
         .route("/api/memory/hybrid/status", get(memory_hybrid_status))
         .route("/api/memory/hybrid/sync", post(memory_hybrid_sync))
-        .route("/api/memory/{memory_id}", delete(delete_3tier_memory))
+        .route("/api/memory/{memory_id}", axum::routing::patch(update_3tier_memory).delete(delete_3tier_memory))
         // Supabase
         .route("/api/supabase/status", get(supabase_status))
         .route("/api/supabase/backup", post(supabase_backup))
@@ -1367,10 +1374,224 @@ async fn send_conversation_message(
     .await;
     let code = if res.get("status").and_then(|v| v.as_str()) == Some("FORBIDDEN") {
         StatusCode::FORBIDDEN
+    } else if res.get("status").and_then(|v| v.as_str()) == Some("ERROR") {
+        StatusCode::INTERNAL_SERVER_ERROR
     } else {
         StatusCode::OK
     };
     (code, Json(res)).into_response()
+}
+
+async fn search_conversations_fts(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CommonQuery>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, q.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let term = q.q.as_deref().or(q.query.as_deref()).unwrap_or("").trim();
+    let mm = MemoryManager::new(st.db.clone());
+    let hits = mm.store.search_turns_fts(&uid, term, q.limit.unwrap_or(20));
+    (StatusCode::OK, Json(json!({"user_id": uid, "query": term, "hits": hits}))).into_response()
+}
+
+/// SSE streaming chat endpoint emitting `meta`, `tool`, `delta`, `final` events cleanly.
+async fn stream_conversation_message(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Json(req): Json<SendConvMsgReq>,
+) -> impl IntoResponse {
+    use axum::response::sse::{KeepAlive, Sse};
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, req.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if req.message.trim().is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Message cannot be empty".into());
+    }
+    let db = st.db.clone();
+    let gw = st.gateway.clone();
+    let stream = async_stream_events(
+        db,
+        cfg,
+        gw,
+        uid,
+        conversation_id,
+        req.message,
+        req.platform,
+        req.client_message_id,
+        req.language_hint,
+    );
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(10)).text("ping"))
+        .into_response()
+}
+
+fn async_stream_events(
+    db: crate::db::Db,
+    cfg: crate::config::AppSettings,
+    gw: Arc<crate::gateway::GatewayState>,
+    uid: String,
+    cid: String,
+    msg: String,
+    plat: String,
+    cmid: Option<String>,
+    lang: Option<String>,
+) -> futures_util::stream::BoxStream<'static, Result<axum::response::sse::Event, std::convert::Infallible>> {
+    use axum::response::sse::Event;
+    use futures_util::StreamExt;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(32);
+    tokio::spawn(async move {
+        let _ = tx.send(Ok(Event::default().event("meta").data(json!({"conversation_id": cid, "status": "processing"}).to_string()))).await;
+        let res = agents::run_collaborative_agent_with_user_and_language(
+            &db,
+            &cfg,
+            &gw,
+            &uid,
+            &msg,
+            &plat,
+            &cid,
+            cmid.as_deref(),
+            lang.as_deref(),
+            false,
+        )
+        .await;
+        if let Some(tools) = res.get("tools_invoked").and_then(|v| v.as_array()) {
+            for t in tools {
+                let _ = tx.send(Ok(Event::default().event("tool").data(json!({"tool": t}).to_string()))).await;
+            }
+        }
+        if let Some(reply) = res.get("reply").and_then(|v| v.as_str()) {
+            let chunks: Vec<String> = reply.split_inclusive(' ').map(str::to_string).collect();
+            for chunk in chunks.chunks(6) {
+                let txt = chunk.join("");
+                let _ = tx.send(Ok(Event::default().event("delta").data(json!({"text": txt}).to_string()))).await;
+            }
+        }
+        let _ = tx.send(Ok(Event::default().event("final").data(res.to_string()))).await;
+    });
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+    .boxed()
+}
+
+#[derive(Deserialize)]
+struct UpdateMemReq {
+    fact: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    importance: Option<i64>,
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+async fn update_3tier_memory(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(memory_id): Path<String>,
+    Json(req): Json<UpdateMemReq>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, req.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if crate::memory::extractor::contains_sensitive_secret(&req.fact) {
+        return err_resp(StatusCode::BAD_REQUEST, "Refused to store secrets/tokens/passwords in memory.".into());
+    }
+    let mm = MemoryManager::new(st.db.clone());
+    match mm.store.update_episodic_memory(&memory_id, &uid, &req.fact, req.category.as_deref(), req.importance, None) {
+        Ok(Some(updated)) => {
+            crate::memory::hybrid_sync::maybe_push_debounced(st.db.clone(), cfg);
+            (StatusCode::OK, Json(json!({"updated": true, "memory": updated}))).into_response()
+        }
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Memory not found".into()),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn export_3tier_memories(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CommonQuery>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, q.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let mm = MemoryManager::new(st.db.clone());
+    (StatusCode::OK, Json(json!({
+        "user_id": uid,
+        "core_memories": mm.store.get_core_memories(&uid),
+        "episodic_memories": mm.store.list_episodic_memories(&uid, None, 500),
+        "memory_relations": mm.store.list_memory_relations(&uid, 300),
+        "exported_at": chrono::Utc::now().to_rfc3339(),
+    }))).into_response()
+}
+
+async fn list_3tier_memory_jobs(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<CommonQuery>,
+) -> Json<Value> {
+    let mm = MemoryManager::new(st.db.clone());
+    let jobs = mm.store.list_memory_jobs(q.status.as_deref(), q.limit.unwrap_or(50));
+    Json(json!({"count": jobs.len(), "jobs": jobs}))
+}
+
+#[derive(Deserialize)]
+struct TurnFeedbackReq {
+    session_id: String,
+    turn_id: i64,
+    reward: f64,
+    #[serde(default = "def_fb_kind")]
+    feedback_kind: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    idempotency_key: String,
+    #[serde(default)]
+    user_id: Option<String>,
+}
+fn def_fb_kind() -> String { "rating".into() }
+
+async fn rl_turn_feedback(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<TurnFeedbackReq>,
+) -> impl IntoResponse {
+    let cfg = st.settings.read().unwrap().clone();
+    let uid = match resolve_api_user(&headers, &cfg, req.user_id.as_deref()) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let idem = if req.idempotency_key.trim().is_empty() {
+        format!("fb:{}:{}:{}:{}", uid, req.session_id.trim(), req.turn_id, req.feedback_kind.trim())
+    } else {
+        req.idempotency_key.trim().to_string()
+    };
+    match rl::record_turn_feedback_idempotent(&st.db, &uid, &req.session_id, req.turn_id, req.reward, &req.feedback_kind, &req.note, &idem) {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn system_skills_catalog() -> Json<Value> {
+    Json(crate::services::skills::catalog_json())
+}
+
+async fn system_capabilities(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let mut caps = st.gateway.capabilities_snapshot();
+    caps["readiness"] = json!(crate::memory::hybrid_sync::get_readiness_state());
+    caps["window_size"] = json!(MemoryManager::default_window_size());
+    Json(caps)
 }
 
 // ── Persistent 3-Tier Memory ─────────────────────────────────────────────────

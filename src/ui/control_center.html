@@ -621,9 +621,37 @@ async function refreshAll() {
 const CONV_STORAGE_KEY = 'meiyon_active_conv_id';
 let activeConvId = localStorage.getItem(CONV_STORAGE_KEY) || null;
 let conversationsCache = [];
+let activeConvMessages = [];
+let activeConvHasMore = false;
+let activeConvNextBeforeId = null;
+let activeModelStatus = '';
+let convListReqSeq = 0;
+let openConvReqSeq = 0;
 let pendingClientMsgId = null;
 let pendingDraftText = '';
 let chatSending = false;
+
+function renderSafeMarkdown(raw) {
+  let s = escHtml(String(raw ?? ''));
+  // Fenced code blocks first
+  const blocks = [];
+  s = s.replace(/```([a-zA-Z0-9_\-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = blocks.length;
+    blocks.push(`<pre style="background:#0b1220;padding:8px 10px;border-radius:6px;overflow-x:auto;font-size:12px;margin:6px 0"><code>${code}</code></pre>`);
+    return `@@BLOCK_${idx}@@`;
+  });
+  s = s.replace(/`([^`\n]+)`/g, '<code style="background:rgba(148,163,184,0.16);padding:1px 4px;border-radius:4px;font-size:12px">$1</code>');
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(https?:\/\/[^\s<]+)/g, (u) => {
+    const clean = u.replace(/[.,;!?]+$/, '');
+    const tail = u.slice(clean.length);
+    return `<a href="${clean}" target="_blank" rel="noopener noreferrer" style="color:#60a5fa;text-decoration:underline">${clean}</a>${tail}`;
+  });
+  s = s.replace(/^(?:[-*])\s+(.+)$/gm, '• $1');
+  s = s.replace(/\n/g, '<br>');
+  s = s.replace(/@@BLOCK_(\d+)@@/g, (_, i) => blocks[Number(i)] || '');
+  return s;
+}
 
 const makeClientMsgId = () => (window.crypto && crypto.randomUUID)
   ? crypto.randomUUID()
@@ -666,33 +694,47 @@ function updateChatHeader(conv) {
   const delBtn = document.getElementById('btn-chat-delete');
   if (conv) {
     titleEl.textContent = conv.title || 'Untitled conversation';
-    metaEl.textContent = `ID: ${conv.id.slice(0, 8)}… • ${conv.message_count ?? 0} messages • Updated ${(conv.updated_at || '').slice(0, 19).replace('T', ' ')}`;
+    const modelNote = activeModelStatus ? ` • Model: ${activeModelStatus}` : '';
+    metaEl.textContent = `ID: ${conv.id.slice(0, 8)}… • ${conv.message_count ?? 0} messages • Updated ${(conv.updated_at || '').slice(0, 19).replace('T', ' ')}${modelNote}`;
     renameBtn.disabled = false;
     delBtn.disabled = false;
   } else {
     titleEl.textContent = 'New conversation';
-    metaEl.textContent = 'Unsaved draft — your first message creates a permanent conversation.';
+    metaEl.textContent = activeModelStatus
+      ? `Unsaved draft • Model: ${activeModelStatus}`
+      : 'Unsaved draft — your first message creates a permanent conversation.';
     renameBtn.disabled = true;
     delBtn.disabled = true;
   }
 }
 
-function renderChatMessages(messages) {
+function renderChatMessages(messages, preserveScroll = false) {
   const box = document.getElementById('chat-messages');
+  const prevHeight = box.scrollHeight;
+  const prevTop = box.scrollTop;
   if (!messages || messages.length === 0) {
     box.innerHTML = '<div class="chat-empty">No messages in this conversation yet. Send a message below to begin.</div>';
     return;
   }
-  box.innerHTML = messages.map(m => {
+  const loadOlderHtml = (activeConvHasMore && activeConvNextBeforeId)
+    ? `<div style="text-align:center;margin-bottom:8px"><button class="btn btn-sec sm" id="btn-chat-load-older" data-action="conv-load-older">Load older messages</button></div>`
+    : '';
+  box.innerHTML = loadOlderHtml + messages.map(m => {
     const roleCls = m.role === 'user' ? 'user' : 'assistant';
     const st = m.status || 'completed';
-    const stCls = (st === 'failed' || st === 'interrupted') ? ` ${escHtml(st)}` : '';
+    const stCls = (st === 'failed' || st === 'interrupted' || st === 'pending') ? ` ${escHtml(st)}` : '';
     const who = m.role === 'user' ? 'You' : 'Meiyon';
     const ts = (m.created_at || '').slice(11, 19);
+    const idTag = m.id ? `#${escHtml(m.id)}` : (m.client_message_id ? escHtml(String(m.client_message_id).slice(0, 8)) : '');
     const stNote = st !== 'completed' ? ` • ${escHtml(st.toUpperCase())}` : '';
-    return `<div class="chat-bubble ${roleCls}${stCls}">${escHtml(m.content)}<div class="chat-bubble-meta">${who}${ts ? ' • ' + escHtml(ts) : ''}${stNote}</div></div>`;
+    const bodyHtml = m.role === 'user' ? escHtml(m.content).replace(/\n/g, '<br>') : renderSafeMarkdown(m.content);
+    return `<div class="chat-bubble ${roleCls}${stCls}" data-msg-id="${escHtml(m.id ?? '')}" data-cmid="${escHtml(m.client_message_id ?? '')}">${bodyHtml}<div class="chat-bubble-meta">${who}${idTag ? ' • ' + idTag : ''}${ts ? ' • ' + escHtml(ts) : ''}${stNote}</div></div>`;
   }).join('');
-  box.scrollTop = box.scrollHeight;
+  if (preserveScroll) {
+    box.scrollTop = prevTop + (box.scrollHeight - prevHeight);
+  } else {
+    box.scrollTop = box.scrollHeight;
+  }
 }
 
 function renderConversationList() {
@@ -721,46 +763,52 @@ function renderConversationList() {
 }
 
 async function loadConversations() {
+  const seq = ++convListReqSeq;
   const stEl = document.getElementById('conv-sidebar-status');
   stEl.style.display = 'block';
   stEl.textContent = 'Loading conversations...';
   try {
     const data = await apiStrict('/api/conversations?limit=50');
+    if (seq !== convListReqSeq) return;
     conversationsCache = Array.isArray(data.conversations) ? data.conversations : [];
     renderConversationList();
+    // Always restore activeConvId directly by ID even if it sits beyond the first 50 sidebar entries.
+    // Only clear activeConvId on an explicit 404 or verified deletion.
     if (activeConvId) {
-      const stillExists = conversationsCache.some(c => c.id === activeConvId);
-      if (stillExists) {
-        await openConversation(activeConvId, false);
-      } else {
-        activeConvId = null;
-        localStorage.removeItem(CONV_STORAGE_KEY);
-        updateChatHeader(null);
-        renderChatMessages([]);
-      }
+      await openConversation(activeConvId, false);
     }
   } catch (e) {
+    if (seq !== convListReqSeq) return;
     stEl.style.display = 'block';
     stEl.textContent = `Could not load conversations: ${e.message}`;
   }
 }
 
 async function openConversation(convId, showLoading = true) {
+  const seq = ++openConvReqSeq;
   setChatError('');
   const box = document.getElementById('chat-messages');
   if (showLoading) {
     box.innerHTML = '<div class="chat-empty">Restoring conversation...</div>';
   }
   try {
-    const data = await apiStrict(`/api/conversations/${encodeURIComponent(convId)}`);
+    const data = await apiStrict(`/api/conversations/${encodeURIComponent(convId)}?limit=50`);
+    if (seq !== openConvReqSeq) return;
     activeConvId = data.conversation.id;
+    activeConvMessages = Array.isArray(data.messages) ? data.messages : [];
+    activeConvHasMore = Boolean(data.has_more);
+    activeConvNextBeforeId = data.next_before_id ?? null;
     localStorage.setItem(CONV_STORAGE_KEY, activeConvId);
     updateChatHeader(data.conversation);
-    renderChatMessages(data.messages || []);
+    renderChatMessages(activeConvMessages, false);
     renderConversationList();
   } catch (e) {
+    if (seq !== openConvReqSeq) return;
     if (e.status === 404) {
       activeConvId = null;
+      activeConvMessages = [];
+      activeConvHasMore = false;
+      activeConvNextBeforeId = null;
       localStorage.removeItem(CONV_STORAGE_KEY);
       updateChatHeader(null);
       renderChatMessages([]);
@@ -771,8 +819,31 @@ async function openConversation(convId, showLoading = true) {
   }
 }
 
+async function loadOlderMessages() {
+  if (!activeConvId || !activeConvHasMore || !activeConvNextBeforeId) return;
+  const targetConv = activeConvId;
+  const seq = openConvReqSeq;
+  try {
+    const data = await apiStrict(`/api/conversations/${encodeURIComponent(targetConv)}/messages?limit=50&before_id=${encodeURIComponent(activeConvNextBeforeId)}`);
+    if (seq !== openConvReqSeq || activeConvId !== targetConv) return;
+    const older = Array.isArray(data.messages) ? data.messages : [];
+    const seenIds = new Set(activeConvMessages.map(m => m.id));
+    const uniqueOlder = older.filter(m => !seenIds.has(m.id));
+    activeConvMessages = uniqueOlder.concat(activeConvMessages);
+    activeConvHasMore = Boolean(data.has_more);
+    activeConvNextBeforeId = data.next_before_id ?? null;
+    renderChatMessages(activeConvMessages, true);
+  } catch (e) {
+    setChatError(`Failed to load older messages: ${e.message}`);
+  }
+}
+
 function startNewConversationDraft() {
+  openConvReqSeq++;
   activeConvId = null;
+  activeConvMessages = [];
+  activeConvHasMore = false;
+  activeConvNextBeforeId = null;
   pendingClientMsgId = null;
   pendingDraftText = '';
   localStorage.removeItem(CONV_STORAGE_KEY);
@@ -835,19 +906,28 @@ async function sendChatMessage() {
       updateChatHeader(created);
     }
 
-    await apiStrict(`/api/conversations/${encodeURIComponent(activeConvId)}/messages`, 'POST', {
+    const resp = await apiStrict(`/api/conversations/${encodeURIComponent(activeConvId)}/messages`, 'POST', {
       message: text,
       client_message_id: pendingClientMsgId,
       platform: 'web'
     });
+    if (resp && resp.model_used) {
+      activeModelStatus = resp.model_status && resp.model_status !== 'ok'
+        ? `${resp.model_used} (${resp.model_status})`
+        : resp.model_used;
+    }
 
     input.value = '';
     pendingClientMsgId = null;
     pendingDraftText = '';
+    const sentConvId = activeConvId;
     await loadConversations();
-    await openConversation(activeConvId, false);
+    if (activeConvId === sentConvId) {
+      await openConversation(sentConvId, false);
+    }
   } catch (e) {
-    setChatError(`Send failed (retry safely uses the same message ID): ${e.message}`);
+    // Keep draft text & pendingClientMsgId so retry is completely idempotent
+    setChatError(`Send failed (draft kept — retry safely uses ID ${pendingClientMsgId.slice(0, 8)}): ${e.message}`);
   } finally {
     chatSending = false;
     sendBtn.disabled = false;
@@ -988,6 +1068,8 @@ document.addEventListener('click', async (ev) => {
       await renameConversationFlow(activeConvId);
     } else if (btn.id === 'btn-chat-delete' && activeConvId) {
       await deleteConversationFlow(activeConvId);
+    } else if (btn.dataset.action === 'conv-load-older') {
+      await loadOlderMessages();
     } else if (btn.dataset.action === 'conv-rename') {
       ev.stopPropagation();
       await renameConversationFlow(btn.dataset.id);

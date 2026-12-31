@@ -1562,12 +1562,12 @@ fn test_meiyon_core_persona_and_okf_node() {
     use meiyon::services::agents::MEIYON_CORE_IDENTITY;
     use meiyon::services::rl::POLICY_ACTIONS;
 
-    assert!(MEIYON_CORE_IDENTITY.contains("You are Meiyon, a personal AI assistant."));
-    assert!(MEIYON_CORE_IDENTITY.contains("not a human"));
-    assert!(MEIYON_CORE_IDENTITY.contains("without pretending to experience emotions"));
-    assert!(MEIYON_CORE_IDENTITY.contains("Never invent memories"));
-    assert!(MEIYON_CORE_IDENTITY.contains("Distinguish known information from assumptions"));
-    assert!(MEIYON_CORE_IDENTITY.contains("Request confirmation for consequential actions"));
+    assert!(MEIYON_CORE_IDENTITY.contains("You are Meiyon, Mohil's personal AI assistant."));
+    assert!(MEIYON_CORE_IDENTITY.contains("Understand the current message in context."));
+    assert!(MEIYON_CORE_IDENTITY.contains("Don't repeatedly greet"));
+    assert!(MEIYON_CORE_IDENTITY.contains("Use reliable retrieved facts and say when you don't know."));
+    assert!(MEIYON_CORE_IDENTITY.contains("never claim an action occurred if it didn't."));
+    assert!(MEIYON_CORE_IDENTITY.contains("Keep private data private."));
     assert!(!MEIYON_CORE_IDENTITY.to_lowercase().contains("close friend"));
     assert!(!MEIYON_CORE_IDENTITY.to_lowercase().contains("real person"));
 
@@ -1644,8 +1644,8 @@ async fn test_hybrid_memory_unicode_and_drive_parser() {
         .json()
         .await
         .unwrap();
-    assert_eq!(root["persona"], "meiyon-ai-v2");
-    assert_eq!(root["skills_count"], 18);
+    assert_eq!(root["persona"], "meiyon-v3");
+    assert_eq!(root["skills_count"], 24);
 }
 
 #[tokio::test]
@@ -2297,9 +2297,9 @@ async fn test_memory_graph_multiclause_recall_and_llm_parser() {
     let qec_row = all_ep.iter().find(|m| m.id == m_qec.id).unwrap();
     assert!(qec_row.access_count >= 1);
 
-    // 4. Hybrid snapshot v3 exports & restores memory_relations cleanly, and API returns them
+    // 4. Hybrid snapshot v4 exports & restores memory_relations cleanly, and API returns them
     let snap = store.export_snapshot();
-    assert_eq!(snap.version, 3);
+    assert_eq!(snap.version, 4);
     assert!(!snap.memory_relations.is_empty());
 
     let api_mem: Value = h
@@ -2368,6 +2368,7 @@ async fn test_source_review_six_fixes_end_to_end() {
     let sample_turns = vec![
         SessionTurn {
             id: 1,
+            message_uid: None,
             session_id: "s1".into(),
             user_id: "default".into(),
             role: "user".into(),
@@ -2378,6 +2379,7 @@ async fn test_source_review_six_fixes_end_to_end() {
         },
         SessionTurn {
             id: 2,
+            message_uid: None,
             session_id: "s1".into(),
             user_id: "default".into(),
             role: "assistant".into(),
@@ -2413,6 +2415,7 @@ async fn test_source_review_six_fixes_end_to_end() {
     let mut dup_turns = sample_turns.clone();
     dup_turns.push(SessionTurn {
         id: 3,
+        message_uid: None,
         session_id: "s1".into(),
         user_id: "default".into(),
         role: "user".into(),
@@ -2481,6 +2484,7 @@ async fn test_source_review_six_fixes_end_to_end() {
         };
         overflow.push(SessionTurn {
             id: i,
+            message_uid: None,
             session_id: "sum_s".into(),
             user_id: "default".into(),
             role: "user".into(),
@@ -2514,7 +2518,7 @@ async fn test_source_review_six_fixes_end_to_end() {
         ).unwrap();
     }
     let snap = store.export_snapshot();
-    assert_eq!(snap.version, 3);
+    assert_eq!(snap.version, 4);
     assert!(snap.conversations.iter().any(|c| c.id == long_conv));
     assert_eq!(snap.session_turns.len(), 205);
     assert_eq!(snap.telegram_state.get("paired_telegram_chat_id").map(String::as_str), Some("7735841586"));
@@ -2538,4 +2542,360 @@ async fn test_source_review_six_fixes_end_to_end() {
     let restored_latest = store2.get_conversation_messages("default", &long_conv, 200);
     assert_eq!(restored_latest.last().unwrap().content, "msg-seq-205");
     let _ = std::fs::remove_file(&tmp2);
+}
+
+#[tokio::test]
+async fn test_v3_phase1_bug_capture() {
+    use meiyon::memory::store::SessionTurn;
+    use meiyon::services::llm::generate_contextual_fallback_with_context;
+
+    let h = setup_test_server().await;
+    let turns = vec![SessionTurn {
+        id: 1,
+        message_uid: None,
+        session_id: "cap_1".into(),
+        user_id: "default".into(),
+        role: "user".into(),
+        content: "Our previous project is Meiyon written in Rust".into(),
+        client_message_id: Some("u1".into()),
+        status: "completed".into(),
+        created_at: "2026-12-31T00:00:00Z".into(),
+    }];
+
+    // Bug 1: Greeting + substantive request (with OR without comma) must NOT return a generic greeting
+    for p in ["hi, explain our previous project", "hi explain our previous project"] {
+        let reply = generate_contextual_fallback_with_context(&h.state.db, p, &turns, "");
+        assert!(
+            !reply.starts_with("Good morning")
+                && !reply.starts_with("Good afternoon")
+                && !reply.starts_with("Good evening")
+                && !reply.starts_with("Hey Mohil, ready"),
+            "context-blind greeting triggered on '{}': {}",
+            p,
+            reply
+        );
+    }
+
+    // Bug 2: control_center.html must NOT clear activeConvId just because it's absent from first 50 list
+    let ui_html = include_str!("../src/ui/control_center.html");
+    assert!(
+        !ui_html.contains("if (stillExists) {\n        await openConversation(activeConvId, false);\n      } else {\n        activeConvId = null;"),
+        "loadConversations still wipes activeConvId when absent from the first 50 conversations"
+    );
+
+    // Bug 3: Schema must have tombstones, task_state, durable memory_jobs, message_uid & FTS5 indexes
+    let conn = h.state.db.open().unwrap();
+    let table_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('sync_tombstones', 'task_state', 'memory_jobs', 'episodic_memories_fts', 'session_turns_fts');",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(table_count, 5, "expected V3 tables/FTS5 indexes to exist, found {}", table_count);
+}
+
+#[tokio::test]
+async fn test_meiyon_v3_comprehensive_regressions() {
+    use axum::{routing::post, Json as AxJson, Router};
+    use meiyon::gateway::config::{ProviderConfig, RouteTarget};
+    use meiyon::memory::hybrid_sync::MemorySnapshot;
+    use meiyon::memory::store::{MemoryStore, TaskStateRecord};
+    use meiyon::services::bots::{authorize_owner, owner_auth_denial_message, OwnerAuth};
+    use meiyon::services::conversation::{
+        budget_history_by_tokens, detect_code_switched_hint, extract_offered_options,
+        is_pure_greeting, resolve_intent, resolve_option_reference, IntentKind,
+    };
+    use meiyon::services::llm::{generate_completion_checked, has_usable_llm_for_gateway};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let h = setup_test_server().await;
+    let store = MemoryStore::new(h.state.db.clone());
+
+    // 1. Strict pure-greeting vs greeting + substantive request + Manglish/Tanglish detection
+    assert!(is_pure_greeting("hi"));
+    assert!(is_pure_greeting("Good morning!"));
+    assert!(!is_pure_greeting("hi, explain our previous project"));
+    assert!(!is_pure_greeting("hi explain our previous project"));
+    assert!(!is_pure_greeting("hey continue our RAG plan"));
+    assert_eq!(detect_code_switched_hint("enthanu sugamano"), Some("ml"));
+    assert_eq!(detect_code_switched_hint("vanakkam eppidi irukka"), Some("ta"));
+
+    // 2. Option extraction & ordinal reference resolution ("choose the second")
+    let two_opts = "Here are two options:\n1. SQLite WAL embedded locally\n2. PostgreSQL with pgvector";
+    let extracted = extract_offered_options(two_opts);
+    assert_eq!(extracted.len(), 2);
+    let ts = TaskStateRecord {
+        user_id: "default".into(),
+        conversation_id: "opt_c1".into(),
+        pending_question: "Which DB?".into(),
+        options: extracted.clone(),
+        selected_option: String::new(),
+        next_step: "awaiting_user_selection".into(),
+        status: "awaiting_choice".into(),
+        updated_at: "2026-12-31T00:00:00Z".into(),
+    };
+    store.upsert_task_state(&ts).unwrap();
+    let picked = resolve_option_reference("choose the second", Some(&ts), &[]).unwrap();
+    assert!(picked.contains("PostgreSQL"), "expected option 2, got {}", picked);
+    let intent_opt = resolve_intent("choose the second", &[], Some(&ts), vec!["supervisor"]);
+    assert_eq!(intent_opt.kind, IntentKind::OptionSelection);
+
+    // 3. "Hi, continue our RAG plan" -> FollowUpContinue, NOT PureGreeting
+    let prior = vec![meiyon::memory::store::SessionTurn {
+        id: 1,
+        message_uid: Some("u1-uid".into()),
+        session_id: "rag_c".into(),
+        user_id: "default".into(),
+        role: "user".into(),
+        content: "My project is Meiyon, written in Rust".into(),
+        client_message_id: None,
+        status: "completed".into(),
+        created_at: "2026-12-31T00:00:00Z".into(),
+    }];
+    let intent_cont = resolve_intent("Hi, continue our RAG plan", &prior, None, vec!["supervisor", "security_rag"]);
+    assert_eq!(intent_cont.kind, IntentKind::FollowUpContinue);
+    assert_ne!(intent_cont.kind, IntentKind::PureGreeting);
+
+    // 4. Token-budgeted history removes current user turn BY ID (not text equality!)
+    let mut repeated_yes = prior.clone();
+    repeated_yes.push(meiyon::memory::store::SessionTurn {
+        id: 2,
+        message_uid: Some("u2-uid".into()),
+        session_id: "rag_c".into(),
+        user_id: "default".into(),
+        role: "user".into(),
+        content: "yes".into(),
+        client_message_id: None,
+        status: "completed".into(),
+        created_at: "2026-12-31T00:00:01Z".into(),
+    });
+    repeated_yes.push(meiyon::memory::store::SessionTurn {
+        id: 3,
+        message_uid: Some("u3-uid".into()),
+        session_id: "rag_c".into(),
+        user_id: "default".into(),
+        role: "user".into(),
+        content: "yes".into(),
+        client_message_id: None,
+        status: "completed".into(),
+        created_at: "2026-12-31T00:00:02Z".into(),
+    });
+    let hist_by_id = budget_history_by_tokens(&repeated_yes, 3, 2000);
+    assert_eq!(hist_by_id.len(), 2, "only msg id=3 excluded; earlier 'yes' id=2 must survive!");
+
+    // 5. Recall + Correction + Memory Edit/Export API
+    let mm = MemoryManager::new(h.state.db.clone());
+    let conv_id = store.create_conversation("default", Some("Project Chat"), "web").unwrap().id;
+    let (u_id, u_new) = store.append_session_message_checked("default", &conv_id, "user", "My project is Meiyon, written in Rust", Some("cmid-rust"), "completed").unwrap();
+    assert!(u_new && u_id > 0);
+    assert!(store.find_turn_by_client_message_id("default", &conv_id, "user", "cmid-rust").unwrap().is_some());
+    let saved_pref = mm.save_explicit_memory("default", "I prefer short answers", "preference", 5, true, "reply_length", Some(&conv_id)).unwrap();
+    assert_eq!(saved_pref["tier"], "core");
+
+    let saved_db = store.add_episodic_memory_with_provenance("default", "Project database is SQLite", "fact", 4, Some(&conv_id), Some(u_id), 0.92).unwrap();
+    let patch_res: Value = h
+        .client
+        .patch(format!("{}/api/memory/{}", h.base_url, saved_db.id))
+        .json(&json!({"fact": "Actually I changed the database to PostgreSQL", "importance": 5}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patch_res["updated"], true);
+    let exp_res: Value = h.client.get(format!("{}/api/memory/export", h.base_url)).send().await.unwrap().json().await.unwrap();
+    assert!(exp_res.to_string().contains("PostgreSQL"));
+    assert!(exp_res.to_string().contains("short answers"));
+
+    // 6. 1005 messages, latest-first pagination, cursor paging & FTS5 cross-session search
+    let big_conv = store.create_conversation("default", Some("Massive 1005 Chat"), "web").unwrap().id;
+    {
+        let mut conn = h.state.db.open().unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 1..=1005 {
+            let content = if i == 512 {
+                "Needle marker: stabilizer syndrome decoding milestone 512".to_string()
+            } else {
+                format!("bulk-turn-{:04}", i)
+            };
+            tx.execute(
+                "INSERT INTO session_turns (message_uid, session_id, user_id, role, content, client_message_id, status, created_at)
+                 VALUES (?1, ?2, 'default', 'user', ?3, ?4, 'completed', '2026-12-31T00:00:00Z');",
+                rusqlite::params![format!("bulk-uid-{}", i), big_conv, content, format!("b-{}", i)],
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let fts_hits: Value = h
+        .client
+        .get(format!("{}/api/conversations/search?q=stabilizer+syndrome", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!fts_hits["hits"].as_array().unwrap().is_empty(), "FTS5 cross-session search must locate turn 512");
+
+    let page1 = store.get_conversation_messages("default", &big_conv, 50);
+    assert_eq!(page1.len(), 50);
+    assert_eq!(page1.last().unwrap().content, "bulk-turn-1005");
+    let page2 = store.get_conversation_messages_before("default", &big_conv, Some(page1[0].id), 50);
+    assert_eq!(page2.last().unwrap().content, "bulk-turn-0955");
+
+    // 7. Concurrent duplicate claim prevents double tool execution
+    let slot1 = store.claim_pending_reply_slot("default", &conv_id, "cmid-dup-race:reply").unwrap();
+    let slot2 = store.claim_pending_reply_slot("default", &conv_id, "cmid-dup-race:reply").unwrap();
+    assert!(slot1.is_some());
+    assert!(slot2.is_none(), "second concurrent duplicate MUST NOT claim the execution slot");
+    store.finalize_reply_slot("default", slot1.unwrap(), "Done once", "completed").unwrap();
+
+    // 8. Tombstone prevents resurrection when merging an older snapshot + empty snapshot guard
+    let del_conv = store.create_conversation("default", Some("Delete Me"), "web").unwrap().id;
+    let _ = store.append_session_message_checked("default", &del_conv, "user", "ephemeral secret note", Some("d1"), "completed").unwrap();
+    let pre_delete_snap: MemorySnapshot = store.export_snapshot();
+    assert_eq!(pre_delete_snap.version, 4);
+    assert!(pre_delete_snap.conversations.iter().any(|c| c.id == del_conv));
+    assert!(store.delete_conversation("default", &del_conv).unwrap());
+    let _merge_res = store.merge_snapshot(&pre_delete_snap);
+    assert!(store.get_conversation("default", &del_conv).unwrap().is_none(), "deleted chat MUST NOT be resurrected by older snapshot");
+
+    let empty_snap = MemorySnapshot {
+        version: 4,
+        exported_at: "2026-12-31T00:00:00Z".into(),
+        core_memories: vec![],
+        episodic_memories: vec![],
+        memory_relations: vec![],
+        session_summaries: vec![],
+        conversations: vec![],
+        session_turns: vec![],
+        telegram_state: Default::default(),
+        tombstones: vec![],
+        task_states: vec![],
+    };
+    assert!(empty_snap.is_effectively_empty());
+
+    // 9. Unified Telegram OwnerAuth (NoOwnerConfigured vs Unauthorized vs Allowed)
+    let mut tg_cfg = h.state.settings.read().unwrap().clone();
+    tg_cfg.telegram_allowed_chat_id.clear();
+    tg_cfg.telegram_allow_open_dm = false;
+    assert_eq!(authorize_owner(&h.state.db, &tg_cfg, "telegram", "111"), OwnerAuth::NoOwnerConfigured);
+    assert!(owner_auth_denial_message(OwnerAuth::NoOwnerConfigured).contains("Setup required"));
+    tg_cfg.telegram_allowed_chat_id = "7735841586".into();
+    assert_eq!(authorize_owner(&h.state.db, &tg_cfg, "telegram", "7735841586"), OwnerAuth::Allowed);
+    assert_eq!(authorize_owner(&h.state.db, &tg_cfg, "telegram", "999999"), OwnerAuth::Unauthorized);
+
+    // 10. Real Gateway failover test with mock HTTP servers (503 primary -> 200 fallback, identical messages preserved)
+    let hits_primary = Arc::new(AtomicUsize::new(0));
+    let hp_clone = hits_primary.clone();
+    let app_primary = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let hp = hp_clone.clone();
+            async move {
+                hp.fetch_add(1, Ordering::Relaxed);
+                (axum::http::StatusCode::SERVICE_UNAVAILABLE, AxJson(json!({"error": "upstream down"})))
+            }
+        }),
+    );
+    let lp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_url = format!("http://{}/v1", lp.local_addr().unwrap());
+    tokio::spawn(async move { let _ = axum::serve(lp, app_primary).await; });
+
+    let app_backup = Router::new().route(
+        "/v1/chat/completions",
+        post(|AxJson(body): AxJson<Value>| async move {
+            let msg_count = body["messages"].as_array().map(|a| a.len()).unwrap_or(0);
+            AxJson(json!({
+                "id": "mock-ok",
+                "model": "gemini-mock",
+                "choices": [{"message": {"role": "assistant", "content": format!("failover-ok msgs={}", msg_count)}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 6}
+            }))
+        }),
+    );
+    let lb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_url = format!("http://{}/v1", lb.local_addr().unwrap());
+    tokio::spawn(async move { let _ = axum::serve(lb, app_backup).await; });
+
+    let mut mock_gw_cfg = meiyon::gateway::GatewayConfig::load();
+    mock_gw_cfg.providers.clear();
+    mock_gw_cfg.providers.insert("mock_p1".into(), ProviderConfig {
+        base_url: primary_url,
+        api_keys: vec!["k1".into()],
+        timeout_ms: 3000,
+    });
+    mock_gw_cfg.providers.insert("mock_p2".into(), ProviderConfig {
+        base_url: backup_url,
+        api_keys: vec!["k2".into()],
+        timeout_ms: 3000,
+    });
+    mock_gw_cfg.routes.insert("meiyon-fast".into(), vec![
+        RouteTarget { provider: "mock_p1".into(), model: "broken".into(), input_cost_per_1m: 0.0, output_cost_per_1m: 0.0 },
+        RouteTarget { provider: "mock_p2".into(), model: "gemini-mock".into(), input_cost_per_1m: 0.0, output_cost_per_1m: 0.0 },
+    ]);
+    let mock_gw = Arc::new(meiyon::gateway::GatewayState {
+        config: mock_gw_cfg,
+        http_client: reqwest::Client::new(),
+        cache: Arc::new(meiyon::gateway::GatewayCache::new(false, 10, false, 10, 0.9, 60)),
+        breakers: Arc::new(meiyon::gateway::CircuitBreakerPool::new(5, 30)),
+        budgets: Arc::new(meiyon::gateway::BudgetManager::new(Default::default())),
+        metrics: Arc::new(meiyon::gateway::MetricsRegistry::new()),
+        started_at: std::time::Instant::now(),
+    });
+    let mut live_cfg = h.state.settings.read().unwrap().clone();
+    live_cfg.ai_provider = "gemini".into();
+    live_cfg.nvidia_general_key.clear();
+    assert!(has_usable_llm_for_gateway(&mock_gw, &live_cfg, "fast"));
+    let fo_reply = generate_completion_checked(
+        &mock_gw,
+        &live_cfg,
+        "continue",
+        Some("sys"),
+        &[json!({"role": "user", "content": "prior"})],
+        "fast",
+        100,
+        0.5,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fo_reply, "failover-ok msgs=3", "failover must preserve sys + prior + user messages");
+    assert!(hits_primary.load(Ordering::Relaxed) >= 2, "503 triggers 1 bounded retry before failover");
+
+    // 11. Durable memory_jobs queue retry + dead-letter semantics
+    assert!(store.enqueue_memory_job("default", &conv_id, u_id, "mj-test-1", "remember Rust", "saved").unwrap());
+    assert!(!store.enqueue_memory_job("default", &conv_id, u_id, "mj-test-1", "remember Rust", "saved").unwrap(), "duplicate job key ignored");
+    for attempt in 1..=3 {
+        let j = store.claim_next_memory_job().unwrap();
+        assert_eq!(j.attempts, attempt);
+        store.fail_memory_job(&j.id, "mock transient err");
+    }
+    let dlq = store.list_memory_jobs(Some("dead_letter"), 20);
+    assert!(dlq.iter().any(|j| j.idempotency_key == "mj-test-1"));
+
+    // 12. Turn-level RL feedback dedupe + 24 skills + capabilities + SSE stream endpoint
+    let fb1: Value = h.client.post(format!("{}/api/learning/rl/turn-feedback", h.base_url))
+        .json(&json!({"session_id": conv_id, "turn_id": u_id, "reward": 0.9, "feedback_kind": "helpful", "idempotency_key": "fb-k1"}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(fb1["deduplicated"], false);
+    let fb2: Value = h.client.post(format!("{}/api/learning/rl/turn-feedback", h.base_url))
+        .json(&json!({"session_id": conv_id, "turn_id": u_id, "reward": 0.9, "feedback_kind": "helpful", "idempotency_key": "fb-k1"}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(fb2["deduplicated"], true);
+
+    let skills_v: Value = h.client.get(format!("{}/api/system/skills", h.base_url)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(skills_v["skill_count"], 24);
+    let caps_v: Value = h.client.get(format!("{}/api/system/capabilities", h.base_url)).send().await.unwrap().json().await.unwrap();
+    assert!(caps_v.get("readiness").is_some());
+
+    let sse_resp = h.client.post(format!("{}/api/conversations/{}/messages/stream", h.base_url, conv_id))
+        .json(&json!({"message": "What language did I say?", "platform": "web", "client_message_id": "sse-1"}))
+        .send().await.unwrap();
+    assert_eq!(sse_resp.status().as_u16(), 200);
+    let sse_body = sse_resp.text().await.unwrap();
+    assert!(sse_body.contains("event: meta") && sse_body.contains("event: final"));
 }
