@@ -33,6 +33,27 @@ impl Db {
     }
 
     pub fn init(&self, autonomy_mode: &str) -> rusqlite::Result<()> {
+        // Backup existing non-empty database before applying V3 schema migrations.
+        if self.path.exists()
+            && std::fs::metadata(&self.path).map(|m| m.len() > 0).unwrap_or(false)
+        {
+            if let Ok(existing) = self.open() {
+                let needs_v3_backup = !table_exists(&existing, "sync_tombstones")
+                    || !table_exists(&existing, "memory_jobs")
+                    || !table_exists(&existing, "task_state")
+                    || !table_exists(&existing, "feedback_events")
+                    || !column_exists(&existing, "session_turns", "message_uid");
+                drop(existing);
+                if needs_v3_backup {
+                    if let Some(parent) = self.path.parent() {
+                        let bk_dir = parent.join("backups");
+                        if let Ok(bk_path) = self.backup_to(&bk_dir) {
+                            tracing::info!("Pre-migration SQLite backup created: {}", bk_path.display());
+                        }
+                    }
+                }
+            }
+        }
         let conn = self.open()?;
         conn.execute_batch(FULL_SCHEMA_SQL)?;
         run_migrations(&conn)?;
@@ -416,7 +437,10 @@ CREATE TABLE IF NOT EXISTS episodic_memories (
     category TEXT NOT NULL CHECK (category IN ('preference', 'fact', 'rule', 'task_outcome')),
     importance INTEGER NOT NULL DEFAULT 3 CHECK (importance BETWEEN 1 AND 5),
     embedding TEXT NOT NULL,
+    embedding_version INTEGER NOT NULL DEFAULT 1,
     source_session_id TEXT,
+    source_message_id INTEGER,
+    confidence REAL NOT NULL DEFAULT 0.85,
     access_count INTEGER NOT NULL DEFAULT 0,
     last_accessed_at TEXT,
     tags TEXT NOT NULL DEFAULT '[]',
@@ -454,6 +478,7 @@ CREATE INDEX IF NOT EXISTS idx_session_summaries_user_updated
 
 CREATE TABLE IF NOT EXISTS session_turns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_uid TEXT,
     session_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
@@ -463,6 +488,68 @@ CREATE TABLE IF NOT EXISTS session_turns (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_session_turns_lookup ON session_turns (user_id, session_id, id DESC);
+
+-- V3 Sync Deletion Tombstones (prevents backups from resurrecting deleted chats/memories)
+CREATE TABLE IF NOT EXISTS sync_tombstones (
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    deleted_at TEXT NOT NULL,
+    PRIMARY KEY (entity_type, entity_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tombstones_user_deleted ON sync_tombstones (user_id, deleted_at DESC);
+
+-- V3 Working Task State (resolves "yes", "do it", "second option", open goals per chat)
+CREATE TABLE IF NOT EXISTS task_state (
+    user_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    pending_question TEXT NOT NULL DEFAULT '',
+    options_json TEXT NOT NULL DEFAULT '[]',
+    selected_option TEXT NOT NULL DEFAULT '',
+    next_step TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'idle',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, conversation_id)
+);
+
+-- V3 Durable Background Memory Extraction Queue (retry + dead-letter + idempotency)
+CREATE TABLE IF NOT EXISTS memory_jobs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    user_msg_id INTEGER NOT NULL DEFAULT 0,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    user_message TEXT NOT NULL,
+    assistant_message TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'done', 'dead_letter')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_jobs_status ON memory_jobs (status, created_at ASC);
+
+-- V3 Exact Turn-Level RL Feedback Deduplication Log
+CREATE TABLE IF NOT EXISTS feedback_events (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    turn_id INTEGER NOT NULL,
+    source_message_id INTEGER NOT NULL DEFAULT 0,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    reward REAL NOT NULL,
+    feedback_kind TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_events_turn ON feedback_events (user_id, session_id, turn_id);
+
+-- V3 SQLite FTS5 BM25 Full-Text Retrieval Indexes
+CREATE VIRTUAL TABLE IF NOT EXISTS episodic_memories_fts
+    USING fts5(id UNINDEXED, user_id UNINDEXED, fact, category, tags);
+CREATE VIRTUAL TABLE IF NOT EXISTS session_turns_fts
+    USING fts5(turn_id UNINDEXED, session_id UNINDEXED, user_id UNINDEXED, role UNINDEXED, content);
 
 -- EmailAI Verification Local Vector Store
 CREATE TABLE IF NOT EXISTS verification_vectors (
@@ -602,6 +689,18 @@ CREATE INDEX IF NOT EXISTS idx_agent_interactions_session
     ON agent_interactions (session_id, created_at DESC);
 "#;
 
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1 LIMIT 1;",
+        params![table],
+        |_| Ok(true),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
 fn column_exists(conn: &Connection, table: &str, col: &str) -> bool {
     let mut stmt = match conn.prepare(&format!("PRAGMA table_info({});", table)) {
         Ok(s) => s,
@@ -629,6 +728,9 @@ fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    if !column_exists(conn, "session_turns", "message_uid") {
+        conn.execute("ALTER TABLE session_turns ADD COLUMN message_uid TEXT;", [])?;
+    }
     if !column_exists(conn, "episodic_memories", "access_count") {
         conn.execute(
             "ALTER TABLE episodic_memories ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0;",
@@ -647,10 +749,34 @@ fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    if !column_exists(conn, "episodic_memories", "embedding_version") {
+        conn.execute(
+            "ALTER TABLE episodic_memories ADD COLUMN embedding_version INTEGER NOT NULL DEFAULT 1;",
+            [],
+        )?;
+    }
+    if !column_exists(conn, "episodic_memories", "source_message_id") {
+        conn.execute(
+            "ALTER TABLE episodic_memories ADD COLUMN source_message_id INTEGER;",
+            [],
+        )?;
+    }
+    if !column_exists(conn, "episodic_memories", "confidence") {
+        conn.execute(
+            "ALTER TABLE episodic_memories ADD COLUMN confidence REAL NOT NULL DEFAULT 0.85;",
+            [],
+        )?;
+    }
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_session_turns_dedup
             ON session_turns (user_id, session_id, role, client_message_id)
             WHERE client_message_id IS NOT NULL;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_session_turns_msg_uid
+            ON session_turns (message_uid)
+            WHERE message_uid IS NOT NULL;
+         UPDATE session_turns
+            SET message_uid = 'legacy_' || id || '_' || hex(randomblob(6))
+            WHERE message_uid IS NULL OR TRIM(message_uid) = '';
          CREATE INDEX IF NOT EXISTS idx_session_turns_asc
             ON session_turns (user_id, session_id, id ASC);
          CREATE INDEX IF NOT EXISTS idx_episodic_importance
@@ -662,8 +788,54 @@ fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
          INSERT OR IGNORE INTO conversations (id, user_id, title, platform, is_archived, created_at, updated_at)
             SELECT session_id, user_id, 'Restored conversation', 'restored', 0, MIN(created_at), MAX(created_at)
             FROM session_turns
-            GROUP BY user_id, session_id;",
+            GROUP BY user_id, session_id;
+         -- Keep FTS5 BM25 indexes synchronized automatically
+         CREATE TRIGGER IF NOT EXISTS trg_epi_fts_ai AFTER INSERT ON episodic_memories BEGIN
+             INSERT INTO episodic_memories_fts (id, user_id, fact, category, tags)
+             VALUES (NEW.id, NEW.user_id, NEW.fact, NEW.category, COALESCE(NEW.tags, ''));
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_epi_fts_ad AFTER DELETE ON episodic_memories BEGIN
+             DELETE FROM episodic_memories_fts WHERE id = OLD.id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_epi_fts_au AFTER UPDATE ON episodic_memories BEGIN
+             DELETE FROM episodic_memories_fts WHERE id = OLD.id;
+             INSERT INTO episodic_memories_fts (id, user_id, fact, category, tags)
+             VALUES (NEW.id, NEW.user_id, NEW.fact, NEW.category, COALESCE(NEW.tags, ''));
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_turns_fts_ai AFTER INSERT ON session_turns BEGIN
+             INSERT INTO session_turns_fts (turn_id, session_id, user_id, role, content)
+             VALUES (NEW.id, NEW.session_id, NEW.user_id, NEW.role, NEW.content);
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_turns_fts_ad AFTER DELETE ON session_turns BEGIN
+             DELETE FROM session_turns_fts WHERE turn_id = OLD.id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_turns_fts_au AFTER UPDATE ON session_turns BEGIN
+             DELETE FROM session_turns_fts WHERE turn_id = OLD.id;
+             INSERT INTO session_turns_fts (turn_id, session_id, user_id, role, content)
+             VALUES (NEW.id, NEW.session_id, NEW.user_id, NEW.role, NEW.content);
+         END;",
     )?;
+    // Backfill FTS5 once when empty and source tables contain existing rows
+    let epi_fts_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM episodic_memories_fts;", [], |r| r.get(0))
+        .unwrap_or(0);
+    if epi_fts_cnt == 0 {
+        let _ = conn.execute(
+            "INSERT INTO episodic_memories_fts (id, user_id, fact, category, tags)
+             SELECT id, user_id, fact, category, COALESCE(tags, '') FROM episodic_memories;",
+            [],
+        );
+    }
+    let turns_fts_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_turns_fts;", [], |r| r.get(0))
+        .unwrap_or(0);
+    if turns_fts_cnt == 0 {
+        let _ = conn.execute(
+            "INSERT INTO session_turns_fts (turn_id, session_id, user_id, role, content)
+             SELECT id, session_id, user_id, role, content FROM session_turns;",
+            [],
+        );
+    }
     Ok(())
 }
 

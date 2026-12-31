@@ -10,7 +10,7 @@ use crate::config::AppSettings;
 use crate::db::Db;
 use crate::memory::store::{
     ConversationRecord, CoreMemory, EpisodicMemory, MemoryRelation, MemoryStore, SessionSummary,
-    SessionTurn,
+    SessionTurn, SyncTombstone, TaskStateRecord,
 };
 use crate::security::{decrypt_secret, encrypt_secret, isolate_untrusted_content};
 use crate::services::{supabase, verification_rag};
@@ -19,7 +19,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
@@ -28,10 +28,13 @@ const PUSH_DEBOUNCE_MS: i64 = 30_000;
 const MAX_DRIVE_DOC_BYTES: usize = 262_144;
 
 static LAST_PUSH_MS: AtomicI64 = AtomicI64::new(0);
+static TRAILING_PUSH_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static REMOTE_HYDRATE_OK: AtomicBool = AtomicBool::new(false);
 static HYBRID_STATE: OnceLock<RwLock<HybridRuntimeStatus>> = OnceLock::new();
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HybridRuntimeStatus {
+    pub readiness: String,
     pub last_hydrate_at: Option<String>,
     pub last_push_at: Option<String>,
     pub last_drive_sync_at: Option<String>,
@@ -86,6 +89,28 @@ pub struct MemorySnapshot {
     pub session_turns: Vec<SessionTurn>,
     #[serde(default)]
     pub telegram_state: HashMap<String, String>,
+    #[serde(default)]
+    pub tombstones: Vec<SyncTombstone>,
+    #[serde(default)]
+    pub task_states: Vec<TaskStateRecord>,
+}
+
+impl MemorySnapshot {
+    pub fn is_effectively_empty(&self) -> bool {
+        self.core_memories.is_empty()
+            && self.episodic_memories.is_empty()
+            && self.conversations.is_empty()
+            && self.session_turns.is_empty()
+            && self.session_summaries.is_empty()
+            && self.tombstones.is_empty()
+    }
+}
+
+pub fn get_readiness_state() -> String {
+    status_lock()
+        .read()
+        .map(|s| if s.readiness.is_empty() { "ready".into() } else { s.readiness.clone() })
+        .unwrap_or_else(|_| "unknown".into())
 }
 
 /// Parses `(file_id, file_name)` entries from Google Drive's `embeddedfolderview` HTML.
@@ -262,12 +287,20 @@ pub async fn sync_drive_knowledge(db: &Db, settings: &AppSettings) -> Value {
 }
 
 /// Encrypts local 3-tier memory snapshot (AES-256-GCM) and uploads to Supabase Storage.
+/// Protects against overwriting a valid remote backup with an empty local DB.
 pub async fn push_encrypted_snapshot(db: &Db, settings: &AppSettings) -> Value {
     if !supabase::is_configured(settings) {
         return json!({"status": "UNCONFIGURED", "message": "Supabase not configured"});
     }
     let store = MemoryStore::new(db.clone());
     let snap = store.export_snapshot();
+    if snap.is_effectively_empty() && !REMOTE_HYDRATE_OK.load(Ordering::Relaxed) {
+        tracing::warn!("Skipping Supabase backup push: local snapshot is empty and remote hydrate did not confirm empty backup.");
+        return json!({
+            "status": "SKIPPED_EMPTY",
+            "reason": "Refused to overwrite remote backup with an empty local snapshot",
+        });
+    }
     let counts = json!({
         "core": snap.core_memories.len(),
         "episodic": snap.episodic_memories.len(),
@@ -276,6 +309,8 @@ pub async fn push_encrypted_snapshot(db: &Db, settings: &AppSettings) -> Value {
         "conversations": snap.conversations.len(),
         "turns": snap.session_turns.len(),
         "telegram_state": snap.telegram_state.len(),
+        "tombstones": snap.tombstones.len(),
+        "task_states": snap.task_states.len(),
     });
     let Ok(plain) = serde_json::to_string(&snap) else {
         return json!({"status": "ERROR", "error": "Snapshot serialization failed"});
@@ -347,13 +382,17 @@ pub async fn hydrate_from_supabase(db: &Db, settings: &AppSettings) -> Value {
 
     let store = MemoryStore::new(db.clone());
     let merged = store.merge_snapshot(&snap);
+    REMOTE_HYDRATE_OK.store(true, Ordering::Relaxed);
     let now = Utc::now().to_rfc3339();
     if let Ok(mut st) = status_lock().write() {
         st.last_hydrate_at = Some(now.clone());
+        st.readiness = "ready".into();
+        st.last_error = None;
     }
     json!({
         "status": "HYDRATED",
         "hydrated_at": now,
+        "snapshot_version": snap.version,
         "merged": merged,
     })
 }
@@ -364,14 +403,31 @@ pub async fn hydrate_from_supabase(db: &Db, settings: &AppSettings) -> Value {
 pub async fn hydrate_on_startup_sync(db: &Db, settings: &AppSettings) {
     if settings.supabase_auto_sync && supabase::is_configured(settings) {
         match tokio::time::timeout(Duration::from_secs(10), hydrate_from_supabase(db, settings)).await {
-            Ok(res) => tracing::info!("Hybrid memory startup hydrate (sync): {}", res),
+            Ok(res) => {
+                let st_str = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(st_str, "HYDRATED" | "NOT_FOUND") {
+                    REMOTE_HYDRATE_OK.store(st_str == "HYDRATED", Ordering::Relaxed);
+                    if let Ok(mut st) = status_lock().write() {
+                        st.readiness = "ready".into();
+                    }
+                } else {
+                    if let Ok(mut st) = status_lock().write() {
+                        st.readiness = "degraded".into();
+                        st.last_error = Some(format!("Startup hydrate status: {}", st_str));
+                    }
+                }
+                tracing::info!("Hybrid memory startup hydrate (sync): {}", res);
+            }
             Err(_) => {
-                tracing::warn!("Hybrid memory startup hydrate timed out after 10s; continuing startup.");
+                tracing::warn!("Hybrid memory startup hydrate timed out after 10s; marking degraded.");
                 if let Ok(mut st) = status_lock().write() {
+                    st.readiness = "degraded".into();
                     st.last_error = Some("Startup Supabase hydrate timed out after 10s".into());
                 }
             }
         }
+    } else if let Ok(mut st) = status_lock().write() {
+        st.readiness = "ready".into();
     }
     if !settings.google_drive_folder_id.trim().is_empty() {
         let db_bg = db.clone();
@@ -390,14 +446,25 @@ pub fn hydrate_on_startup(db: Db, settings: AppSettings) {
     });
 }
 
-/// Debounced background encrypted snapshot push (at most once every 30s).
+/// Debounced background encrypted snapshot push with a trailing push so writes inside the 30s
+/// debounce window are never lost.
 pub fn maybe_push_debounced(db: Db, settings: AppSettings) {
     if !settings.supabase_auto_sync || !supabase::is_configured(&settings) {
         return;
     }
     let now_ms = Utc::now().timestamp_millis();
     let prev = LAST_PUSH_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(prev) < PUSH_DEBOUNCE_MS {
+    let elapsed = now_ms.saturating_sub(prev);
+    if elapsed < PUSH_DEBOUNCE_MS {
+        if !TRAILING_PUSH_SCHEDULED.swap(true, Ordering::AcqRel) {
+            let wait_ms = (PUSH_DEBOUNCE_MS - elapsed).max(500) as u64;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                TRAILING_PUSH_SCHEDULED.store(false, Ordering::Release);
+                LAST_PUSH_MS.store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+                let _ = push_encrypted_snapshot(&db, &settings).await;
+            });
+        }
         return;
     }
     LAST_PUSH_MS.store(now_ms, Ordering::Relaxed);

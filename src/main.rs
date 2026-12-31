@@ -48,6 +48,39 @@ async fn main() {
             !c.telegram_allowed_chat_id.trim().is_empty()
         );
     }
+    // Start durable background memory extraction worker (retry + dead-letter queue)
+    let mq_db = db.clone();
+    let mq_cfg = shared_settings.clone();
+    let mq_gw = gateway.clone();
+    tokio::spawn(async move {
+        let mm = meiyon::memory::MemoryManager::new(mq_db.clone());
+        loop {
+            if let Some(job) = mm.store.claim_next_memory_job() {
+                let cfg_snap = mq_cfg.read().unwrap().clone();
+                let recent = mm.store.get_recent_session_messages(&job.user_id, &job.session_id, 6);
+                let applied = mm
+                    .extractor
+                    .extract_and_apply_with_llm(
+                        Some(&mq_gw),
+                        Some(&cfg_snap),
+                        &job.user_id,
+                        &job.session_id,
+                        &job.user_message,
+                        &job.assistant_message,
+                        &recent,
+                    )
+                    .await;
+                mm.store.complete_memory_job(&job.id);
+                if !applied.is_empty() {
+                    meiyon::memory::hybrid_sync::maybe_push_debounced(mq_db.clone(), cfg_snap);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    });
+
     // Start concurrent Telegram long-poller when enabled
     let poller_db = db.clone();
     let poller_cfg = shared_settings.clone();

@@ -98,14 +98,8 @@ impl MemoryManager {
         let mut extracted = Vec::new();
         if !sync_write_done && !user_message.trim().is_empty() {
             if background_extract {
-                let ext = self.extractor.clone();
-                let u = uid.to_string();
-                let s = sid.to_string();
-                let um = user_message.to_string();
-                let am = assistant_message.to_string();
-                std::thread::spawn(move || {
-                    let _ = ext.extract_and_apply(&u, &s, &um, &am, &recent_before);
-                });
+                let idem_key = format!("memjob:{}:{}:{}", uid, sid, u_id);
+                let _ = self.store.enqueue_memory_job(uid, sid, u_id, &idem_key, user_message, assistant_message);
             } else {
                 extracted = self.extractor.extract_and_apply(uid, sid, user_message, assistant_message, &recent_before);
             }
