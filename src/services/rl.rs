@@ -320,6 +320,58 @@ pub fn detect_and_apply_user_feedback(
     Some(res)
 }
 
+/// Associates explicit feedback with an exact completed turn ID (deduplicated via `feedback_events`)
+/// and applies bounded preference updates prioritizing correctness/groundedness/continuity over latency.
+pub fn record_turn_feedback_idempotent(
+    db: &Db,
+    user_id: &str,
+    session_id: &str,
+    turn_id: i64,
+    reward: f64,
+    feedback_kind: &str,
+    note: &str,
+    idempotency_key: &str,
+) -> Result<Value, String> {
+    let uid = if user_id.trim().is_empty() { "default" } else { user_id.trim() };
+    let sid = if session_id.trim().is_empty() { "default" } else { session_id.trim() };
+    let bounded_reward = reward.clamp(-1.0, 1.0);
+    let now = Utc::now().to_rfc3339();
+    let fid = Uuid::new_v4().to_string();
+    let conn = db.open().map_err(|e| e.to_string())?;
+    let inserted = conn
+        .execute(
+            "INSERT OR IGNORE INTO feedback_events (id, user_id, session_id, turn_id, source_message_id, idempotency_key, reward, feedback_kind, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9);",
+            params![fid, uid, sid, turn_id, idempotency_key, bounded_reward, feedback_kind, note.trim(), now],
+        )
+        .map_err(|e| e.to_string())?;
+    if inserted == 0 {
+        return Ok(json!({
+            "status": "DUPLICATE",
+            "deduplicated": true,
+            "turn_id": turn_id,
+            "idempotency_key": idempotency_key,
+        }));
+    }
+    let arm_target = if feedback_kind == "too_long" || feedback_kind == "correction" {
+        "warm_concise"
+    } else if feedback_kind == "grounding_error" {
+        "proactive_tool_first"
+    } else {
+        "warm_concise"
+    };
+    let _ = update_arm(&conn, "conversational", arm_target, bounded_reward.max(0.0).min(1.0), &now);
+    Ok(json!({
+        "status": "RECORDED",
+        "deduplicated": false,
+        "id": fid,
+        "turn_id": turn_id,
+        "reward": bounded_reward,
+        "feedback_kind": feedback_kind,
+        "adapted_policy": arm_target,
+    }))
+}
+
 pub fn apply_outcome_reward(db: &Db, bucket: &str, reward: f64, reward_source: &str) {
     let now = Utc::now().to_rfc3339();
     if let Ok(conn) = db.open() {

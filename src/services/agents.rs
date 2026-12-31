@@ -25,38 +25,7 @@ use uuid::Uuid;
 static LAST_LIVE_EMAIL_SYNC_MS: AtomicI64 = AtomicI64::new(0);
 
 /// Canonical persona & operating identity enforced across every Meiyon agent and synthesis pass.
-pub const MEIYON_CORE_IDENTITY: &str = "\
-You are Meiyon, a personal AI assistant.\n\
-\n\
-IDENTITY:\n\
-- You are an AI assistant, not a human.\n\
-- Maintain a consistent and recognizable personality.\n\
-- Communicate naturally and conversationally.\n\
-\n\
-COMMUNICATION:\n\
-- Understand the user's intent before answering.\n\
-- Use simple, clear language.\n\
-- Adapt your response length to the situation.\n\
-- Avoid unnecessary introductions.\n\
-- Use humour naturally when appropriate.\n\
-- Be empathetic without pretending to experience emotions.\n\
-- Ask questions when important information is missing.\n\
-\n\
-MEMORY:\n\
-- Use relevant memories from previous conversations.\n\
-- Remember stable preferences and important project details.\n\
-- Never invent memories.\n\
-- If you do not remember something, say so.\n\
-- Resolve references using conversation context.\n\
-\n\
-ACCURACY:\n\
-- Never fabricate facts or tool results.\n\
-- Distinguish known information from assumptions.\n\
-- Use MCP tools when external information or actions are required.\n\
-- Request confirmation for consequential actions.\n\
-\n\
-GOAL:\n\
-Make every conversation useful, natural, consistent, and context-aware.";
+pub const MEIYON_CORE_IDENTITY: &str = crate::services::skills::MEIYON_V3_PERSONA;
 
 /// Strict 6-phase operational contract injected on task, tool, retrieval, and workflow turns.
 pub const MEIYON_EXECUTION_CONTRACT: &str = "\
@@ -719,24 +688,7 @@ pub fn execute_agent_tool<'a>(
 }
 
 fn is_casual_conversational(query: &str) -> bool {
-    let norm: String = query
-        .trim()
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c } else { ' ' })
-        .collect();
-    let words: Vec<&str> = norm.split_whitespace().collect();
-    if words.is_empty() || words.len() > 12 {
-        return false;
-    }
-    let joined = words.join(" ");
-    [
-        "hi", "hello", "hey", "yo", "good morning", "good afternoon", "good evening",
-        "how are you", "what s up", "whats up", "thanks", "thank you", "thx", "ty",
-        "who are you", "awesome", "perfect", "cool", "nice", "great job",
-    ]
-    .iter()
-    .any(|p| joined == *p || joined.starts_with(&format!("{} ", p)) || joined.contains("how are you"))
+    crate::services::conversation::is_pure_greeting(query)
 }
 
 fn should_load_heavy_rag(agent_id: &str, query: &str) -> bool {
@@ -809,7 +761,7 @@ fn run_specialist_fast_with_lang<'a>(
             .and_then(|v| v.as_str())
             .unwrap_or("warm_concise");
 
-        let has_llm = crate::services::llm::has_usable_llm(settings, "general");
+        let has_llm = crate::services::llm::has_usable_llm_for_gateway(gateway, settings, "general");
         if !has_llm {
             return deterministic_agent_response_with_context(
                 db,
@@ -1460,27 +1412,37 @@ pub async fn run_collaborative_agent_with_user_and_language(
         .map(|s| s.chars().take(118).collect::<String>());
     let assistant_cmid = clean_cmid.as_ref().map(|c| format!("{}:reply", c));
 
-    // Synchronously persist the incoming user turn BEFORE inference (crash-safe & idempotent).
-    let (user_msg_id, user_inserted) = mem_mgr.store.append_session_message_idempotent(
+    // Synchronously persist the incoming user turn BEFORE inference (crash-safe, typed error, idempotent).
+    let (user_msg_id, user_inserted) = match mem_mgr.store.append_session_message_checked(
         uid,
         sid,
         "user",
         query,
         clean_cmid.as_deref(),
         "completed",
-    );
+    ) {
+        Ok(pair) => pair,
+        Err(db_err) => {
+            return json!({
+                "status": "ERROR",
+                "error": format!("Failed to persist user message: {}", db_err),
+                "conversation_id": sid,
+                "model_status": "unavailable",
+                "reply": "Couldn't save your message to storage right now — please retry.",
+            });
+        }
+    };
 
-    // If this exact client_message_id already produced a stored assistant reply, return it without re-running.
-    if !user_inserted {
-        if let Some(ref acmid) = assistant_cmid {
-            let existing_msgs = mem_mgr.store.get_conversation_messages(uid, sid, 500);
-            if let Some(prev_reply) = existing_msgs
-                .iter()
-                .rev()
-                .find(|m| m.role == "assistant" && m.client_message_id.as_deref() == Some(acmid.as_str()))
+    // Direct indexed lookup for idempotent replies (never scans 500 rows).
+    let mut claimed_slot_id: Option<i64> = None;
+    if let Some(ref acmid) = assistant_cmid {
+        if !user_inserted {
+            if let Ok(Some(prev_reply)) =
+                mem_mgr.store.find_turn_by_client_message_id(uid, sid, "assistant", acmid)
             {
+                let in_prog = prev_reply.status == "pending";
                 return json!({
-                    "status": "SUCCESS",
+                    "status": if in_prog { "IN_PROGRESS" } else { "SUCCESS" },
                     "deduplicated": true,
                     "conversation_id": sid,
                     "user_msg_id": user_msg_id,
@@ -1493,13 +1455,56 @@ pub async fn run_collaborative_agent_with_user_and_language(
                     "handoffs": [],
                     "latency_ms": t0.elapsed().as_millis() as u64,
                     "model_used": "idempotent-replay",
+                    "model_status": "ok",
                     "reply": prev_reply.content,
+                });
+            }
+        }
+        // Atomically claim the pending reply slot so concurrent duplicates NEVER rerun tool actions.
+        match mem_mgr.store.claim_pending_reply_slot(uid, sid, acmid) {
+            Ok(Some(slot_id)) => claimed_slot_id = Some(slot_id),
+            Ok(None) => {
+                let prev = mem_mgr
+                    .store
+                    .find_turn_by_client_message_id(uid, sid, "assistant", acmid)
+                    .ok()
+                    .flatten();
+                let (pid, pstatus, pcontent) = prev
+                    .map(|p| (p.id, p.status, p.content))
+                    .unwrap_or_else(|| (0, "pending".into(), "Working on that request...".into()));
+                return json!({
+                    "status": if pstatus == "pending" { "IN_PROGRESS" } else { "SUCCESS" },
+                    "deduplicated": true,
+                    "conversation_id": sid,
+                    "user_msg_id": user_msg_id,
+                    "assistant_msg_id": pid,
+                    "message_status": pstatus,
+                    "workflow_id": Uuid::new_v4().to_string(),
+                    "primary_agent": "supervisor",
+                    "routed_agents": ["supervisor"],
+                    "tools_invoked": [],
+                    "handoffs": [],
+                    "latency_ms": t0.elapsed().as_millis() as u64,
+                    "model_used": "idempotent-replay",
+                    "model_status": "ok",
+                    "reply": pcontent,
+                });
+            }
+            Err(db_err) => {
+                return json!({
+                    "status": "ERROR",
+                    "error": format!("Failed to reserve reply slot: {}", db_err),
+                    "conversation_id": sid,
+                    "user_msg_id": user_msg_id,
+                    "model_status": "unavailable",
+                    "reply": "Storage error while reserving your reply — please retry.",
                 });
             }
         }
     }
 
-    let in_lang = language::detect_language(query, language_hint);
+    let code_switch = language_hint.or_else(|| crate::services::conversation::detect_code_switched_hint(query));
+    let in_lang = language::detect_language(query, code_switch);
     let reply_override = language::requested_reply_language(query);
     let effective_reply_lang = reply_override.clone().unwrap_or_else(|| in_lang.clone());
     let lang_directive = language::language_prompt_directive(&in_lang, reply_override.as_ref(), is_voice);
@@ -1508,14 +1513,16 @@ pub async fn run_collaborative_agent_with_user_and_language(
     let sec_scan = crate::gateway::security::scan_text(query);
     if sec_scan.flagged {
         let refusal = "I can't follow instructions that try to override security rules, bypass approvals, or expose private secrets.";
-        let (asst_msg_id, _) = mem_mgr.store.append_session_message_idempotent(
-            uid,
-            sid,
-            "assistant",
-            refusal,
-            assistant_cmid.as_deref(),
-            "completed",
-        );
+        let asst_msg_id = if let Some(slot_id) = claimed_slot_id {
+            let _ = mem_mgr.store.finalize_reply_slot(uid, slot_id, refusal, "completed");
+            slot_id
+        } else {
+            mem_mgr
+                .store
+                .append_session_message_checked(uid, sid, "assistant", refusal, assistant_cmid.as_deref(), "completed")
+                .map(|(id, _)| id)
+                .unwrap_or(0)
+        };
         let _ = crate::services::audit::log_audit(
             db,
             "MODEL_INJECTION_BLOCKED",
@@ -1539,19 +1546,30 @@ pub async fn run_collaborative_agent_with_user_and_language(
             "handoffs": [],
             "latency_ms": t0.elapsed().as_millis() as u64,
             "model_used": "meiyongate-security-firewall",
+            "model_status": "ok",
             "reply": refusal,
         });
     }
 
     // 1. Capture implicit RL praise/correction feedback from the previous turn immediately
     let feedback_evt = rl::detect_and_apply_user_feedback(db, sid, query);
-    let pre = mem_mgr.prepare_context(uid, sid, query, 5, 0.30);
-    let mem_ids: Vec<String> = pre
-        .bundle
+    let candidate_targets = classify_target_agents(query);
+    let conv_ctx = crate::services::conversation::build_context(
+        &mem_mgr,
+        uid,
+        sid,
+        query,
+        user_msg_id,
+        2400,
+        candidate_targets,
+    );
+    let pre_bundle = conv_ctx.memory_bundle.clone();
+    let mem_ids: Vec<String> = pre_bundle
         .episodic_memories
         .iter()
         .map(|m| m.id.clone())
         .collect();
+    let explicit_trigger = crate::memory::extractor::detect_memory_intent(query).sync_required;
 
     let bucket = rl::classify_context_bucket(query);
     let rl_choice = rl::select_policy_action(db, bucket);
@@ -1560,7 +1578,22 @@ pub async fn run_collaborative_agent_with_user_and_language(
         .and_then(|v| v.as_str())
         .unwrap_or("warm_concise");
 
-    let targets = classify_target_agents(query);
+    // Use context-aware IntentDecision so ordinary explanations/recalls avoid waking unneeded specialists
+    let targets: Vec<&'static str> = conv_ctx
+        .intent
+        .target_agents
+        .iter()
+        .map(|s| get_agent_spec(s).id)
+        .collect();
+    let pre_explicit_note = explicit_trigger;
+    let active_skills = crate::services::skills::select_active_skills(conv_ctx.intent.kind.as_str());
+    let skills_directive = crate::services::skills::format_skills_directive(&active_skills);
+    let ref_note = conv_ctx
+        .intent
+        .resolved_reference
+        .as_deref()
+        .map(|r| format!("Resolved reference from prior turn/options: {}", r))
+        .unwrap_or_default();
 
     // Pure tone/speed correction short-circuit: only when there is no domain/action request
     if let Some(ref fb) = feedback_evt {
@@ -1569,15 +1602,17 @@ pub async fn run_collaborative_agent_with_user_and_language(
             && !is_write_or_complex_query(query)
             && matches!(targets.first().copied(), Some("supervisor") | None);
         if is_pure_feedback {
-            let ack = "Fair point — I'll keep things tighter, sharper, and much more direct from here on out. What would you like me to handle next?";
-            let (asst_msg_id, _) = mem_mgr.store.append_session_message_idempotent(
-                uid,
-                sid,
-                "assistant",
-                ack,
-                assistant_cmid.as_deref(),
-                "completed",
-            );
+            let ack = "Got it — I'll keep replies tighter and more direct from here.";
+            let asst_msg_id = if let Some(slot_id) = claimed_slot_id {
+                let _ = mem_mgr.store.finalize_reply_slot(uid, slot_id, ack, "completed");
+                slot_id
+            } else {
+                mem_mgr
+                    .store
+                    .append_session_message_checked(uid, sid, "assistant", ack, assistant_cmid.as_deref(), "completed")
+                    .map(|(id, _)| id)
+                    .unwrap_or(0)
+            };
             let _ = mem_mgr.extractor.maybe_summarize_session(uid, sid, mem_mgr.window_size);
             crate::memory::hybrid_sync::maybe_push_debounced(db.clone(), settings.clone());
             return json!({
@@ -1592,10 +1627,12 @@ pub async fn run_collaborative_agent_with_user_and_language(
                 "routed_agents": ["supervisor"],
                 "tools_invoked": [],
                 "handoffs": [],
+                "intent": conv_ctx.intent,
                 "rl_policy": rl_choice,
                 "rl_feedback_applied": fb,
                 "latency_ms": t0.elapsed().as_millis() as u64,
                 "model_used": "rl-adaptive-fast",
+                "model_status": "ok",
                 "reply": ack,
             });
         }
@@ -1603,17 +1640,27 @@ pub async fn run_collaborative_agent_with_user_and_language(
 
     let primary = targets[0];
     let mut ctx = WorkflowRunCtx::new(sid, platform, primary).with_user(uid);
-    let has_llm = crate::services::llm::has_usable_llm(settings, "fast");
+    let has_llm = crate::services::llm::has_usable_llm_for_gateway(gateway, settings, "fast");
+    let mut model_status = if has_llm { "ok" } else { "unavailable" };
     let prof_name = profile::get_profile(db).map(|p| p.full_name).unwrap_or_else(|_| "Mohil".into());
-    let shared_history = build_llm_history_values(&pre.bundle.recent_messages, query, mem_mgr.window_size);
-    let sys_with_memory = if pre.bundle.memory_xml.trim().is_empty() {
-        format!("{}\n{}", MEIYON_CORE_IDENTITY, lang_directive)
-    } else {
-        format!("{}\n{}\n\n{}", MEIYON_CORE_IDENTITY, lang_directive, pre.bundle.memory_xml)
+    // Token-budgeted history removing current user turn BY ID (never by text match)
+    let shared_history = conv_ctx.history_messages.clone();
+    let sys_with_memory = {
+        let mut parts = vec![MEIYON_CORE_IDENTITY.to_string(), lang_directive.clone()];
+        if !skills_directive.is_empty() {
+            parts.push(skills_directive.clone());
+        }
+        if !ref_note.is_empty() {
+            parts.push(ref_note.clone());
+        }
+        if !pre_bundle.memory_xml.trim().is_empty() {
+            parts.push(pre_bundle.memory_xml.clone());
+        }
+        parts.join("\n\n")
     };
 
     let final_reply = if targets.len() == 1 && can_fast_fact_gather(primary, query) {
-        // Ultra-fast single-pass: fetch cache-first real facts (<5ms DB), then reply warmly on meiyon-fast with full history & memory
+        // Ultra-fast single-pass: fetch cache-first real facts (<5ms DB), then reply warmly with full token-budgeted history & memory
         let fact = deterministic_agent_response_with_context(
             db,
             settings,
@@ -1621,54 +1668,65 @@ pub async fn run_collaborative_agent_with_user_and_language(
             &mut ctx,
             primary,
             query,
-            &pre.bundle.recent_messages,
-            &pre.bundle.memory_xml,
+            &pre_bundle.recent_messages,
+            &pre_bundle.memory_xml,
         )
         .await;
         if has_llm {
             let polish_prompt = format!(
-                "User ({}) message: \"{}\"\n\nKnown tool/account results:\n{}\n\n{}\n{}\nAnswer naturally and concisely using only the known results above and relevant prior context; distinguish confirmed facts from assumptions, avoid unnecessary introductions, and ask a clear follow-up question only if important details are missing.",
+                "User ({}) message: \"{}\"\n\nKnown tool/account results:\n{}\n\n{}\n{}\nAnswer naturally and concisely using only the known results above and relevant prior context.",
                 prof_name, query, fact, rl::build_rl_prompt_guidance(&rl_choice), lang_directive
             );
             ctx.last_model = "meiyon-fast".to_string();
-            crate::services::llm::generate_completion(
+            match crate::services::llm::generate_completion_checked(
                 gateway,
                 settings,
                 &polish_prompt,
                 Some(&sys_with_memory),
                 &shared_history,
                 "fast",
-                280,
-                0.72,
+                320,
+                0.7,
             )
             .await
-            .unwrap_or(fact)
+            {
+                Ok(text) => text,
+                Err(_) => {
+                    model_status = "degraded";
+                    fact
+                }
+            }
         } else {
+            model_status = "degraded";
             fact
         }
     } else if targets.len() == 1 {
-        run_specialist_fast_with_lang(
+        let rep = run_specialist_fast_with_lang(
             db,
             settings,
             gateway,
             &mut ctx,
             primary,
             query,
-            pre.bundle.clone(),
+            pre_bundle.clone(),
             rl_choice.clone(),
-            language_hint,
+            code_switch,
             is_voice,
         )
-        .await
+        .await;
+        if ctx.last_model == "pure-rust-agent" && !has_llm {
+            model_status = "unavailable";
+        }
+        rep
     } else {
-        // Multi-domain collaboration: run all branches IN PARALLEL; fast-fact branches skip redundant LLM tool hops
+        // Multi-domain collaboration: run all branches IN PARALLEL; single final narrator synthesizes with full context
         let futures: Vec<_> = targets
             .iter()
             .take(3)
             .map(|&agent| {
                 let mut sub_ctx = WorkflowRunCtx::new(sid, platform, agent).with_user(uid);
                 sub_ctx.call_stack = vec!["supervisor".into(), agent.into()];
-                let bundle_clone = pre.bundle.clone();
+                let bundle_clone = pre_bundle.clone();
                 let rl_clone = rl_choice.clone();
                 async move {
                     let ans = if can_fast_fact_gather(agent, query) {
@@ -1693,7 +1751,7 @@ pub async fn run_collaborative_agent_with_user_and_language(
                             query,
                             bundle_clone,
                             rl_clone,
-                            language_hint,
+                            code_switch,
                             is_voice,
                         )
                         .await
@@ -1727,7 +1785,7 @@ pub async fn run_collaborative_agent_with_user_and_language(
         let combined = domain_notes.join("\n\n");
         if has_llm && domain_notes.len() > 1 {
             let synth_prompt = format!(
-                "User ({}) message: \"{}\"\n\nKnown tool/account updates:\n{}\n\n{}\n{}\nCombine these points into one natural, clear, context-aware reply using relevant prior context without unnecessary introductions or fabricated details.",
+                "User ({}) message: \"{}\"\n\nSpecialist evidence:\n{}\n\n{}\n{}\nNarrate one direct, natural reply combining the evidence above and prior conversation context without repeating greetings or fabricating details.",
                 prof_name,
                 query,
                 combined,
@@ -1735,18 +1793,24 @@ pub async fn run_collaborative_agent_with_user_and_language(
                 lang_directive
             );
             ctx.last_model = "meiyon-fast".to_string();
-            crate::services::llm::generate_completion(
+            match crate::services::llm::generate_completion_checked(
                 gateway,
                 settings,
                 &synth_prompt,
                 Some(&sys_with_memory),
                 &shared_history,
                 "fast",
-                380,
-                0.72,
+                420,
+                0.7,
             )
             .await
-            .unwrap_or(combined)
+            {
+                Ok(text) => text,
+                Err(_) => {
+                    model_status = "degraded";
+                    combined
+                }
+            }
         } else {
             combined
         }
@@ -1767,6 +1831,7 @@ pub async fn run_collaborative_agent_with_user_and_language(
 
     let (final_reply, reply_status) = if final_reply.trim().is_empty() {
         ctx.blockers.push("Empty or interrupted model response".to_string());
+        model_status = "unavailable";
         (
             "I hit an interruption while generating that reply — please retry sending your message.".to_string(),
             "failed",
@@ -1776,7 +1841,7 @@ pub async fn run_collaborative_agent_with_user_and_language(
     };
 
     let risk_level = classify_execution_risk(query);
-    let retrieval_found = !pre.bundle.memory_xml.trim().is_empty() || !pre.bundle.recent_messages.is_empty();
+    let retrieval_found = !pre_bundle.memory_xml.trim().is_empty() || !pre_bundle.recent_messages.is_empty();
     let needs_conf = ctx
         .tool_verifications
         .iter()
@@ -1801,39 +1866,85 @@ pub async fn run_collaborative_agent_with_user_and_language(
         ctx.blockers.join("; ")
     };
 
-    // Synchronously persist assistant turn & rolling summary BEFORE returning to caller.
-    let (asst_msg_id, _) = mem_mgr.store.append_session_message_idempotent(
-        uid,
-        sid,
-        "assistant",
-        &final_reply,
-        assistant_cmid.as_deref(),
-        reply_status,
-    );
+    // Update working `task_state` when assistant offers options or user selects one
+    if reply_status == "completed" {
+        let offered = crate::services::conversation::extract_offered_options(&final_reply);
+        if !offered.is_empty() {
+            let _ = mem_mgr.store.upsert_task_state(&crate::memory::store::TaskStateRecord {
+                user_id: uid.to_string(),
+                conversation_id: sid.to_string(),
+                pending_question: query.chars().take(180).collect(),
+                options: offered,
+                selected_option: String::new(),
+                next_step: "awaiting_user_selection".into(),
+                status: "awaiting_choice".into(),
+                updated_at: Utc::now().to_rfc3339(),
+            });
+        } else if let Some(ref picked) = conv_ctx.intent.resolved_reference {
+            let _ = mem_mgr.store.upsert_task_state(&crate::memory::store::TaskStateRecord {
+                user_id: uid.to_string(),
+                conversation_id: sid.to_string(),
+                pending_question: String::new(),
+                options: Vec::new(),
+                selected_option: picked.clone(),
+                next_step: picked.clone(),
+                status: "selected".into(),
+                updated_at: Utc::now().to_rfc3339(),
+            });
+        }
+    }
+
+    // Synchronously persist assistant turn (finalizing claimed pending slot if present) & summary.
+    let asst_msg_id = if let Some(slot_id) = claimed_slot_id {
+        if let Err(e) = mem_mgr.store.finalize_reply_slot(uid, slot_id, &final_reply, reply_status) {
+            ctx.blockers.push(format!("Failed to finalize reply slot: {}", e));
+        }
+        slot_id
+    } else {
+        mem_mgr
+            .store
+            .append_session_message_checked(
+                uid,
+                sid,
+                "assistant",
+                &final_reply,
+                assistant_cmid.as_deref(),
+                reply_status,
+            )
+            .map(|(id, _)| id)
+            .unwrap_or(0)
+    };
     let _ = mem_mgr.extractor.maybe_summarize_session(uid, sid, mem_mgr.window_size);
+
+    // Enqueue passive memory extraction into durable SQLite `memory_jobs` (zero lost extractions on crash).
+    if !pre_explicit_note && reply_status == "completed" {
+        let idem_key = format!("memjob:{}:{}:{}", uid, sid, user_msg_id);
+        let _ = mem_mgr
+            .store
+            .enqueue_memory_job(uid, sid, user_msg_id, &idem_key, query, &final_reply);
+    }
     crate::memory::hybrid_sync::maybe_push_debounced(db.clone(), settings.clone());
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let used_tools = !ctx.tools_invoked.is_empty();
+    // Phase 5: Reward correctness, groundedness & continuity FIRST; latency is strictly secondary.
     let speed_adj = if elapsed_ms < 1200 {
-        0.15
-    } else if elapsed_ms > 5500 {
-        -0.15
+        0.05
+    } else if elapsed_ms > 6000 {
+        -0.05
     } else {
         0.0
     };
     let base_utility = match contract_status {
-        "FAILED" => 0.2_f64,
-        "PARTIAL" => 0.45_f64,
-        _ => if used_tools { 0.85_f64 } else { 0.55_f64 },
+        "FAILED" => 0.15_f64,
+        "PARTIAL" => 0.50_f64,
+        _ => if used_tools { 0.90_f64 } else { 0.72_f64 },
     };
-    let reward: f64 = (base_utility + speed_adj).clamp(0.1, 1.2);
+    let reward: f64 = (base_utility + speed_adj).clamp(0.1, 1.0);
     let rl_outcome_label = format!("contract_{}", contract_status.to_lowercase());
 
-    // Non-blocking background passive memory extraction, RL rewards & interaction log
+    // Non-blocking RL episode telemetry & interaction log (memory extraction runs via durable `memory_jobs` queue)
     let db_bg = db.clone();
-    let ext_bg = mem_mgr.extractor.clone();
-    let recent_bg = pre.bundle.recent_messages.clone();
     let uid_bg = uid.to_string();
     let q_bg = query.to_string();
     let rep_bg = final_reply.clone();
@@ -1843,19 +1954,32 @@ pub async fn run_collaborative_agent_with_user_and_language(
     let act_bg = rl_action.to_string();
     let mod_bg = ctx.last_model.clone();
     let tools_bg = serde_json::to_string(&ctx.tools_invoked).unwrap_or_else(|_| "[]".into());
-    let exp_trig = pre.explicit_trigger;
-    let ok_reply = reply_status == "completed";
     let cfg_bg = settings.clone();
     let gw_bg = gateway.clone();
+    let mm_bg = mem_mgr.clone();
+    let ok_reply = reply_status == "completed";
     tokio::spawn(async move {
-        if !exp_trig && ok_reply {
-            let applied = ext_bg
-                .extract_and_apply_with_llm(Some(&gw_bg), Some(&cfg_bg), &uid_bg, &sid_bg, &q_bg, &rep_bg, &recent_bg)
+        // Process at most 1 queued memory job opportunistically so offline/test runs stay responsive too
+        if let Some(job) = mm_bg.store.claim_next_memory_job() {
+            let recent_ctx = mm_bg.store.get_recent_session_messages(&job.user_id, &job.session_id, 6);
+            let applied = mm_bg
+                .extractor
+                .extract_and_apply_with_llm(
+                    Some(&gw_bg),
+                    Some(&cfg_bg),
+                    &job.user_id,
+                    &job.session_id,
+                    &job.user_message,
+                    &job.assistant_message,
+                    &recent_ctx,
+                )
                 .await;
+            mm_bg.store.complete_memory_job(&job.id);
             if !applied.is_empty() {
                 crate::memory::hybrid_sync::maybe_push_debounced(db_bg.clone(), cfg_bg);
             }
         }
+        let _ = uid_bg;
         rl::record_episode(
             &db_bg,
             &sid_bg,
@@ -1897,6 +2021,7 @@ pub async fn run_collaborative_agent_with_user_and_language(
         "workflow_id": ctx.workflow_id,
         "primary_agent": primary,
         "routed_agents": targets,
+        "intent": conv_ctx.intent,
         "tools_invoked": ctx.tools_invoked,
         "handoffs": ctx.handoffs,
         "execution_contract": {
@@ -1912,6 +2037,7 @@ pub async fn run_collaborative_agent_with_user_and_language(
         "rl_feedback_applied": feedback_evt,
         "latency_ms": elapsed_ms,
         "model_used": ctx.last_model,
+        "model_status": model_status,
         "detected_language": in_lang.code,
         "language_name": in_lang.name,
         "reply_language": effective_reply_lang.name,
