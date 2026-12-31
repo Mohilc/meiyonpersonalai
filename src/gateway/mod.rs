@@ -72,6 +72,62 @@ impl GatewayState {
         })
     }
 
+    /// Checks whether the real configured MeiyonGate route has at least one provider with a key
+    /// and a non-open circuit breaker (single source of truth for LLM eligibility).
+    pub fn has_available_target(&self, model: &str) -> bool {
+        let targets = providers::resolve_route_targets(&self.config, model);
+        for target in targets {
+            let Some(p) = self.config.providers.get(&target.provider) else { continue; };
+            if p.api_keys.is_empty() || p.api_keys.iter().all(|k| k.trim().is_empty()) {
+                continue;
+            }
+            let breaker_key = format!("{}:{}", target.provider, target.model);
+            let (allowed, _) = self.breakers.allow_request(&breaker_key);
+            if allowed {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns capability & live health summary across configured routes.
+    pub fn capabilities_snapshot(&self) -> Value {
+        let mut routes_info = Map::new();
+        for (alias, chain) in &self.config.routes {
+            let available: Vec<Value> = chain
+                .iter()
+                .filter_map(|t| {
+                    let p = self.config.providers.get(&t.provider)?;
+                    let has_key = p.api_keys.iter().any(|k| !k.trim().is_empty());
+                    if !has_key {
+                        return None;
+                    }
+                    let bk = format!("{}:{}", t.provider, t.model);
+                    let (allowed, st) = self.breakers.allow_request(&bk);
+                    Some(json!({
+                        "provider": t.provider,
+                        "model": t.model,
+                        "circuit": st.as_code(),
+                        "available": allowed,
+                    }))
+                })
+                .collect();
+            let supports_reasoning = alias.contains("reasoning") || chain.iter().any(|t| t.model.contains("reasoning") || t.model.contains("ultra"));
+            routes_info.insert(alias.clone(), json!({
+                "available": available.iter().any(|v| v.get("available").and_then(|x| x.as_bool()).unwrap_or(false)),
+                "supports_tools": !alias.contains("embed"),
+                "supports_streaming": true,
+                "supports_reasoning": supports_reasoning,
+                "targets": available,
+            }));
+        }
+        json!({
+            "service": "meiyongate",
+            "routes": routes_info,
+            "any_model_available": self.has_available_target("meiyon-fast") || self.has_available_target("meiyon-auto"),
+        })
+    }
+
     /// Direct in-process chat completion through MeiyonGate's security filter, cache, circuit breaker & failover pool.
     pub async fn complete_internal(
         &self,
@@ -131,7 +187,8 @@ async fn health_handler(State(state): State<Arc<GatewayState>>) -> impl IntoResp
         "engine": "rust-axum-tokio",
         "uptime_seconds": state.started_at.elapsed().as_secs(),
         "providers_configured": state.config.providers.keys().collect::<Vec<_>>(),
-        "routes": state.config.routes.keys().collect::<Vec<_>>()
+        "routes": state.config.routes.keys().collect::<Vec<_>>(),
+        "capabilities": state.capabilities_snapshot(),
     }))
 }
 
@@ -465,95 +522,119 @@ pub async fn execute_non_streaming(
         }
 
         for upstream_key in &provider_cfg.api_keys {
-            let res = state
-                .http_client
-                .post(&upstream_url)
-                .header("Authorization", format!("Bearer {}", upstream_key))
-                .header("Content-Type", "application/json")
-                .timeout(Duration::from_millis(req_timeout_ms))
-                .json(&upstream_body)
-                .send()
-                .await;
+            if upstream_key.trim().is_empty() {
+                continue;
+            }
+            // Bounded retry (max 1 retry on transient 502/503/504 or transport error) preserving identical messages.
+            let mut attempt = 0u8;
+            loop {
+                attempt += 1;
+                let res = state
+                    .http_client
+                    .post(&upstream_url)
+                    .header("Authorization", format!("Bearer {}", upstream_key))
+                    .header("Content-Type", "application/json")
+                    .timeout(Duration::from_millis(req_timeout_ms))
+                    .json(&upstream_body)
+                    .send()
+                    .await;
 
-            match res {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(mut json_resp) = resp.json::<Value>().await {
-                        // Outbound DLP: redact any leaked secrets/keys/tokens before returning or caching
-                        if let Some(content) = json_resp
-                            .pointer("/choices/0/message/content")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                        {
-                            let cleaned = clean_model_reply_text(&content);
-                            let (redacted, dlp_hits) = security::redact_secrets_from_output(&cleaned);
-                            if !dlp_hits.is_empty() {
-                                state.metrics.inc_injection_blocked("dlp_secret_redacted");
+                match res {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(mut json_resp) = resp.json::<Value>().await {
+                            // Outbound DLP: redact any leaked secrets/keys/tokens before returning or caching
+                            if let Some(content) = json_resp
+                                .pointer("/choices/0/message/content")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                            {
+                                let cleaned = clean_model_reply_text(&content);
+                                let (redacted, dlp_hits) = security::redact_secrets_from_output(&cleaned);
+                                if !dlp_hits.is_empty() {
+                                    state.metrics.inc_injection_blocked("dlp_secret_redacted");
+                                }
+                                if let Some(msg_obj) = json_resp.pointer_mut("/choices/0/message").and_then(|v| v.as_object_mut()) {
+                                    msg_obj.insert("content".to_string(), Value::String(redacted));
+                                }
                             }
-                            if let Some(msg_obj) = json_resp.pointer_mut("/choices/0/message").and_then(|v| v.as_object_mut()) {
-                                msg_obj.insert("content".to_string(), Value::String(redacted));
+                            let has_content = json_resp
+                                .pointer("/choices/0/message/content")
+                                .and_then(|v| v.as_str())
+                                .map(|s| !s.trim().is_empty())
+                                .unwrap_or(false);
+                            let has_tools_resp = json_resp
+                                .pointer("/choices/0/message/tool_calls")
+                                .and_then(|v| v.as_array())
+                                .map(|a| !a.is_empty())
+                                .unwrap_or(false);
+                            let has_emb = json_resp
+                                .get("data")
+                                .and_then(|v| v.as_array())
+                                .map(|a| !a.is_empty())
+                                .unwrap_or(false);
+                            if !has_content && !has_tools_resp && !has_emb {
+                                last_error = format!("Model '{}' returned empty completion", target.model);
+                                let st = state.breakers.record_failure(&breaker_key);
+                                state.metrics.set_circuit_state(&target.provider, st.as_code());
+                                break;
                             }
-                        }
-                        let has_content = json_resp
-                            .pointer("/choices/0/message/content")
-                            .and_then(|v| v.as_str())
-                            .map(|s| !s.trim().is_empty())
-                            .unwrap_or(false);
-                        let has_tools_resp = json_resp
-                            .pointer("/choices/0/message/tool_calls")
-                            .and_then(|v| v.as_array())
-                            .map(|a| !a.is_empty())
-                            .unwrap_or(false);
-                        let has_emb = json_resp
-                            .get("data")
-                            .and_then(|v| v.as_array())
-                            .map(|a| !a.is_empty())
-                            .unwrap_or(false);
-                        if !has_content && !has_tools_resp && !has_emb {
-                            last_error = format!("Model '{}' returned empty completion", target.model);
-                            let st = state.breakers.record_failure(&breaker_key);
+                            let st = state.breakers.record_success(&breaker_key);
                             state.metrics.set_circuit_state(&target.provider, st.as_code());
-                            break;
+                            let elapsed = start.elapsed();
+                            let in_toks = json_resp.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64())
+                                .unwrap_or_else(|| providers::estimate_tokens_from_text(&prompt_text_buf));
+                            let out_toks = json_resp.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()).unwrap_or(64);
+                            let cost_usd = (in_toks as f64 / 1_000_000.0) * target.input_cost_per_1m
+                                + (out_toks as f64 / 1_000_000.0) * target.output_cost_per_1m;
+                            state.budgets.record_usage(api_key, in_toks, out_toks, cost_usd);
+                            state.metrics.add_tokens(&target.model, &target.provider, in_toks, out_toks);
+                            state.metrics.add_cost_usd(&target.model, &target.provider, cost_usd);
+                            state.metrics.inc_request(&target.model, &target.provider, "200", "MISS");
+                            state.metrics.observe_latency(&target.model, &target.provider, elapsed.as_secs_f64());
+                            if !no_cache {
+                                state.cache.insert(
+                                    exact_key.clone(), &req.model, sem_query,
+                                    json_resp.clone(), target.provider.clone(), target.model.clone(),
+                                );
+                            }
+                            return Ok(json_resp);
                         }
-                        let st = state.breakers.record_success(&breaker_key);
+                        last_error = format!("Model '{}' returned invalid JSON body", target.model);
+                        let st = state.breakers.record_failure(&breaker_key);
                         state.metrics.set_circuit_state(&target.provider, st.as_code());
-                        let elapsed = start.elapsed();
-                        let in_toks = json_resp.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64())
-                            .unwrap_or_else(|| providers::estimate_tokens_from_text(&prompt_text_buf));
-                        let out_toks = json_resp.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()).unwrap_or(64);
-                        let cost_usd = (in_toks as f64 / 1_000_000.0) * target.input_cost_per_1m
-                            + (out_toks as f64 / 1_000_000.0) * target.output_cost_per_1m;
-                        state.budgets.record_usage(api_key, in_toks, out_toks, cost_usd);
-                        state.metrics.add_tokens(&target.model, &target.provider, in_toks, out_toks);
-                        state.metrics.add_cost_usd(&target.model, &target.provider, cost_usd);
-                        state.metrics.inc_request(&target.model, &target.provider, "200", "MISS");
-                        state.metrics.observe_latency(&target.model, &target.provider, elapsed.as_secs_f64());
-                        if !no_cache {
-                            state.cache.insert(
-                                exact_key.clone(), &req.model, sem_query,
-                                json_resp.clone(), target.provider.clone(), target.model.clone(),
-                            );
-                        }
-                        return Ok(json_resp);
+                        break;
                     }
-                    let st = state.breakers.record_failure(&breaker_key);
-                    state.metrics.set_circuit_state(&target.provider, st.as_code());
+                    Ok(resp) => {
+                        let sc = resp.status().as_u16();
+                        let err_txt = resp.text().await.unwrap_or_default();
+                        last_error = format!("{} {} HTTP {}: {}", target.provider, target.model, sc, err_txt.chars().take(120).collect::<String>());
+                        state.metrics.inc_request(&target.model, &target.provider, &sc.to_string(), "MISS");
+                        if matches!(sc, 401 | 403 | 429) {
+                            break; // move to next key
+                        }
+                        if matches!(sc, 502 | 503 | 504) && attempt == 1 {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            continue;
+                        }
+                        let st = state.breakers.record_failure(&breaker_key);
+                        state.metrics.set_circuit_state(&target.provider, st.as_code());
+                        break;
+                    }
+                    Err(e) => {
+                        let is_timeout = e.is_timeout();
+                        last_error = format!("{} {} error: {}", target.provider, target.model, e.without_url());
+                        if attempt == 1 && !is_timeout {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                        let st = state.breakers.record_failure(&breaker_key);
+                        state.metrics.set_circuit_state(&target.provider, st.as_code());
+                        break;
+                    }
                 }
-                Ok(resp) => {
-                    let sc = resp.status().as_u16();
-                    let err_txt = resp.text().await.unwrap_or_default();
-                    last_error = format!("HTTP {}: {}", sc, err_txt.chars().take(120).collect::<String>());
-                    state.metrics.inc_request(&target.model, &target.provider, &sc.to_string(), "MISS");
-                    if matches!(sc, 401 | 403 | 429) { continue; }
-                    let st = state.breakers.record_failure(&breaker_key);
-                    state.metrics.set_circuit_state(&target.provider, st.as_code());
-                    break;
-                }
-                Err(e) => {
-                    last_error = e.to_string();
-                    let st = state.breakers.record_failure(&breaker_key);
-                    state.metrics.set_circuit_state(&target.provider, st.as_code());
-                    break;
-                }
+            }
+            if !last_error.contains("HTTP 401") && !last_error.contains("HTTP 403") && !last_error.contains("HTTP 429") {
+                break;
             }
         }
     }
@@ -620,15 +701,31 @@ async fn chat_completions_handler(
             let mut body = json!({"model": target.model, "messages": req.messages, "stream": true});
             if let Some(t) = req.temperature { body["temperature"] = json!(t); }
             for upstream_key in &provider_cfg.api_keys {
-                if let Ok(resp) = state.http_client.post(&upstream_url)
+                if upstream_key.trim().is_empty() { continue; }
+                match state.http_client.post(&upstream_url)
                     .header("Authorization", format!("Bearer {}", upstream_key))
                     .header("Content-Type", "application/json")
                     .timeout(Duration::from_millis(provider_cfg.timeout_ms))
                     .json(&body).send().await
                 {
-                    if resp.status().is_success() {
+                    Ok(resp) if resp.status().is_success() => {
                         state.breakers.record_success(&breaker_key);
-                        let raw_stream = resp.bytes_stream().map(|c| c.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)));
+                        state.metrics.inc_request(&target.model, &target.provider, "200", "STREAM");
+                        let m_state = state.clone();
+                        let raw_stream = resp.bytes_stream().map(move |chunk| {
+                            chunk
+                                .map(|b| {
+                                    let txt = String::from_utf8_lossy(&b);
+                                    let (safe, hits) = security::redact_secrets_from_output(&txt);
+                                    if !hits.is_empty() {
+                                        m_state.metrics.inc_injection_blocked("dlp_secret_redacted_stream");
+                                        bytes::Bytes::from(safe)
+                                    } else {
+                                        b
+                                    }
+                                })
+                                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+                        });
                         return Response::builder()
                             .status(StatusCode::OK)
                             .header("content-type", "text/event-stream; charset=utf-8")
@@ -636,6 +733,20 @@ async fn chat_completions_handler(
                             .header("x-meiyongate-model", &target.model)
                             .header("x-meiyongate-security", security_header)
                             .body(Body::from_stream(raw_stream)).unwrap();
+                    }
+                    Ok(resp) => {
+                        let sc = resp.status().as_u16();
+                        state.metrics.inc_request(&target.model, &target.provider, &sc.to_string(), "STREAM_ERR");
+                        if !matches!(sc, 401 | 403 | 429) {
+                            let st = state.breakers.record_failure(&breaker_key);
+                            state.metrics.set_circuit_state(&target.provider, st.as_code());
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let st = state.breakers.record_failure(&breaker_key);
+                        state.metrics.set_circuit_state(&target.provider, st.as_code());
+                        break;
                     }
                 }
             }

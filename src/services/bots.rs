@@ -93,6 +93,55 @@ fn is_paired_in_db(db: &Db, sender_id: &str, platform: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerAuth {
+    Allowed,
+    NoOwnerConfigured,
+    Unauthorized,
+}
+
+/// Single authoritative owner-authorization gate shared by all Telegram/channel entry points.
+/// Privacy protection is strictly fail-closed: public DMs remain disabled unless explicitly configured.
+pub fn authorize_owner(db: &Db, settings: &AppSettings, platform: &str, sender_id: &str) -> OwnerAuth {
+    if platform != "telegram" {
+        return OwnerAuth::Allowed;
+    }
+    if is_authorized_telegram(settings, sender_id) || is_paired_in_db(db, sender_id, platform) {
+        return OwnerAuth::Allowed;
+    }
+    let has_env_owner = !settings.telegram_allowed_chat_id.trim().is_empty();
+    let has_db_owner = db
+        .open()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT value FROM system_settings WHERE key = 'paired_telegram_chat_id';",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if !has_env_owner && !has_db_owner {
+        OwnerAuth::NoOwnerConfigured
+    } else {
+        OwnerAuth::Unauthorized
+    }
+}
+
+pub fn owner_auth_denial_message(auth: OwnerAuth) -> &'static str {
+    match auth {
+        OwnerAuth::NoOwnerConfigured => {
+            "Setup required: no owner is paired yet. Pair this chat from the server startup log instructions to unlock Meiyon."
+        }
+        OwnerAuth::Unauthorized => "This assistant is private and locked to its owner.",
+        OwnerAuth::Allowed => "",
+    }
+}
+
 fn log_unauthorized_telegram(settings: &AppSettings, sender_id: &str) {
     let allowed_configured = !settings.telegram_allowed_chat_id.trim().is_empty();
     let mode = if allowed_configured {
@@ -234,11 +283,12 @@ pub async fn handle_incoming_text_with_full_context(
         }
     }
 
-    if !is_authorized_sender(settings, sender_id, platform) && !is_paired_in_db(db, sender_id, platform) {
+    let auth = authorize_owner(db, settings, platform, sender_id);
+    if auth != OwnerAuth::Allowed {
         if platform == "telegram" {
             log_unauthorized_telegram(settings, sender_id);
         }
-        return "Hi — this assistant is private and currently locked to its owner.".into();
+        return owner_auth_denial_message(auth).into();
     }
     if clean.is_empty() {
         return "Hey! What can I help you with?".into();
@@ -804,14 +854,14 @@ pub async fn handle_telegram_message_payload(
         .map(|n| format!("tg_{}_{}", chat_id, n));
     let raw_text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let is_pair_cmd = raw_text.trim().to_lowercase().starts_with("/pair");
-    if !is_pair_cmd
-        && !is_authorized_sender(settings, &chat_id, "telegram")
-        && !is_paired_in_db(db, &chat_id, "telegram")
-    {
-        log_unauthorized_telegram(settings, &chat_id);
-        let reply = "Hi — this assistant is private and currently locked to its owner.".to_string();
-        send_telegram_message(client, settings, &chat_id, &reply).await;
-        return Some(reply);
+    if !is_pair_cmd {
+        let auth = authorize_owner(db, settings, "telegram", &chat_id);
+        if auth != OwnerAuth::Allowed {
+            log_unauthorized_telegram(settings, &chat_id);
+            let reply = owner_auth_denial_message(auth).to_string();
+            send_telegram_message(client, settings, &chat_id, &reply).await;
+            return Some(reply);
+        }
     }
 
     let caption = msg.get("caption").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -903,12 +953,24 @@ pub async fn handle_telegram_message_payload(
             )
             .await;
             let reply = vis.get("analysis").and_then(|v| v.as_str()).unwrap_or("Couldn't read that image clearly — want to try another angle?").to_string();
+            // Persist image attachment reference & analysis into the SAME active conversation.
+            let sid = get_active_conversation_id(db, "telegram", &chat_id);
+            let mm = MemoryManager::new(db.clone());
+            let img_note = if caption.is_empty() {
+                format!("[Image attachment: {}]", fpath)
+            } else {
+                format!("[Image attachment: {}] {}", fpath, caption)
+            };
+            let _ = mm.store.append_session_message_checked("default", &sid, "user", &img_note, msg_cmid.as_deref(), "completed");
+            let reply_cmid = msg_cmid.as_ref().map(|c| format!("{}:reply", c));
+            let _ = mm.store.append_session_message_checked("default", &sid, "assistant", &reply, reply_cmid.as_deref(), "completed");
             send_telegram_message(client, settings, &chat_id, &reply).await;
             return Some(reply);
         }
     }
 
     if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
+        let code_switch = crate::services::conversation::detect_code_switched_hint(text);
         let (_, reply) = tokio::join!(
             send_telegram_chat_action(client, settings, &chat_id),
             handle_incoming_text_with_full_context(
@@ -919,7 +981,7 @@ pub async fn handle_telegram_message_payload(
                 "telegram",
                 text,
                 msg_cmid.as_deref(),
-                None,
+                code_switch,
                 false,
             )
         );
