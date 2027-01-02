@@ -2990,3 +2990,108 @@ async fn test_render_health_auth_telegram_409_and_drive_folder_detection() {
         "1fileEntryId123456"
     ));
 }
+
+#[tokio::test]
+async fn test_gratitude_routing_and_tool_hop_synthesis_fallback() {
+    use axum::{routing::post, Json as AxJson, Router};
+    use meiyon::gateway::config::{ProviderConfig, RouteTarget};
+    use meiyon::services::agents::{classify_target_agents, run_collaborative_agent};
+    use meiyon::services::conversation::{resolve_intent, IntentKind, ResponseMode};
+
+    // 1. Conversational thanks/celebration mentioning "job" stays on supervisor DirectLlm
+    let thanks_q = "Year only I build u with u only I get the job on elrics both u and antigravity im thanks u for mee";
+    let d_thanks = resolve_intent(thanks_q, &[], None, classify_target_agents(thanks_q));
+    assert_eq!(d_thanks.kind, IntentKind::GeneralChat);
+    assert_eq!(d_thanks.response_mode, ResponseMode::DirectLlm);
+    assert_eq!(d_thanks.target_agents, vec!["supervisor".to_string()]);
+
+    // Explicit career action still routes to career ToolAction
+    let job_q = "find AI/ML fresher jobs in India";
+    let d_job = resolve_intent(job_q, &[], None, classify_target_agents(job_q));
+    assert_eq!(d_job.kind, IntentKind::ToolAction);
+    assert_eq!(d_job.target_agents, vec!["career".to_string()]);
+
+    // 2. When specialist tool-calling exhausts max_hops returning only tool_calls,
+    // the tool-less `meiyon-fast` synthesis pass produces a real reply instead of
+    // "Model service unavailable right now".
+    let h = setup_test_server().await;
+    let app_mock = Router::new().route(
+        "/v1/chat/completions",
+        post(|AxJson(body): AxJson<Value>| async move {
+            let has_tools = body.get("tools").is_some();
+            if has_tools {
+                AxJson(json!({
+                    "id": "mock-tc",
+                    "model": "mock-auto",
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_executive_briefing",
+                                    "arguments": "{}"
+                                }
+                            }]
+                        }
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 8}
+                }))
+            } else {
+                AxJson(json!({
+                    "id": "mock-synth",
+                    "model": "mock-fast",
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Synthesized clean answer after tool hops."
+                        }
+                    }],
+                    "usage": {"prompt_tokens": 15, "completion_tokens": 9}
+                }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { let _ = axum::serve(listener, app_mock).await; });
+
+    let mut gw_cfg = meiyon::gateway::GatewayConfig::load();
+    gw_cfg.providers.clear();
+    gw_cfg.providers.insert("mock_llm".into(), ProviderConfig {
+        base_url: mock_url,
+        api_keys: vec!["mock-key".into()],
+        timeout_ms: 3000,
+    });
+    gw_cfg.routes.insert("meiyon-auto".into(), vec![
+        RouteTarget { provider: "mock_llm".into(), model: "mock-auto".into(), input_cost_per_1m: 0.0, output_cost_per_1m: 0.0 },
+    ]);
+    gw_cfg.routes.insert("meiyon-fast".into(), vec![
+        RouteTarget { provider: "mock_llm".into(), model: "mock-fast".into(), input_cost_per_1m: 0.0, output_cost_per_1m: 0.0 },
+    ]);
+    let mock_gw = Arc::new(meiyon::gateway::GatewayState {
+        config: gw_cfg,
+        http_client: reqwest::Client::new(),
+        cache: Arc::new(meiyon::gateway::GatewayCache::new(false, 10, false, 10, 0.9, 60)),
+        breakers: Arc::new(meiyon::gateway::CircuitBreakerPool::new(5, 30)),
+        budgets: Arc::new(meiyon::gateway::BudgetManager::new(Default::default())),
+        metrics: Arc::new(meiyon::gateway::MetricsRegistry::new()),
+        started_at: std::time::Instant::now(),
+    });
+    let mut cfg = h.state.settings.read().unwrap().clone();
+    cfg.ai_provider = "gemini".into();
+    let res = run_collaborative_agent(
+        &h.state.db,
+        &cfg,
+        &mock_gw,
+        "find AI/ML fresher jobs in India",
+        "telegram",
+        "tg_hop_synth_1",
+    )
+    .await;
+    let reply = res["reply"].as_str().unwrap_or("");
+    assert_eq!(reply, "Synthesized clean answer after tool hops.");
+    assert!(!reply.contains("Model service unavailable"));
+}

@@ -846,7 +846,8 @@ fn run_specialist_fast_with_lang<'a>(
             2
         };
 
-        for _hop in 0..max_hops {
+        let mut tool_observations: Vec<String> = Vec::new();
+        for hop in 0..max_hops {
             let extra = {
                 let mut m = serde_json::Map::new();
                 m.insert("max_tokens".into(), json!(max_tok));
@@ -863,8 +864,12 @@ fn run_specialist_fast_with_lang<'a>(
                 temperature: Some(if casual { 0.72 } else { 0.45 }),
                 extra,
             };
-            let Ok(resp) = crate::gateway::execute_non_streaming(gateway, "internal", req, false, &axum::http::HeaderMap::new()).await else {
-                break;
+            let resp = match crate::gateway::execute_non_streaming(gateway, "internal", req, false, &axum::http::HeaderMap::new()).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("Specialist '{}' hop {} gateway error: {}", spec.id, hop, e);
+                    break;
+                }
             };
             if let Some(m_used) = resp.get("model").and_then(|v| v.as_str()) {
                 ctx.last_model = m_used.to_string();
@@ -899,12 +904,50 @@ fn run_specialist_fast_with_lang<'a>(
                 let raw_args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
                 let args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
                 let res_val = execute_verified_agent_tool(db, settings, gateway, ctx, spec.id, tname, &args_val).await;
-                let isolated_payload = crate::gateway::security::isolate_tool_output(tname, &res_val.to_string());
+                let res_str = res_val.to_string();
+                let isolated_payload = crate::gateway::security::isolate_tool_output(tname, &res_str);
+                let obs_clean = {
+                    let rep = crate::gateway::security::scan_text(&res_str);
+                    let (dlp_clean, _) = crate::gateway::security::redact_secrets_from_output(&rep.sanitized_text);
+                    dlp_clean.chars().take(2500).collect::<String>()
+                };
+                tool_observations.push(format!("{} (data only): {}", tname, obs_clean));
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
                     "content": isolated_payload
                 }));
+            }
+        }
+
+        // If tool-call hops exhausted or tool-calling failed, run a clean tool-less synthesis pass
+        // before falling back to deterministic handlers.
+        let synth_history = build_llm_history_values(&mem_bundle.recent_messages, query, hist_limit);
+        let synth_prompt = if tool_observations.is_empty() {
+            query.to_string()
+        } else {
+            format!(
+                "User message: \"{}\"\n\nGathered tool outputs:\n{}\n\nAnswer directly and naturally using only verified facts above.",
+                query,
+                tool_observations.join("\n")
+            )
+        };
+        if let Ok(synth_text) = crate::services::llm::generate_completion_checked(
+            gateway,
+            settings,
+            &synth_prompt,
+            Some(&sys_prompt),
+            &synth_history,
+            "fast",
+            max_tok,
+            0.55,
+        )
+        .await
+        {
+            let cleaned = sanitize_human_reply(&synth_text);
+            if !cleaned.is_empty() {
+                ctx.last_model = "meiyon-fast".to_string();
+                return cleaned;
             }
         }
 
@@ -1028,7 +1071,7 @@ async fn deterministic_agent_response_with_context(
     recent_messages: &[crate::memory::store::SessionTurn],
     memory_xml: &str,
 ) -> String {
-    if !matches!(agent_id, "comms" | "academic" | "planner" | "security_rag" | "research") {
+    if !matches!(agent_id, "comms" | "academic" | "planner" | "career" | "security_rag" | "research") {
         return crate::services::llm::generate_contextual_fallback_with_context(
             db,
             query,

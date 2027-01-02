@@ -450,6 +450,26 @@ pub fn resolve_intent(
             needs_clarification: false,
         };
     }
+    let has_gratitude = ["thank", "thanks", "grateful", "appreciate"]
+        .iter()
+        .any(|p| low.contains(p));
+    let has_action_verb = [
+        "find ", "search ", "apply", "autofill", "tailor", "resume", "discover",
+        "check ", "list ", "show ", "schedule ", "remind ", "mark ", "send ",
+        "reply", "http://", "https://",
+    ]
+    .iter()
+    .any(|p| low.contains(p));
+    if has_gratitude && !has_explicit_action && !has_action_verb {
+        return IntentDecision {
+            kind: IntentKind::GeneralChat,
+            confidence: 0.85,
+            target_agents: vec!["supervisor".into()],
+            response_mode: ResponseMode::DirectLlm,
+            resolved_reference: None,
+            needs_clarification: false,
+        };
+    }
 
     let meaningful_specialists: Vec<String> = candidate_specialists
         .into_iter()
