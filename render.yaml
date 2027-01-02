@@ -3,7 +3,7 @@ services:
     name: meiyon-personal-ai
     runtime: docker
     plan: free
-    healthCheckPath: /api/rpa/health
+    healthCheckPath: /health
     envVars:
       - key: APP_NAME
         value: "Meiyon Personal AI"
@@ -65,5 +65,5 @@ services:
         sync: false
       - key: RPA_VAULT_KEY
         sync: false
-      - key: DESKTOP_ALLOWED_APPS
+      - key: MEIYON_DESKTOP_ALLOWED_APPS
         value: "notepad,calc,code"

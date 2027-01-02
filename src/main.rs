@@ -38,7 +38,7 @@ async fn main() {
     let rpa = Arc::new(RpaRuntime::new(db.clone(), shared_settings.clone(), gateway.clone()));
     rpa.spawn_workers();
 
-    bots::log_pairing_status(&shared_settings.read().unwrap());
+    bots::log_pairing_status_with_db(&db, &shared_settings.read().unwrap());
     {
         let c = shared_settings.read().unwrap();
         tracing::info!(

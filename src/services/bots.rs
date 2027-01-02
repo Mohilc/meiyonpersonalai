@@ -33,12 +33,39 @@ pub fn get_or_init_pairing_code() -> &'static str {
     })
 }
 
-pub fn log_pairing_status(settings: &AppSettings) {
-    if settings.telegram_enabled
+fn load_paired_telegram_owners(db: &Db) -> Option<String> {
+    let conn = db.open().ok()?;
+    conn.query_row(
+        "SELECT value FROM system_settings WHERE key = 'paired_telegram_chat_id';",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|v| v.trim().to_string())
+    .filter(|v| !v.is_empty())
+}
+
+fn needs_owner_pairing_warning(settings: &AppSettings) -> bool {
+    settings.telegram_enabled
         && !settings.telegram_bot_token.trim().is_empty()
         && settings.telegram_allowed_chat_id.trim().is_empty()
         && !settings.telegram_allow_open_dm
-    {
+}
+
+/// Logs pairing instructions at startup when no allowlist or DB-paired owner exists yet.
+pub fn log_pairing_status_with_db(db: &Db, settings: &AppSettings) {
+    if needs_owner_pairing_warning(settings) && load_paired_telegram_owners(db).is_none() {
+        tracing::warn!(
+            "Telegram owner chat ID is not configured yet. Set TELEGRAM_ALLOWED_CHAT_ID or send `/pair {}` from your Telegram account.",
+            get_or_init_pairing_code()
+        );
+    }
+}
+
+pub fn log_pairing_status(settings: &AppSettings) {
+    if needs_owner_pairing_warning(settings) {
         tracing::warn!(
             "Telegram owner chat ID is not configured yet. Set TELEGRAM_ALLOWED_CHAT_ID or send `/pair {}` from your Telegram account.",
             get_or_init_pairing_code()
@@ -74,16 +101,7 @@ fn is_paired_in_db(db: &Db, sender_id: &str, platform: &str) -> bool {
     if sid.is_empty() {
         return false;
     }
-    let Ok(conn) = db.open() else { return false; };
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT value FROM system_settings WHERE key = 'paired_telegram_chat_id';",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
-    stored
+    load_paired_telegram_owners(db)
         .map(|val| {
             val.split(',').any(|x| {
                 let clean = x.trim().trim_matches('"').trim_matches('\'');
@@ -110,21 +128,7 @@ pub fn authorize_owner(db: &Db, settings: &AppSettings, platform: &str, sender_i
         return OwnerAuth::Allowed;
     }
     let has_env_owner = !settings.telegram_allowed_chat_id.trim().is_empty();
-    let has_db_owner = db
-        .open()
-        .ok()
-        .and_then(|conn| {
-            conn.query_row(
-                "SELECT value FROM system_settings WHERE key = 'paired_telegram_chat_id';",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-        })
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
+    let has_db_owner = load_paired_telegram_owners(db).is_some();
     if !has_env_owner && !has_db_owner {
         OwnerAuth::NoOwnerConfigured
     } else {
@@ -991,6 +995,65 @@ pub async fn handle_telegram_message_payload(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Telegram409Action {
+    ClearWebhook,
+    BackoffRetry(u64),
+}
+
+/// Extracts the Telegram API `description` field from an error JSON payload safely.
+pub fn parse_telegram_error_description(body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if let Some(desc) = v.get("description").and_then(|d| d.as_str()) {
+            let trimmed = desc.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    let fallback = body.trim();
+    if fallback.is_empty() {
+        "Conflict".to_string()
+    } else {
+        fallback.chars().take(180).collect()
+    }
+}
+
+/// Decides whether a Telegram `409 Conflict` is due to an active webhook or another poller.
+pub fn classify_telegram_409(
+    description: &str,
+    webhook_secret_configured: bool,
+    conflict_streak: u32,
+) -> Telegram409Action {
+    if !webhook_secret_configured && description.to_lowercase().contains("webhook") {
+        return Telegram409Action::ClearWebhook;
+    }
+    let shift = conflict_streak.saturating_sub(1).min(4);
+    let wait_secs = (6u64 << shift).min(60);
+    Telegram409Action::BackoffRetry(wait_secs)
+}
+
+async fn clear_telegram_webhook_once(client: &Client, bot_token: &str) -> bool {
+    let url = format!(
+        "https://api.telegram.org/bot{}/deleteWebhook?drop_pending_updates=false",
+        bot_token.trim()
+    );
+    match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
+            tracing::warn!(
+                "Telegram deleteWebhook returned HTTP {}",
+                resp.status().as_u16()
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!("Telegram deleteWebhook network error: {}", safe_reqwest_err(e));
+            false
+        }
+    }
+}
+
 pub async fn run_continuous_telegram_poller(
     db: Db,
     settings: std::sync::Arc<std::sync::RwLock<AppSettings>>,
@@ -1004,6 +1067,8 @@ pub async fn run_continuous_telegram_poller(
         .build()
         .unwrap_or_default();
     let mut logged_active = false;
+    let mut conflict_streak: u32 = 0;
+    let mut cleared_webhook_once = false;
     loop {
         let cfg = settings.read().unwrap().clone();
         if !cfg.telegram_enabled || cfg.telegram_bot_token.trim().is_empty() {
@@ -1011,6 +1076,7 @@ pub async fn run_continuous_telegram_poller(
                 tracing::info!("Telegram poller paused (disabled or missing TELEGRAM_BOT_TOKEN).");
                 logged_active = false;
             }
+            conflict_streak = 0;
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         }
@@ -1029,10 +1095,39 @@ pub async fn run_continuous_telegram_poller(
         );
         match client.get(&url).send().await {
             Ok(resp) if resp.status().as_u16() == 409 => {
-                tracing::warn!("Telegram getUpdates 409 Conflict — another bot instance is polling this token.");
-                tokio::time::sleep(Duration::from_secs(6)).await;
+                let body = resp.text().await.unwrap_or_default();
+                let desc = parse_telegram_error_description(&body);
+                let webhook_secret_set = !cfg.telegram_webhook_secret.trim().is_empty();
+                let next_streak = conflict_streak.saturating_add(1);
+                let action = classify_telegram_409(&desc, webhook_secret_set, next_streak);
+                if action == Telegram409Action::ClearWebhook && !cleared_webhook_once {
+                    cleared_webhook_once = true;
+                    tracing::warn!(
+                        "Telegram getUpdates 409 Conflict ({}); clearing stale webhook once.",
+                        desc
+                    );
+                    let _ = clear_telegram_webhook_once(&client, &cfg.telegram_bot_token).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                conflict_streak = next_streak;
+                let wait_secs = match action {
+                    Telegram409Action::BackoffRetry(s) => s,
+                    Telegram409Action::ClearWebhook => 12,
+                };
+                if conflict_streak == 1 || conflict_streak % 5 == 0 {
+                    tracing::warn!(
+                        "Telegram getUpdates 409 Conflict ({}) — another instance (e.g., HF Space or overlapping rollout) is polling this token; retrying in {}s (streak={}).",
+                        desc,
+                        wait_secs,
+                        conflict_streak
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
             }
             Ok(resp) if resp.status().is_success() => {
+                conflict_streak = 0;
+                cleared_webhook_once = false;
                 if let Ok(data) = resp.json::<Value>().await {
                     if let Some(updates) = data.get("result").and_then(|v| v.as_array()) {
                         for upd in updates {
@@ -1053,12 +1148,14 @@ pub async fn run_continuous_telegram_poller(
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Ok(resp) => {
+                conflict_streak = 0;
                 let code = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
                 tracing::warn!("Telegram getUpdates returned HTTP {}: {}", code, body);
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
             Err(e) => {
+                conflict_streak = 0;
                 tracing::warn!("Telegram getUpdates network error: {}", safe_reqwest_err(e));
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }

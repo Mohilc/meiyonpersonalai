@@ -2899,3 +2899,94 @@ async fn test_meiyon_v3_comprehensive_regressions() {
     let sse_body = sse_resp.text().await.unwrap();
     assert!(sse_body.contains("event: meta") && sse_body.contains("event: final"));
 }
+
+#[tokio::test]
+async fn test_render_health_auth_telegram_409_and_drive_folder_detection() {
+    use meiyon::memory::hybrid_sync::is_public_drive_folder_entry;
+    use meiyon::services::bots::{
+        classify_telegram_409, parse_telegram_error_description, Telegram409Action,
+    };
+
+    // 1. `/health` remains reachable (200) for Render health checks even when MEIYON_API_TOKEN is set,
+    // while `/api/rpa/health` stays protected (401 without token, 200 with Bearer token).
+    let h = setup_test_server().await;
+    {
+        let mut w = h.state.settings.write().unwrap();
+        w.api_token = "render-prod-token-123".into();
+    }
+    let gw_health = h
+        .client
+        .get(format!("{}/health", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gw_health.status().as_u16(), 200);
+
+    let rpa_unauth = h
+        .client
+        .get(format!("{}/api/rpa/health", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rpa_unauth.status().as_u16(), 401);
+
+    let rpa_auth = h
+        .client
+        .get(format!("{}/api/rpa/health", h.base_url))
+        .bearer_auth("render-prod-token-123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rpa_auth.status().as_u16(), 200);
+
+    // 2. Telegram 409 parser & backoff/webhook classifier
+    let webhook_body = r#"{"ok":false,"error_code":409,"description":"Conflict: can't use getUpdates method while webhook is active; use deleteWebhook to delete the webhook first"}"#;
+    let webhook_desc = parse_telegram_error_description(webhook_body);
+    assert!(webhook_desc.contains("webhook is active"));
+    assert_eq!(
+        classify_telegram_409(&webhook_desc, false, 1),
+        Telegram409Action::ClearWebhook
+    );
+    assert_eq!(
+        classify_telegram_409(&webhook_desc, true, 1),
+        Telegram409Action::BackoffRetry(6)
+    );
+
+    let poller_body = r#"{"ok":false,"error_code":409,"description":"Conflict: terminated by other getUpdates request; make sure that only one bot instance is running"}"#;
+    let poller_desc = parse_telegram_error_description(poller_body);
+    assert_eq!(
+        classify_telegram_409(&poller_desc, false, 1),
+        Telegram409Action::BackoffRetry(6)
+    );
+    assert_eq!(
+        classify_telegram_409(&poller_desc, false, 2),
+        Telegram409Action::BackoffRetry(12)
+    );
+    assert_eq!(
+        classify_telegram_409(&poller_desc, false, 3),
+        Telegram409Action::BackoffRetry(24)
+    );
+    assert_eq!(
+        classify_telegram_409(&poller_desc, false, 4),
+        Telegram409Action::BackoffRetry(48)
+    );
+    assert_eq!(
+        classify_telegram_409(&poller_desc, false, 5),
+        Telegram409Action::BackoffRetry(60)
+    );
+    assert_eq!(
+        classify_telegram_409(&poller_desc, false, 9),
+        Telegram409Action::BackoffRetry(60)
+    );
+
+    // 3. Google Drive folder-link entries are detected and skipped instead of hitting 404 download
+    let real_drive_snippet = r#"<div class="flip-entry" id="entry-1ekpsw8aVRboz-3dIjfdwfNzQLngYhh9z"><a href="https://drive.google.com/drive/folders/1ekpsw8aVRboz-3dIjfdwfNzQLngYhh9z"><div class="flip-entry-title">known_phishing_patterns.txt</div></a></div><div class="flip-entry" id="entry-1fileEntryId123456"><a href="https://drive.google.com/file/d/1fileEntryId123456/view"><div class="flip-entry-title">notes.txt</div></a></div>"#;
+    assert!(is_public_drive_folder_entry(
+        real_drive_snippet,
+        "1ekpsw8aVRboz-3dIjfdwfNzQLngYhh9z"
+    ));
+    assert!(!is_public_drive_folder_entry(
+        real_drive_snippet,
+        "1fileEntryId123456"
+    ));
+}

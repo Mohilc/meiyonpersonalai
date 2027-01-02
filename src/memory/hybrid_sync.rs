@@ -130,6 +130,11 @@ pub fn parse_public_drive_entries(html: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Detects whether an `embeddedfolderview` entry is a Drive subfolder rather than a downloadable file.
+pub fn is_public_drive_folder_entry(html: &str, entry_id: &str) -> bool {
+    !entry_id.is_empty() && html.contains(&format!("/drive/folders/{}", entry_id))
+}
+
 fn classify_drive_doc(fname: &str) -> &'static str {
     let low = fname.to_lowercase();
     if low.contains("allow") || low.contains("trusted") || low.contains("verified") {
@@ -218,9 +223,16 @@ pub async fn sync_drive_knowledge(db: &Db, settings: &AppSettings) -> Value {
         let embed_url = format!("https://drive.google.com/embeddedfolderview?id={}#list", folder);
         match client.get(&embed_url).send().await {
             Ok(resp) if resp.status().is_success() => {
+                mode = "read_only_public_folder";
                 if let Ok(html) = resp.text().await {
                     let entries = parse_public_drive_entries(&html);
+                    let total_entries = entries.len();
+                    let mut skipped_folders = 0usize;
                     for (fid, fname) in entries.into_iter().take(20) {
+                        if is_public_drive_folder_entry(&html, &fid) {
+                            skipped_folders += 1;
+                            continue;
+                        }
                         if !safe_folder_re().is_match(&fid) || !is_supported_text_doc(&fname) {
                             continue;
                         }
@@ -247,10 +259,15 @@ pub async fn sync_drive_knowledge(db: &Db, settings: &AppSettings) -> Value {
                             }
                         }
                     }
-                    if !fetched_docs.is_empty() {
-                        mode = "read_only_public_folder";
-                    } else {
-                        errors.push("Drive folder listed but no readable .txt/.md/.json docs downloaded".into());
+                    if fetched_docs.is_empty() {
+                        if total_entries == 0 {
+                            errors.push("Drive folder returned no entries (ensure folder is shared publicly)".into());
+                        } else {
+                            errors.push(format!(
+                                "Drive folder listed {} item(s) ({} subfolder(s)), but none were downloadable .txt/.md/.json/.csv files",
+                                total_entries, skipped_folders
+                            ));
+                        }
                     }
                 }
             }
